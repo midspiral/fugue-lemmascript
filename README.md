@@ -2,6 +2,8 @@
 
 A zero-dependency, zero-WASM local-first collaborative text CRDT in pure TypeScript implementing **Fugue** (Weidner & Kleppmann, *The Art of the Fugue*, 2023), verified directly on the runnable TypeScript in **Dafny via [LemmaScript](https://github.com/midspiral/LemmaScript)** (**1,407 VCs, 0 errors, 0 axioms**) and paired with a **[Quint](https://quint-lang.org/)** offline/out-of-order sync specification locked to `FugueDoc` via `quint-connect` MBT.
 
+See **[RETROSPECTIVE.md](RETROSPECTIVE.md)** for an honest breakdown of what each verification layer proved, caught, and missed (including the real out-of-order version-vector gap bug caught by our chaos fuzzer).
+
 ## What Is Proved Directly on the TypeScript (Zero Axioms)
 
 [`src/fugue.ts`](src/fugue.ts) + [`src/fugue.dfy`](src/fugue.dfy) + [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy) prove six unbounded CRDT theorems for **all** replica counts, **all** document lengths, and **all** causally valid delivery permutations:

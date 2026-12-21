@@ -74,4 +74,4 @@ Every single unit test passed under in-order sync! Then the 3-replica chaos fuzz
 | FugueMax reverse-`rightOrigin` right-sibling sort | **Out of v1 scope** | — |
 | RLE span compaction + indexed tree cache (100k+ chars) | **Planned Phase 2** | — |
 
-**Takeaway:** Compared to `raft-lemmascript` (where Quint carried the deep protocol subtlety) and `regex-lemmascript` (a classic textbook core), `fugue-lemmascript` hit the sweet spot for LemmaScript: real, modern, non-trivial CRDT proofs directly on runnable TypeScript—and an immediate, concrete reminder from our chaos fuzzer that **bugs migrate straight to the first unverified optimization outside the proof boundary** (naive `max(counter)` version vectors).
+**Takeaway:** Compared to `raft-lemmascript` (where Quint carried the deep protocol subtlety), `fugue-lemmascript` hit the sweet spot for LemmaScript: real, modern, non-trivial CRDT proofs directly on runnable TypeScript—and an immediate, concrete reminder from our chaos fuzzer that **bugs migrate straight to the first unverified optimization outside the proof boundary** (naive `max(counter)` version vectors).

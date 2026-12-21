@@ -10,6 +10,7 @@ import {
 } from "fugue-lemmascript"
 
 type Tab = "studio" | "multitab"
+type Theme = "light" | "dark"
 
 interface TreeRow {
   idx: number
@@ -38,6 +39,21 @@ type BroadcastMsg =
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("studio")
+  const [theme, setTheme] = useState<Theme>(() => {
+    if (typeof localStorage !== "undefined" && localStorage.getItem("fugue-ls-theme") === "dark") {
+      return "dark"
+    }
+    return "light"
+  })
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    try {
+      localStorage.setItem("fugue-ls-theme", theme)
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [theme])
 
   // ── Tab 1: Two-Peer Offline/Partition Studio ──────────────────────────────
   const aliceRef = useRef<FugueDoc>(null)
@@ -262,19 +278,37 @@ export default function App() {
             Bijection, and Quint-checked Dotted Version Vector delta sync.
           </p>
         </div>
-        <div className="tabs">
-          <button
-            className={tab === "studio" ? "tab active" : "tab"}
-            onClick={() => setTab("studio")}
-          >
-            Offline / Partition Studio
-          </button>
-          <button
-            className={tab === "multitab" ? "tab active" : "tab"}
-            onClick={() => setTab("multitab")}
-          >
-            Live Multi-Tab Sync (BroadcastChannel)
-          </button>
+        <div className="hero-controls">
+          <div className="tabs">
+            <button
+              className={tab === "studio" ? "tab active" : "tab"}
+              onClick={() => setTab("studio")}
+            >
+              Offline / Partition Studio
+            </button>
+            <button
+              className={tab === "multitab" ? "tab active" : "tab"}
+              onClick={() => setTab("multitab")}
+            >
+              Live Multi-Tab Sync (BroadcastChannel)
+            </button>
+          </div>
+          <div className="theme-toggle" role="group" aria-label="Color theme">
+            <button
+              className={theme === "light" ? "theme-btn active" : "theme-btn"}
+              aria-pressed={theme === "light"}
+              onClick={() => setTheme("light")}
+            >
+              Light
+            </button>
+            <button
+              className={theme === "dark" ? "theme-btn active" : "theme-btn"}
+              aria-pressed={theme === "dark"}
+              onClick={() => setTheme("dark")}
+            >
+              Dark
+            </button>
+          </div>
         </div>
       </header>
 

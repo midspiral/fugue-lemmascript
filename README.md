@@ -3,7 +3,7 @@
 [![Verify](https://github.com/midspiral/fugue-lemmascript/actions/workflows/verify.yml/badge.svg)](https://github.com/midspiral/fugue-lemmascript/actions/workflows/verify.yml)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-2563eb)](https://midspiral.github.io/fugue-lemmascript/)
 
-A zero-dependency, zero-WASM local-first collaborative text CRDT in pure TypeScript implementing **Fugue** (Weidner & Kleppmann, *The Art of the Fugue*, 2023), verified directly on the runnable TypeScript in **Dafny via [LemmaScript](https://github.com/midspiral/LemmaScript)** (**1,407 VCs, 0 errors, 0 axioms**) and paired with a **[Quint](https://quint-lang.org/)** offline/out-of-order sync specification locked to `FugueDoc` via `quint-connect` MBT.
+A zero-dependency, zero-WASM local-first collaborative text CRDT in pure TypeScript implementing **Fugue** (Weidner & Kleppmann, *The Art of the Fugue*, 2023), verified directly on the runnable TypeScript in **Dafny via [LemmaScript](https://github.com/midspiral/LemmaScript)** (**2,206 VCs, 0 errors, 0 axioms**) and paired with a **[Quint](https://quint-lang.org/)** offline/out-of-order sync specification locked to `FugueDoc` via `quint-connect` MBT.
 
 **[Try the live interactive demo →](https://midspiral.github.io/fugue-lemmascript/)** (Offline/Partition Studio + Multi-Tab `BroadcastChannel` editor). New to CRDTs or Fugue? Start with **[TUTORIAL.md](TUTORIAL.md)** (15-minute hands-on guide, zero CRDT/Dafny/Quint background assumed). Also see **[RETROSPECTIVE.md](RETROSPECTIVE.md)** for an honest breakdown of what each verification layer proved, caught, and missed (including the real out-of-order version-vector gap bug caught by our chaos fuzzer).
 
@@ -103,7 +103,7 @@ and import `"fugue-lemmascript/dist"`.
 ```
 src/fugue.ts          LemmaScript-verified canonical Fugue CRDT tree core
 src/fugue.dfy         Generated Dafny + additions-only acyclicity & tree-preservation proofs
-proofs/fugue_laws.dfy SEC, Idempotence, Commutativity, Traversal Bijection, Non-Interleaving, & Cursor Bijection (1,407 total VCs, 0 axioms)
+proofs/fugue_laws.dfy SEC, Idempotence, Commutativity, Traversal Bijection, Non-Interleaving, & Cursor Bijection (2,206 total VCs, 0 axioms)
 src/doc.ts            Ergonomic `FugueDoc` (Dotted Version Vector delta sync, causal buffer, cursor anchors, local undo/redo, subscribe, applyTextDiff, JSON persistence)
 src/index.ts          Public library entrypoint (zero runtime dependencies)
 specs/sync.qnt        Quint offline/out-of-order/undo sync spec
@@ -121,7 +121,7 @@ npm run build:lib      # Emit dist/index.js + dist/index.d.ts for plain Node ESM
 npm run example:node   # Run minimal Node.js sync example (examples/node-sync.ts)
 npm --prefix examples/editor install && npm run dev   # Run standalone React/Vite demo
 npm run build:example  # Typecheck + single-file build of examples/editor
-npm run verify:core    # Regenerate src/fugue.dfy.gen & verify all 1,407 Dafny VCs
+npm run verify:core    # Regenerate src/fugue.dfy.gen & verify all 2,206 Dafny VCs
 npm run quint:check    # Quint typecheck + 2 scenarios + 1,000-trace sync simulation
 npm test               # Non-interleaving, 3-replica chaos fuzzer, anchors, undo/redo, delta sync, subscribe/diff
 npm run test:mbt       # Replay 60 Quint traces (1,740 steps) against 2 real FugueDocs

@@ -1,6 +1,6 @@
 /**
  * `FugueDoc` — Ergonomic Local-First Collaborative Text Document
- * backed by the Dafny-verified Fugue CRDT core (`src/fugue.ts`, 1,407 VCs, 0 axioms).
+ * backed by the Dafny-verified Fugue CRDT core (`src/fugue.ts`, 2,206 VCs, 0 axioms).
  *
  * Capabilities:
  *   - `insert(index, text)` / `delete(index, length)` / `toString()` / `length`

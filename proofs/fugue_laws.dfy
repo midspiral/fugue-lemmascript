@@ -380,6 +380,8 @@ lemma CommDeleteDelete(nodes: seq<FugueNode>, t1: FugueId, t2: FugueId)
   var s2 := integrateDelete(nodes, t2);
   var s12 := integrateDelete(s1, t2);
   var s21 := integrateDelete(s2, t1);
+  integrateDelete_ensures(nodes, t1);
+  integrateDelete_ensures(nodes, t2);
   integrateDelete_ensures(s1, t2);
   integrateDelete_ensures(s2, t1);
   var i1 := findNodeIndex(nodes, t1);
@@ -391,7 +393,23 @@ lemma CommDeleteDelete(nodes: seq<FugueNode>, t1: FugueId, t2: FugueId)
   forall k: int | 0 <= k < |nodes|
     ensures s12[k] == s21[k]
   {
-    assert |s12| == |nodes| && |s21| == |nodes|;
+    if k == i1 && k == i2 {
+      assert s12[k] == nodes[k].(deleted := true);
+      assert s21[k] == nodes[k].(deleted := true);
+    } else if k == i1 {
+      assert s1[k] == nodes[k].(deleted := true);
+      assert s12[k] == s1[k];
+      assert s2[k] == nodes[k];
+      assert s21[k] == s2[k].(deleted := true);
+    } else if k == i2 {
+      assert s1[k] == nodes[k];
+      assert s12[k] == s1[k].(deleted := true);
+      assert s2[k] == nodes[k].(deleted := true);
+      assert s21[k] == s2[k];
+    } else {
+      assert s1[k] == nodes[k] && s12[k] == s1[k];
+      assert s2[k] == nodes[k] && s21[k] == s2[k];
+    }
   }
   assert s12 == s21;
 }
@@ -719,7 +737,18 @@ ghost predicate SeqAllDistinct(s: seq<int>)
   forall i, j :: 0 <= i < j < |s| ==> s[i] != s[j]
 }
 
-lemma TraverseSubtreeExact(nodes: seq<FugueNode>, u: int, fuel: nat)
+lemma SeqConcat3Index<T>(a: seq<T>, mid: T, b: seq<T>, k: int)
+  requires 0 <= k < |(a + [mid]) + b|
+  ensures k < |a| ==> ((a + [mid]) + b)[k] == a[k]
+  ensures k == |a| ==> ((a + [mid]) + b)[k] == mid
+  ensures k > |a| ==> 0 <= k - (|a| + 1) < |b| && ((a + [mid]) + b)[k] == b[k - (|a| + 1)]
+{
+  var pref := a + [mid];
+  assert |pref| == |a| + 1;
+  assert (pref + b)[k] == (if k < |pref| then pref[k] else b[k - |pref|]);
+}
+
+lemma {:isolate_assertions} TraverseSubtreeExact(nodes: seq<FugueNode>, u: int, fuel: nat)
   requires isValidTree(nodes) && 0 <= u < |nodes|
   requires Depth(nodes, u) + fuel >= |nodes| + 1
   ensures var tr := traverseSubtree(nodes, u, fuel);
@@ -744,22 +773,34 @@ lemma TraverseSubtreeExact(nodes: seq<FugueNode>, u: int, fuel: nat)
   forall i, j | 0 <= i < j < |tr|
     ensures tr[i] != tr[j]
   {
-    if i < |lo| && j == |lo| {
-      assert tr[i] in lo;
+    SeqConcat3Index(lo, u, ro, i);
+    SeqConcat3Index(lo, u, ro, j);
+    if i < |lo| && j < |lo| {
+      assert tr[i] == lo[i] && tr[j] == lo[j];
+    } else if i > |lo| && j > |lo| {
+      var ri := i - (|lo| + 1);
+      var rj := j - (|lo| + 1);
+      assert tr[i] == ro[ri] && tr[j] == ro[rj];
+    } else if i < |lo| && j == |lo| {
+      assert tr[i] == lo[i] && tr[i] in lo;
+      assert tr[j] == u;
       var k1 :| 0 <= k1 < |lefts| && InSubtree(nodes, lefts[k1], tr[i]);
       var c := lefts[k1];
       DepthParentStrict(nodes, c);
       AncestorDepthStrict(nodes, c, tr[i], |nodes|);
       assert Depth(nodes, tr[i]) > Depth(nodes, u);
     } else if i == |lo| && j > |lo| {
-      assert tr[j] in ro;
+      assert tr[i] == u;
+      assert tr[j] == ro[j - (|lo| + 1)] && tr[j] in ro;
       var k2 :| 0 <= k2 < |rights| && InSubtree(nodes, rights[k2], tr[j]);
       var c := rights[k2];
       DepthParentStrict(nodes, c);
       AncestorDepthStrict(nodes, c, tr[j], |nodes|);
       assert Depth(nodes, tr[j]) > Depth(nodes, u);
-    } else if i < |lo| && j > |lo| {
-      assert tr[i] in lo && tr[j] in ro;
+    } else {
+      assert i < |lo| && j > |lo|;
+      assert tr[i] == lo[i] && tr[i] in lo;
+      assert tr[j] == ro[j - (|lo| + 1)] && tr[j] in ro;
       var k1 :| 0 <= k1 < |lefts| && InSubtree(nodes, lefts[k1], tr[i]);
       var k2 :| 0 <= k2 < |rights| && InSubtree(nodes, rights[k2], tr[j]);
       var c1 := lefts[k1];
@@ -930,6 +971,109 @@ lemma TraversalBijection(nodes: seq<FugueNode>)
 
 // ── Theorem 5: Subtree Contiguity & Forward + Backward Non-Interleaving ─────
 
+lemma {:isolate_assertions} SubtreeIsSubsliceLeftBranch(
+  nodes: seq<FugueNode>, root: int, target: int, c: int,
+  lefts: seq<int>, rights: seq<int>,
+  loSeq: seq<int>, roSeq: seq<int>, tr: seq<int>,
+  lo: int, hi: int, fuel: nat
+)
+  requires isValidTree(nodes) && 0 <= root < |nodes| && 0 <= target < |nodes| && 1 <= c < |nodes|
+  requires fuel >= 1 && Depth(nodes, root) + fuel >= |nodes| + 1
+  requires InSubtree(nodes, root, target) && target != root && InSubtree(nodes, c, target)
+  requires idEq(nodes[c].parent, nodes[root].id) && nodes[c].side == Side.left
+  requires lefts == collectSideChildren(nodes, nodes[root].id, Side.left)
+  requires rights == collectSideChildren(nodes, nodes[root].id, Side.right)
+  requires loSeq == traverseChildren(nodes, lefts, 0, fuel - 1)
+  requires roSeq == traverseChildren(nodes, rights, 0, fuel - 1)
+  requires tr == (loSeq + [root]) + roSeq
+  requires 0 <= lo < hi <= |loSeq|
+  requires forall k :: 0 <= k < |loSeq| ==> (lo <= k < hi <==> InSubtree(nodes, target, loSeq[k]))
+  ensures 0 <= lo < hi <= |tr|
+  ensures forall k :: 0 <= k < |tr| ==> (lo <= k < hi <==> InSubtree(nodes, target, tr[k]))
+{
+  AncestorDepthStrict(nodes, root, target, |nodes|);
+  TraverseChildrenExact(nodes, root, rights, 0, fuel - 1);
+  forall k | 0 <= k < |tr|
+    ensures lo <= k < hi <==> InSubtree(nodes, target, tr[k])
+  {
+    SeqConcat3Index(loSeq, root, roSeq, k);
+    if k < |loSeq| {
+      assert tr[k] == loSeq[k];
+    } else if k == |loSeq| {
+      assert tr[k] == root;
+      if InSubtree(nodes, target, root) {
+        AncestorDepthStrict(nodes, target, root, |nodes|);
+      }
+      assert !InSubtree(nodes, target, tr[k]);
+    } else {
+      var j := k - (|loSeq| + 1);
+      assert tr[k] == roSeq[j];
+      assert tr[k] in roSeq;
+      var rIdx :| 0 <= rIdx < |rights| && InSubtree(nodes, rights[rIdx], tr[k]);
+      var rc := rights[rIdx];
+      if InSubtree(nodes, target, tr[k]) {
+        AncestorTransitive(nodes, c, target, tr[k]);
+        DistinctChildrenDisjointSubtrees(nodes, c, rc, tr[k]);
+      }
+      assert !InSubtree(nodes, target, tr[k]);
+    }
+  }
+}
+
+lemma {:isolate_assertions} SubtreeIsSubsliceRightBranch(
+  nodes: seq<FugueNode>, root: int, target: int, c: int,
+  lefts: seq<int>, rights: seq<int>,
+  loSeq: seq<int>, roSeq: seq<int>, tr: seq<int>,
+  rLo: int, rHi: int, fuel: nat
+)
+  requires isValidTree(nodes) && 0 <= root < |nodes| && 0 <= target < |nodes| && 1 <= c < |nodes|
+  requires fuel >= 1 && Depth(nodes, root) + fuel >= |nodes| + 1
+  requires InSubtree(nodes, root, target) && target != root && InSubtree(nodes, c, target)
+  requires idEq(nodes[c].parent, nodes[root].id) && nodes[c].side == Side.right
+  requires lefts == collectSideChildren(nodes, nodes[root].id, Side.left)
+  requires rights == collectSideChildren(nodes, nodes[root].id, Side.right)
+  requires loSeq == traverseChildren(nodes, lefts, 0, fuel - 1)
+  requires roSeq == traverseChildren(nodes, rights, 0, fuel - 1)
+  requires tr == (loSeq + [root]) + roSeq
+  requires 0 <= rLo < rHi <= |roSeq|
+  requires forall j :: 0 <= j < |roSeq| ==> (rLo <= j < rHi <==> InSubtree(nodes, target, roSeq[j]))
+  ensures var lo := |loSeq| + 1 + rLo;
+          var hi := |loSeq| + 1 + rHi;
+          0 <= lo < hi <= |tr| &&
+          (forall k :: 0 <= k < |tr| ==> (lo <= k < hi <==> InSubtree(nodes, target, tr[k])))
+{
+  var lo := |loSeq| + 1 + rLo;
+  var hi := |loSeq| + 1 + rHi;
+  AncestorDepthStrict(nodes, root, target, |nodes|);
+  TraverseChildrenExact(nodes, root, lefts, 0, fuel - 1);
+  forall k | 0 <= k < |tr|
+    ensures lo <= k < hi <==> InSubtree(nodes, target, tr[k])
+  {
+    SeqConcat3Index(loSeq, root, roSeq, k);
+    if k < |loSeq| {
+      assert tr[k] == loSeq[k];
+      assert tr[k] in loSeq;
+      var lIdx :| 0 <= lIdx < |lefts| && InSubtree(nodes, lefts[lIdx], tr[k]);
+      var lc := lefts[lIdx];
+      if InSubtree(nodes, target, tr[k]) {
+        AncestorTransitive(nodes, c, target, tr[k]);
+        DistinctChildrenDisjointSubtrees(nodes, c, lc, tr[k]);
+      }
+      assert !InSubtree(nodes, target, tr[k]);
+    } else if k == |loSeq| {
+      assert tr[k] == root;
+      if InSubtree(nodes, target, root) {
+        AncestorDepthStrict(nodes, target, root, |nodes|);
+      }
+      assert !InSubtree(nodes, target, tr[k]);
+    } else {
+      var j := k - (|loSeq| + 1);
+      assert tr[k] == roSeq[j];
+      assert (lo <= k < hi) <==> (rLo <= j < rHi);
+    }
+  }
+}
+
 lemma {:isolate_assertions} SubtreeIsSubslice(nodes: seq<FugueNode>, root: int, target: int, fuel: nat)
   returns (lo: int, hi: int)
   requires isValidTree(nodes) && 0 <= root < |nodes| && 0 <= target < |nodes|
@@ -964,56 +1108,14 @@ lemma {:isolate_assertions} SubtreeIsSubslice(nodes: seq<FugueNode>, root: int, 
     CollectSideChildrenComplete(nodes, nodes[root].id, Side.left, 1, c);
     var cPos :| 0 <= cPos < |lefts| && lefts[cPos] == c;
     lo, hi := SubtreeIsSubsliceInChildren(nodes, root, lefts, 0, cPos, target, fuel - 1);
-    TraverseChildrenExact(nodes, root, lefts, 0, fuel - 1);
-    TraverseChildrenExact(nodes, root, rights, 0, fuel - 1);
-    forall k | 0 <= k < |tr|
-      ensures lo <= k < hi <==> InSubtree(nodes, target, tr[k])
-    {
-      if k < |loSeq| {
-        assert tr[k] == loSeq[k];
-      } else if k == |loSeq| {
-        assert tr[k] == root;
-        if InSubtree(nodes, target, root) {
-          AncestorDepthStrict(nodes, target, root, |nodes|);
-        }
-      } else {
-        assert tr[k] in roSeq;
-        var rIdx :| 0 <= rIdx < |rights| && InSubtree(nodes, rights[rIdx], tr[k]);
-        var rc := rights[rIdx];
-        if InSubtree(nodes, target, tr[k]) {
-          AncestorTransitive(nodes, c, target, tr[k]);
-          DistinctChildrenDisjointSubtrees(nodes, c, rc, tr[k]);
-        }
-      }
-    }
+    SubtreeIsSubsliceLeftBranch(nodes, root, target, c, lefts, rights, loSeq, roSeq, tr, lo, hi, fuel);
   } else {
     CollectSideChildrenComplete(nodes, nodes[root].id, Side.right, 1, c);
     var cPos :| 0 <= cPos < |rights| && rights[cPos] == c;
     var rLo, rHi := SubtreeIsSubsliceInChildren(nodes, root, rights, 0, cPos, target, fuel - 1);
     lo := |loSeq| + 1 + rLo;
     hi := |loSeq| + 1 + rHi;
-    TraverseChildrenExact(nodes, root, lefts, 0, fuel - 1);
-    TraverseChildrenExact(nodes, root, rights, 0, fuel - 1);
-    forall k | 0 <= k < |tr|
-      ensures lo <= k < hi <==> InSubtree(nodes, target, tr[k])
-    {
-      if k < |loSeq| {
-        assert tr[k] in loSeq;
-        var lIdx :| 0 <= lIdx < |lefts| && InSubtree(nodes, lefts[lIdx], tr[k]);
-        var lc := lefts[lIdx];
-        if InSubtree(nodes, target, tr[k]) {
-          AncestorTransitive(nodes, c, target, tr[k]);
-          DistinctChildrenDisjointSubtrees(nodes, c, lc, tr[k]);
-        }
-      } else if k == |loSeq| {
-        assert tr[k] == root;
-        if InSubtree(nodes, target, root) {
-          AncestorDepthStrict(nodes, target, root, |nodes|);
-        }
-      } else {
-        assert tr[k] == roSeq[k - (|loSeq| + 1)];
-      }
-    }
+    SubtreeIsSubsliceRightBranch(nodes, root, target, c, lefts, rights, loSeq, roSeq, tr, rLo, rHi, fuel);
   }
 }
 

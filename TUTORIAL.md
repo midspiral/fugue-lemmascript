@@ -110,7 +110,7 @@ You might ask: *"Why not just write Fugue in TypeScript and add 20 Jest tests?"*
 Because collaborative editors fail in **two fundamentally different ways** that unit tests are bad at catching—and **LemmaScript (Dafny)** + **Quint** attack both directly:
 
 ### Payoff #1 — LemmaScript (Dafny): Mathematical Certainty for *All* Inputs
-Unit tests only check a handful of 5-character examples. In [`src/fugue.ts`](src/fugue.ts) + [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy), **Dafny proves theorems directly on our runnable TypeScript for *every* possible document length and *every* possible number of replicas (1,407 VCs, 0 errors, 0 axioms):**
+Unit tests only check a handful of 5-character examples. In [`src/fugue.ts`](src/fugue.ts) + [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy), **Dafny proves theorems directly on our runnable TypeScript for *every* possible document length and *every* possible number of replicas (2,206 VCs, 0 errors, 0 axioms):**
 
 | Theorem in [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy) | Plain-English Guarantee |
 |---|---|
@@ -124,7 +124,7 @@ Unit tests only check a handful of 5-character examples. In [`src/fugue.ts`](src
 Run the entire Dafny proof yourself (requires Dafny ≥ 4.0 and sibling `../LemmaScript`):
 ```sh
 npm run verify:core
-# Dafny program verifier finished with 1407 verified, 0 errors
+# Dafny program verifier finished with 2206 verified, 0 errors
 ```
 
 ### Payoff #2 — Quint + `quint-connect` MBT: Locking Down Offline Sync & Undo
@@ -172,7 +172,7 @@ Want to feel what LemmaScript/Dafny actually protects you from? Try breaking one
    ```sh
    npm run verify:all
    ```
-   In ~40 seconds it typechecks and compiles the library, verifies all **1,407 Dafny VCs**, simulates **1,000 Quint sync traces**, runs all **8 test suites** (including forward/backward non-interleaving and 3-replica chaos fuzzing), replays **1,740 MBT steps** against real `FugueDoc` instances, runs the Node example, and builds the standalone React/Vite editor example.
+   In ~40 seconds it typechecks and compiles the library, verifies all **2,206 Dafny VCs**, simulates **1,000 Quint sync traces**, runs all **8 test suites** (including forward/backward non-interleaving and 3-replica chaos fuzzing), replays **1,740 MBT steps** against real `FugueDoc` instances, runs the Node example, and builds the standalone React/Vite editor example.
 
 ---
 

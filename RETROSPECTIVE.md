@@ -17,14 +17,14 @@ We built `fugue-lemmascript` specifically to avoid the "textbook toy" trap:
 The single biggest leverage decision was storing the verified tree in [`src/fugue.ts`](src/fugue.ts) as a **canonical `idLess`-sorted `FugueNode[]`** with numeric `(replica, counter)` IDs (matching Yjs's numeric `clientID`):
 
 - **Why it paid off in Dafny:** Because every node occupies a unique canonical slot determined solely by `(replica, counter)`, **Idempotence** (`ApplyOpIdempotent`), **Commutativity** (`ApplyOpCommutative`), and **Strong Eventual Consistency** (`StrongEventualConsistency`) reduce to **literal sequence equality** (`applyOp(applyOp(doc, a), b) == applyOp(applyOp(doc, b), a)`) rather than painful set/permutation equivalence up to tree isomorphism. And because `collectSideChildren` scans the already-sorted array in index order, sibling traversal is deterministically ID-sorted without a separate sort pass.
-- **The honest performance trade-off:** Keeping `src/fugue.ts` as an immutable character-level array (`FugueNode[]`) gave us **1,407 Dafny VCs, 0 errors, 0 axioms in ~31 seconds**, at the cost of $O(N)$ per edit (`1,000`-character collaborative sync takes ~1.5s in Node). Real Yjs/Loro throughput on 100k-character documents requires run-length span compaction (RLE) + an indexed tree cache—which should be built as a Phase 2 refinement proved equivalent to `src/fugue.ts`.
+- **The honest performance trade-off:** Keeping `src/fugue.ts` as an immutable character-level array (`FugueNode[]`) gave us **2,206 Dafny VCs, 0 errors, 0 axioms in ~31 seconds**, at the cost of $O(N)$ per edit (`1,000`-character collaborative sync takes ~1.5s in Node). Real Yjs/Loro throughput on 100k-character documents requires run-length span compaction (RLE) + an indexed tree cache—which should be built as a Phase 2 refinement proved equivalent to `src/fugue.ts`.
 
 ---
 
 ## 3. What Each Verification Layer Actually Caught (and Missed)
 
 ### Layer 1 — LemmaScript → Dafny ([`src/fugue.ts`](src/fugue.ts), [`src/fugue.dfy`](src/fugue.dfy), [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy))
-**Verified:** **1,407 VCs, 0 errors, 0 warnings, 0 axioms** (~31s).
+**Verified:** **2,206 VCs, 0 errors, 0 warnings, 0 axioms** (~31s).
 
 - **What it genuinely guaranteed (unbounded across all replicas & document sizes):**
   1. **Tree validity & acyclicity preservation** across `integrateInsert` and `integrateDelete` (guaranteeing DFS traversal terminates).

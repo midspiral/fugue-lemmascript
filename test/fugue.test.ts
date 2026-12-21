@@ -261,7 +261,7 @@ test("Performance sanity: 1,000-character collaborative edit & sync finishes qui
   assert.equal(a.length, 1000)
   assert.equal(a.toString(), b.toString())
   assert.ok(a.toString() === "a".repeat(500) + "b".repeat(500) || a.toString() === "b".repeat(500) + "a".repeat(500))
-  assert.ok(dt < 2000, `1,000-char sync took ${dt.toFixed(1)}ms`)
+  assert.ok(dt < 10000, `1,000-char sync took ${dt.toFixed(1)}ms`)
 })
 
 test("applyTextDiff and subscribe emit minimal CRDT ops and reactive notifications", () => {

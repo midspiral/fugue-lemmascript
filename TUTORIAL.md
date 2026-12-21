@@ -85,13 +85,15 @@ And what about **backward prepending** (`3 → 2 → 1` vs. `C → B → A` befo
 
 ## 3. See It Live in 2 Minutes
 
-Run the interactive playground:
+Run the standalone interactive playground ([`examples/editor/`](examples/editor/), which consumes `fugue-lemmascript` via `"file:../.."` just like an external app):
 
 ```sh
 cd fugue-lemmascript
-npm install
+npm --prefix examples/editor install
 npm run dev
 ```
+
+*(Want a 1-second CLI walkthrough first? Run `npm install && npm run example:node`.)*
 
 Open the local URL Vite prints and try:
 1. **Demo: Forward Non-Interleaving** → Alice types `"hello"` and Bob types `"world"` offline inside `"[]"`. Click **Deliver Reversed + Duplicated** to deliver every packet backwards and twice! Both editors snap to `[helloworld]` with **TREES BIT-FOR-BIT IDENTICAL (SEC)**.
@@ -170,7 +172,7 @@ Want to feel what LemmaScript/Dafny actually protects you from? Try breaking one
    ```sh
    npm run verify:all
    ```
-   In ~40 seconds it builds the TypeScript + single-file app, verifies all **1,407 Dafny VCs**, simulates **1,000 Quint sync traces**, runs all **7 test suites** (including forward/backward non-interleaving and 3-replica chaos fuzzing), and replays **1,740 MBT steps** against real `FugueDoc` instances.
+   In ~40 seconds it typechecks and compiles the library, verifies all **1,407 Dafny VCs**, simulates **1,000 Quint sync traces**, runs all **8 test suites** (including forward/backward non-interleaving and 3-replica chaos fuzzing), replays **1,740 MBT steps** against real `FugueDoc` instances, runs the Node example, and builds the standalone React/Vite editor example.
 
 ---
 

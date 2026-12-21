@@ -21,10 +21,40 @@ New to CRDTs or Fugue? Start with **[TUTORIAL.md](TUTORIAL.md)** (15-minute hand
 - **`quint-connect` MBT ([`test/mbt.mjs`](test/mbt.mjs)):** Replays **60 traces / 1,740 verified steps** against two real `FugueDoc` instances, checking exact node sets, tombstones, pending buffer counts, and bit-for-bit tree convergence.
 - **Real bug caught during chaos testing:** Our 3-replica chaos fuzzer caught a classic CRDT sync bug in the first draft of `FugueDoc.getSyncState()` — using `max(counter)` per replica caused gaps under out-of-order delivery to be falsely marked as "already synced," stranding dependent ops in `pending`. Fixed by upgrading `SyncState` to a true **Dotted Version Vector** (`vv` contiguous prefix + `dots` above-gap set + `deleted`).
 
-## Quick Usage
+## Using as a Library (From Source)
+
+`fugue-lemmascript` has **zero runtime dependencies** (`package.json` has no `dependencies` block) and is designed to be consumed directly from source—no npm registry publish needed.
+
+### 1. Add it to your project's `package.json`
+
+From a local sibling checkout:
+
+```json
+{
+  "dependencies": {
+    "fugue-lemmascript": "file:../fugue-lemmascript"
+  }
+}
+```
+
+Or directly from GitHub (pinning a commit/tag recommended):
+
+```json
+{
+  "dependencies": {
+    "fugue-lemmascript": "github:midspiral/fugue-lemmascript"
+  }
+}
+```
+
+Then run `npm install` in your app. See [`examples/editor/`](examples/editor/) for a complete standalone React/Vite app wired up this exact way.
+
+### 2. Import directly in TypeScript (Vite, `tsx`, Bun, esbuild, Next.js)
+
+No build step is needed—the default export (`"."`) points directly to [`src/index.ts`](src/index.ts):
 
 ```ts
-import { FugueDoc } from "fugue-lemmascript"
+import { FugueDoc, applyTextDiff } from "fugue-lemmascript"
 
 const alice = new FugueDoc(1)
 const bob = new FugueDoc(2)
@@ -44,30 +74,55 @@ alice.toString() // "[helloworld]" (or "[worldhello]") — zero interleaving!
 bob.toString()   // identical!
 ```
 
+Wiring a controlled `<textarea>` or reactive UI takes just `applyTextDiff` and `subscribe`:
+
+```ts
+const unsub = doc.subscribe((d) => render(d.toString()))
+
+textarea.addEventListener("input", () => {
+  const ops = applyTextDiff(doc, textarea.value)
+  if (ops.length > 0) sendToPeers(ops)
+})
+```
+
+### 3. Plain Node.js ESM (no bundler / no `tsx`)
+
+If your consumer runs plain `node` without a TypeScript loader, build the compiled JS + `.d.ts` bundle once inside `fugue-lemmascript`:
+
+```sh
+npm run build:lib   # emits dist/index.js + dist/index.d.ts
+```
+
+and import `"fugue-lemmascript/dist"`.
+
 ## Layout
 
 ```
 src/fugue.ts          LemmaScript-verified canonical Fugue CRDT tree core
 src/fugue.dfy         Generated Dafny + additions-only acyclicity & tree-preservation proofs
 proofs/fugue_laws.dfy SEC, Idempotence, Commutativity, Traversal Bijection, Non-Interleaving, & Cursor Bijection (1,407 total VCs, 0 axioms)
-src/doc.ts            Ergonomic `FugueDoc` (Dotted Version Vector delta sync, causal buffer, cursor anchors, local undo/redo, JSON persistence)
-src/index.ts          Public library entrypoint
+src/doc.ts            Ergonomic `FugueDoc` (Dotted Version Vector delta sync, causal buffer, cursor anchors, local undo/redo, subscribe, applyTextDiff, JSON persistence)
+src/index.ts          Public library entrypoint (zero runtime dependencies)
 specs/sync.qnt        Quint offline/out-of-order/undo sync spec
 test/mbt.mjs          `quint-connect` MBT replaying 60 traces (1,740 steps) against real `FugueDoc`s
-test/fugue.test.ts    Forward & backward non-interleaving, 3-replica chaos fuzzing, anchors, undo/redo, delta sync
-src/App.tsx           Interactive Offline/Partition Studio + real Multi-Tab `BroadcastChannel` editor
+test/fugue.test.ts    Forward & backward non-interleaving, 3-replica chaos fuzzing, anchors, undo/redo, delta sync, subscribe/diff
+examples/editor/      Standalone React + Vite example app consuming `"fugue-lemmascript": "file:../.."` (Offline/Partition Studio + Multi-Tab `BroadcastChannel` editor)
+examples/node-sync.ts Minimal Node.js offline sync, undo, and persistence example
 ```
 
 ## Commands
 
 ```sh
-npm run dev         # Offline/Partition Studio + Live Multi-Tab BroadcastChannel editor (Vite)
-npm run build       # Typecheck + single-file production bundle
-npm run verify:core # Regenerate src/fugue.dfy.gen & verify all 1,407 Dafny VCs
-npm run quint:check # Quint typecheck + 2 scenarios + 1,000-trace sync simulation
-npm test            # Non-interleaving, 3-replica chaos fuzzer, anchors, undo/redo, delta sync
-npm run test:mbt    # Replay 60 Quint traces (1,740 steps) against 2 real FugueDocs
-npm run verify:all  # Everything end-to-end
+npm run build          # Typecheck + emit compiled JS & .d.ts into dist/
+npm run build:lib      # Emit dist/index.js + dist/index.d.ts for plain Node ESM
+npm run example:node   # Run minimal Node.js sync example (examples/node-sync.ts)
+npm --prefix examples/editor install && npm run dev   # Run standalone React/Vite demo
+npm run build:example  # Typecheck + single-file build of examples/editor
+npm run verify:core    # Regenerate src/fugue.dfy.gen & verify all 1,407 Dafny VCs
+npm run quint:check    # Quint typecheck + 2 scenarios + 1,000-trace sync simulation
+npm test               # Non-interleaving, 3-replica chaos fuzzer, anchors, undo/redo, delta sync, subscribe/diff
+npm run test:mbt       # Replay 60 Quint traces (1,740 steps) against 2 real FugueDocs
+npm run verify:all     # Everything end-to-end (library build, Dafny, Quint, tests, MBT, Node & editor examples)
 ```
 
 ## Scope & Limitations

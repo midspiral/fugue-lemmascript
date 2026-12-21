@@ -7,5 +7,5 @@
  *                     tombstone-safe cursor anchors, local undo/redo, JSON persistence)
  */
 
-export * from "./fugue"
-export * from "./doc"
+export * from "./fugue.js"
+export * from "./doc.js"

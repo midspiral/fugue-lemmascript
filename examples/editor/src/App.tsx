@@ -1,46 +1,15 @@
 import { useEffect, useRef, useState } from "react"
 import {
   FugueDoc,
+  applyTextDiff,
   collectSideChildren,
   type CursorAnchor,
   type FugueNode,
   type FugueOp,
   type SyncState,
-} from "./index"
+} from "fugue-lemmascript"
 
 type Tab = "studio" | "multitab"
-
-/** Minimal prefix/suffix diff translating a textarea edit into exact CRDT ops. */
-function applyTextareaDiff(doc: FugueDoc, nextText: string): FugueOp[] {
-  const prev = doc.toString()
-  if (prev === nextText) return []
-
-  let start = 0
-  while (start < prev.length && start < nextText.length && prev[start] === nextText[start]) {
-    start++
-  }
-  let prevEnd = prev.length
-  let nextEnd = nextText.length
-  while (
-    prevEnd > start &&
-    nextEnd > start &&
-    prev[prevEnd - 1] === nextText[nextEnd - 1]
-  ) {
-    prevEnd--
-    nextEnd--
-  }
-
-  const ops: FugueOp[] = []
-  const delCount = prevEnd - start
-  if (delCount > 0) {
-    ops.push(...doc.delete(start, delCount))
-  }
-  const insText = nextText.slice(start, nextEnd)
-  if (insText.length > 0) {
-    ops.push(...doc.insert(start, insText))
-  }
-  return ops
-}
 
 interface TreeRow {
   idx: number
@@ -361,7 +330,7 @@ export default function App() {
               <textarea
                 rows={4}
                 value={alice.toString()}
-                onChange={(e) => emitFrom(1, applyTextareaDiff(alice, e.target.value))}
+                onChange={(e) => emitFrom(1, applyTextDiff(alice, e.target.value))}
               />
               <div className="peer-actions">
                 <button
@@ -408,7 +377,7 @@ export default function App() {
               <textarea
                 rows={4}
                 value={bob.toString()}
-                onChange={(e) => emitFrom(2, applyTextareaDiff(bob, e.target.value))}
+                onChange={(e) => emitFrom(2, applyTextDiff(bob, e.target.value))}
               />
               <div className="peer-actions">
                 <button
@@ -510,7 +479,7 @@ export default function App() {
             rows={8}
             value={liveDoc.toString()}
             placeholder="Start typing here, then open a second tab..."
-            onChange={(e) => broadcastLiveOps(applyTextareaDiff(liveDoc, e.target.value))}
+            onChange={(e) => broadcastLiveOps(applyTextDiff(liveDoc, e.target.value))}
           />
         </main>
       )}

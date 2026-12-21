@@ -15,6 +15,7 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import {
   FugueDoc,
+  applyTextDiff,
   binaryFindNode,
   findNodeIndex,
   isValidTree,
@@ -261,4 +262,55 @@ test("Performance sanity: 1,000-character collaborative edit & sync finishes qui
   assert.equal(a.toString(), b.toString())
   assert.ok(a.toString() === "a".repeat(500) + "b".repeat(500) || a.toString() === "b".repeat(500) + "a".repeat(500))
   assert.ok(dt < 2000, `1,000-char sync took ${dt.toFixed(1)}ms`)
+})
+
+test("applyTextDiff and subscribe emit minimal CRDT ops and reactive notifications", () => {
+  const alice = new FugueDoc(1)
+  const bob = new FugueDoc(2)
+
+  const seen: string[] = []
+  const unsub = alice.subscribe((d) => seen.push(d.toString()))
+
+  const ops1 = applyTextDiff(alice, "hello world")
+  assert.equal(alice.toString(), "hello world")
+  assert.equal(ops1.length, 11)
+  assert.deepEqual(seen, ["hello world"])
+
+  // No-op diff emits 0 ops and does not fire listeners
+  assert.equal(applyTextDiff(alice, "hello world").length, 0)
+  assert.deepEqual(seen, ["hello world"])
+
+  // Replace "world" -> "fugue": deletes 5 chars, inserts 5 chars
+  const ops2 = applyTextDiff(alice, "hello fugue")
+  assert.equal(alice.toString(), "hello fugue")
+  assert.equal(ops2.length, 10)
+  assert.equal(seen[seen.length - 1], "hello fugue")
+
+  // Remote sync triggers bob's subscriber only when ops are newly applied (not on duplicates)
+  let bobCalls = 0
+  bob.subscribe(() => {
+    bobCalls += 1
+  })
+  bob.applyRemoteOps([...ops1, ...ops2])
+  assert.equal(bob.toString(), "hello fugue")
+  assert.equal(bobCalls, 1)
+  bob.applyRemoteOps([...ops1, ...ops2])
+  assert.equal(bobCalls, 1)
+
+  // Undo & redo notify after stacks are updated
+  const undoSnapshots: Array<{ text: string; canRedo: boolean }> = []
+  const unsubUndo = alice.subscribe((d) =>
+    undoSnapshots.push({ text: d.toString(), canRedo: d.canRedo() }),
+  )
+  alice.undo()
+  assert.equal(undoSnapshots.length, 1)
+  assert.equal(undoSnapshots[0].text, "hello ")
+  assert.equal(undoSnapshots[0].canRedo, true)
+  unsubUndo()
+
+  // Unsubscribe stops further notifications
+  unsub()
+  const countBefore = seen.length
+  alice.insert(alice.length, "!")
+  assert.equal(seen.length, countBefore)
 })

@@ -18,17 +18,19 @@ process.env.PATH = envWithLocalBins().PATH
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      !specifier.endsWith(".ts") &&
-      !specifier.endsWith(".mjs") &&
-      !specifier.endsWith(".js") &&
-      context.parentURL
-    ) {
+    if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL) {
       const base = dirname(fileURLToPath(context.parentURL))
-      const candidate = resolve(base, `${specifier}.ts`)
-      if (existsSync(candidate)) {
-        return nextResolve(pathToFileURL(candidate).href, context)
+      if (specifier.endsWith(".js")) {
+        const jsPath = resolve(base, specifier)
+        const tsPath = resolve(base, `${specifier.slice(0, -3)}.ts`)
+        if (!existsSync(jsPath) && existsSync(tsPath)) {
+          return nextResolve(pathToFileURL(tsPath).href, context)
+        }
+      } else if (!specifier.endsWith(".ts") && !specifier.endsWith(".mjs")) {
+        const candidate = resolve(base, `${specifier}.ts`)
+        if (existsSync(candidate)) {
+          return nextResolve(pathToFileURL(candidate).href, context)
+        }
       }
     }
     return nextResolve(specifier, context)

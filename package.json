@@ -2,33 +2,44 @@
   "name": "fugue-lemmascript",
   "version": "0.1.0",
   "description": "A formally verified, zero-dependency local-first Fugue text CRDT in TypeScript (LemmaScript + Dafny + Quint).",
+  "license": "MIT",
   "type": "module",
+  "types": "./src/index.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./dist": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
   },
+  "files": [
+    "src/index.ts",
+    "src/fugue.ts",
+    "src/doc.ts",
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
   "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
+    "build:lib": "tsc -p tsconfig.lib.json",
+    "build": "npm run typecheck && npm run build:lib",
+    "dev": "npm --prefix examples/editor run dev",
+    "build:example": "npm --prefix examples/editor run build",
+    "example:node": "tsx examples/node-sync.ts",
     "verify:core": "node scripts/verify.mjs dafny",
     "quint:check": "node scripts/verify.mjs quint-run",
     "test": "tsx --test test/fugue.test.ts",
     "test:mbt": "node test/mbt.mjs",
-    "verify:all": "npm run build && npm run verify:core && npm run quint:check && npm test && npm run test:mbt"
-  },
-  "dependencies": {
-    "react": "^19.2.0",
-    "react-dom": "^19.2.0"
+    "verify:all": "npm run build && npm run verify:core && npm run quint:check && npm test && npm run test:mbt && npm run example:node && npm run build:example"
   },
   "devDependencies": {
     "@informalsystems/quint": "latest",
     "@types/node": "^25.5.0",
-    "@types/react": "^19.2.0",
-    "@types/react-dom": "^19.2.0",
-    "@vitejs/plugin-react": "^4.5.0",
     "tsx": "^4.22.4",
-    "typescript": "^5.8.0",
-    "vite": "^6.2.0",
-    "vite-plugin-singlefile": "^2.3.3"
+    "typescript": "^5.8.0"
   }
 }

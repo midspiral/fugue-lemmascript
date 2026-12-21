@@ -4,6 +4,8 @@
  *
  * Capabilities:
  *   - `insert(index, text)` / `delete(index, length)` / `toString()` / `length`
+ *   - `subscribe(listener)` change notifications for reactive UIs
+ *   - `applyTextDiff(doc, nextText)` minimal prefix/suffix diff helper for controlled inputs
  *   - Causal pending buffer (`applyRemoteOps`) handling arbitrary out-of-order & duplicate delivery
  *   - Version-vector + tombstone-set delta sync (`getSyncState`, `exportDelta`, `applyDelta`)
  *   - Tombstone-safe anchored cursors (`createAnchor`, `resolveAnchor`)
@@ -27,7 +29,7 @@ import {
   type FugueId,
   type FugueNode,
   type FugueOp,
-} from "./fugue"
+} from "./fugue.js"
 
 export interface SyncState {
   /** Contiguous causal prefix per replica: every counter `1..vv[r]` is integrated. */
@@ -71,6 +73,7 @@ export class FugueDoc {
   private opHistoryKeys = new Set<string>()
   private undoStack: UndoEntry[] = []
   private redoStack: UndoEntry[] = []
+  private listeners = new Set<(doc: FugueDoc) => void>()
 
   // Read caches invalidated on every mutation
   private cachedText: string | null = null
@@ -87,6 +90,23 @@ export class FugueDoc {
   private invalidateCache(): void {
     this.cachedText = null
     this.cachedVisCount = null
+  }
+
+  private notify(): void {
+    for (const listener of this.listeners) {
+      listener(this)
+    }
+  }
+
+  /**
+   * Subscribe to document mutations (local edits, undo/redo, and applied remote ops).
+   * Returns an unsubscribe function.
+   */
+  subscribe(listener: (doc: FugueDoc) => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
   }
 
   private recordOp(op: FugueOp): void {
@@ -140,6 +160,14 @@ export class FugueDoc {
 
   /** Insert `text` at visible offset `index` (`0 <= index <= this.length`). */
   insert(index: number, text: string, recordUndo = true): FugueOp[] {
+    const ops = this.insertInternal(index, text, recordUndo)
+    if (ops.length > 0) {
+      this.notify()
+    }
+    return ops
+  }
+
+  private insertInternal(index: number, text: string, recordUndo: boolean): FugueOp[] {
     const clamped = Math.max(0, Math.min(index, this.length))
     if (text.length === 0) return []
 
@@ -202,6 +230,9 @@ export class FugueDoc {
     if (recordUndo && ops.length > 0) {
       this.undoStack.push({ kind: "delete", ids, values, anchor })
       this.redoStack = []
+    }
+    if (ops.length > 0) {
+      this.notify()
     }
     return ops
   }
@@ -282,6 +313,7 @@ export class FugueDoc {
 
     if (applied > 0) {
       this.invalidateCache()
+      this.notify()
     }
     return { applied, pending: this.pending.length }
   }
@@ -376,12 +408,15 @@ export class FugueDoc {
       }
       this.invalidateCache()
       this.redoStack.push(entry)
+      if (ops.length > 0) {
+        this.notify()
+      }
       return ops
     }
 
     // Undoing a delete -> re-insert values at the resolved anchor position with fresh IDs
     const pos = this.resolveAnchor(entry.anchor)
-    const ops = this.insert(pos, entry.values.join(""), false)
+    const ops = this.insertInternal(pos, entry.values.join(""), false)
     const newIds = ops
       .filter((o): o is Extract<FugueOp, { tag: "insert" }> => o.tag === "insert")
       .map((o) => o.id)
@@ -391,6 +426,9 @@ export class FugueDoc {
       values: entry.values,
       anchor: entry.anchor,
     })
+    if (ops.length > 0) {
+      this.notify()
+    }
     return ops
   }
 
@@ -401,7 +439,7 @@ export class FugueDoc {
 
     if (entry.kind === "insert") {
       const pos = this.resolveAnchor(entry.anchor)
-      const ops = this.insert(pos, entry.values.join(""), false)
+      const ops = this.insertInternal(pos, entry.values.join(""), false)
       const newIds = ops
         .filter((o): o is Extract<FugueOp, { tag: "insert" }> => o.tag === "insert")
         .map((o) => o.id)
@@ -411,6 +449,9 @@ export class FugueDoc {
         values: entry.values,
         anchor: entry.anchor,
       })
+      if (ops.length > 0) {
+        this.notify()
+      }
       return ops
     }
 
@@ -426,6 +467,9 @@ export class FugueDoc {
     }
     this.invalidateCache()
     this.undoStack.push(entry)
+    if (ops.length > 0) {
+      this.notify()
+    }
     return ops
   }
 
@@ -477,4 +521,39 @@ export class FugueDoc {
     }
     return true
   }
+}
+
+/**
+ * Minimal common-prefix / common-suffix diff translating a controlled `<textarea>`
+ * or `<input>` value update (`nextText`) into exact Fugue CRDT `delete` / `insert` ops.
+ */
+export function applyTextDiff(doc: FugueDoc, nextText: string): FugueOp[] {
+  const prev = doc.toString()
+  if (prev === nextText) return []
+
+  let start = 0
+  while (start < prev.length && start < nextText.length && prev[start] === nextText[start]) {
+    start++
+  }
+  let prevEnd = prev.length
+  let nextEnd = nextText.length
+  while (
+    prevEnd > start &&
+    nextEnd > start &&
+    prev[prevEnd - 1] === nextText[nextEnd - 1]
+  ) {
+    prevEnd--
+    nextEnd--
+  }
+
+  const ops: FugueOp[] = []
+  const delCount = prevEnd - start
+  if (delCount > 0) {
+    ops.push(...doc.delete(start, delCount))
+  }
+  const insText = nextText.slice(start, nextEnd)
+  if (insText.length > 0) {
+    ops.push(...doc.insert(start, insText))
+  }
+  return ops
 }

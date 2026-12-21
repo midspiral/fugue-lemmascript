@@ -1,0 +1,5 @@
+{
+  "proof-files": {
+    "src/fugue.ts": ["proofs/fugue_laws.dfy"]
+  }
+}

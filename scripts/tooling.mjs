@@ -1,0 +1,40 @@
+import { existsSync } from "node:fs"
+import { delimiter, resolve } from "node:path"
+
+export function resolveLsRoot() {
+  const candidates = [
+    process.env.LEMMASCRIPT_ROOT,
+    process.env.LEMMASCRIPT,
+    ".tooling/LemmaScript",
+    "../LemmaScript",
+  ].filter(Boolean)
+  for (const dir of candidates) {
+    const root = resolve(dir)
+    if (existsSync(resolve(root, "tools/dist/lsc.js"))) return root
+  }
+  throw new Error("Build LemmaScript first (or set LEMMASCRIPT_ROOT).")
+}
+
+export function resolveLscCli() {
+  return resolve(resolveLsRoot(), "tools/dist/lsc.js")
+}
+
+export function resolveLsqCli() {
+  const candidates = [
+    process.env.LEMMASCRIPT_QUINT_ROOT,
+    ".tooling/lemmascript-quint",
+    "../lemmascript-quint",
+  ].filter(Boolean)
+  for (const dir of candidates) {
+    const cli = resolve(dir, "dist/cli.js")
+    if (existsSync(cli)) return cli
+  }
+  throw new Error("Build lemmascript-quint first (or set LEMMASCRIPT_QUINT_ROOT).")
+}
+
+export function envWithLocalBins(extra = {}) {
+  const localBin = resolve("node_modules/.bin")
+  const curPath = process.env.PATH || ""
+  const nextPath = existsSync(localBin) ? `${localBin}${delimiter}${curPath}` : curPath
+  return { ...process.env, PATH: nextPath, LEMMASCRIPT: resolveLsRoot(), ...extra }
+}

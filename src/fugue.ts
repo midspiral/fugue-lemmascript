@@ -1,0 +1,581 @@
+//@ backend dafny
+
+/**
+ * Verified Fugue Text CRDT Core (`fugue-lemmascript`).
+ *
+ * Faithful clean-slate TypeScript implementation of the Fugue tree algorithm
+ * (Weidner & Kleppmann, "The Art of the Fugue", 2023), verified directly in
+ * Dafny via LemmaScript with zero axioms (`src/fugue.dfy` + `proofs/fugue_laws.dfy`):
+ *
+ *   1. Canonical ID-sorted tree invariants & acyclicity (`isValidTree`)
+ *   2. Binary-search node lookup (`findNodeIndex`)
+ *   3. Exact Strong Eventual Consistency (`ApplyOpIdempotent`, `ApplyOpCommutative`,
+ *      `StrongEventualConsistency` across arbitrary causal delivery orders)
+ *   4. In-order Fugue tree traversal bijection (`TraversalBijection`)
+ *   5. Subtree contiguity & Forward + Backward Non-Interleaving (`FugueNonInterleaving`)
+ *   6. Exact Fugue left/right attachment (`planInsert`) & tombstone-safe cursor anchors
+ */
+
+export interface FugueId {
+  replica: number
+  counter: number
+}
+
+export type Side = "left" | "right"
+
+export type AnchorBias = "left" | "right"
+
+export interface FugueNode {
+  id: FugueId
+  parent: FugueId
+  side: Side
+  value: string
+  deleted: boolean
+}
+
+export type FugueOp =
+  | { tag: "insert"; id: FugueId; parent: FugueId; side: Side; value: string }
+  | { tag: "delete"; target: FugueId }
+
+export interface InsertPlan {
+  parent: FugueId
+  side: Side
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Part 1: Total Order on CRDT IDs
+// ═══════════════════════════════════════════════════════════════
+
+//@ pure
+export function isRootId(id: FugueId): boolean {
+  //@ verify
+  return id.replica === 0 && id.counter === 0
+}
+
+//@ pure
+export function isValidNodeId(id: FugueId): boolean {
+  //@ verify
+  return id.replica > 0 && id.counter > 0
+}
+
+//@ pure
+export function idEq(a: FugueId, b: FugueId): boolean {
+  //@ verify
+  return a.replica === b.replica && a.counter === b.counter
+}
+
+//@ pure
+export function idLess(a: FugueId, b: FugueId): boolean {
+  //@ verify
+  return a.replica < b.replica || (a.replica === b.replica && a.counter < b.counter)
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Part 2: Canonical Sorted Tree Predicates & Binary Search
+// ═══════════════════════════════════════════════════════════════
+
+//@ pure
+//@ inline-ensures
+export function strictlySortedFrom(nodes: FugueNode[], idx: number): boolean {
+  //@ verify
+  //@ requires 0 <= idx && idx <= nodes.length
+  //@ ensures \result <==> forall(a: number, b: number, idx <= a && a < b && b < nodes.length ==> idLess(nodes[a].id, nodes[b].id))
+  //@ decreases nodes.length - idx
+  if (idx + 1 >= nodes.length) return true
+  return idLess(nodes[idx].id, nodes[idx + 1].id) && strictlySortedFrom(nodes, idx + 1)
+}
+
+//@ pure
+//@ inline-ensures
+export function strictlySortedById(nodes: FugueNode[]): boolean {
+  //@ verify
+  //@ ensures \result <==> forall(a: number, b: number, 0 <= a && a < b && b < nodes.length ==> idLess(nodes[a].id, nodes[b].id))
+  return strictlySortedFrom(nodes, 0)
+}
+
+//@ pure
+//@ inline-ensures
+export function findNodeLinearFrom(nodes: FugueNode[], target: FugueId, idx: number): number {
+  //@ verify
+  //@ requires 0 <= idx && idx <= nodes.length
+  //@ ensures \result === -1 || (idx <= \result && \result < nodes.length && idEq(nodes[\result].id, target))
+  //@ ensures \result === -1 ==> forall(k: number, idx <= k && k < nodes.length ==> !idEq(nodes[k].id, target))
+  //@ decreases nodes.length - idx
+  if (idx === nodes.length) return -1
+  if (idEq(nodes[idx].id, target)) return idx
+  return findNodeLinearFrom(nodes, target, idx + 1)
+}
+
+//@ pure
+//@ inline-ensures
+export function findNodeIndex(nodes: FugueNode[], target: FugueId): number {
+  //@ verify
+  //@ requires strictlySortedById(nodes)
+  //@ ensures \result === -1 || (0 <= \result && \result < nodes.length && idEq(nodes[\result].id, target))
+  //@ ensures \result === -1 ==> forall(k: number, 0 <= k && k < nodes.length ==> !idEq(nodes[k].id, target))
+  return findNodeLinearFrom(nodes, target, 0)
+}
+
+/** O(log N) binary search proved equivalent to `findNodeIndex`. */
+export function binaryFindNode(nodes: FugueNode[], target: FugueId): number {
+  //@ verify
+  //@ requires strictlySortedById(nodes)
+  //@ ensures \result === findNodeIndex(nodes, target)
+  let lo = 0
+  let hi = nodes.length
+  while (lo < hi) {
+    //@ invariant 0 <= lo && lo <= hi && hi <= nodes.length
+    //@ invariant forall(k: number, 0 <= k && k < lo ==> idLess(nodes[k].id, target))
+    //@ invariant forall(k: number, hi <= k && k < nodes.length ==> idLess(target, nodes[k].id))
+    //@ decreases hi - lo
+    const mid = lo + Math.floor((hi - lo) / 2)
+    if (idEq(nodes[mid].id, target)) {
+      return mid
+    }
+    if (idLess(nodes[mid].id, target)) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  return -1
+}
+
+//@ pure
+//@ inline-ensures
+export function findInsertPosFrom(nodes: FugueNode[], target: FugueId, idx: number): number {
+  //@ verify
+  //@ requires strictlySortedById(nodes)
+  //@ requires 0 <= idx && idx <= nodes.length
+  //@ ensures idx <= \result && \result <= nodes.length
+  //@ ensures forall(k: number, idx <= k && k < \result ==> idLess(nodes[k].id, target))
+  //@ ensures \result < nodes.length ==> !idLess(nodes[\result].id, target)
+  //@ decreases nodes.length - idx
+  if (idx === nodes.length) return idx
+  if (!idLess(nodes[idx].id, target)) return idx
+  return findInsertPosFrom(nodes, target, idx + 1)
+}
+
+//@ pure
+//@ inline-ensures
+export function findInsertPos(nodes: FugueNode[], target: FugueId): number {
+  //@ verify
+  //@ requires strictlySortedById(nodes)
+  //@ ensures 0 <= \result && \result <= nodes.length
+  //@ ensures forall(k: number, 0 <= k && k < \result ==> idLess(nodes[k].id, target))
+  //@ ensures \result < nodes.length ==> !idLess(nodes[\result].id, target)
+  return findInsertPosFrom(nodes, target, 0)
+}
+
+//@ pure
+//@ inline-ensures
+export function parentsExistFrom(nodes: FugueNode[], idx: number): boolean {
+  //@ verify
+  //@ requires strictlySortedById(nodes)
+  //@ requires 0 <= idx && idx <= nodes.length
+  //@ ensures \result <==> forall(k: number, idx <= k && k < nodes.length ==> (k === 0 || findNodeIndex(nodes, nodes[k].parent) >= 0))
+  //@ decreases nodes.length - idx
+  if (idx === nodes.length) return true
+  if (idx > 0 && findNodeIndex(nodes, nodes[idx].parent) < 0) return false
+  return parentsExistFrom(nodes, idx + 1)
+}
+
+//@ pure
+//@ inline-ensures
+export function parentsExist(nodes: FugueNode[]): boolean {
+  //@ verify
+  //@ requires strictlySortedById(nodes)
+  //@ ensures \result <==> forall(k: number, 1 <= k && k < nodes.length ==> findNodeIndex(nodes, nodes[k].parent) >= 0)
+  return parentsExistFrom(nodes, 0)
+}
+
+//@ pure
+export function reachesRoot(nodes: FugueNode[], idx: number, steps: number): boolean {
+  //@ verify
+  //@ requires strictlySortedById(nodes)
+  //@ requires parentsExist(nodes)
+  //@ requires 0 <= idx && idx < nodes.length
+  //@ requires steps >= 0
+  //@ decreases steps
+  if (idx === 0) return true
+  if (steps === 0) return false
+  const p = findNodeIndex(nodes, nodes[idx].parent)
+  if (p < 0) return false
+  return reachesRoot(nodes, p, steps - 1)
+}
+
+//@ pure
+//@ lemma-ensures
+export function allReachRootFrom(nodes: FugueNode[], idx: number): boolean {
+  //@ verify
+  //@ requires strictlySortedById(nodes)
+  //@ requires parentsExist(nodes)
+  //@ requires 0 <= idx && idx <= nodes.length
+  //@ ensures \result <==> forall(k: number, idx <= k && k < nodes.length ==> reachesRoot(nodes, k, nodes.length))
+  //@ decreases nodes.length - idx
+  if (idx === nodes.length) return true
+  return reachesRoot(nodes, idx, nodes.length) && allReachRootFrom(nodes, idx + 1)
+}
+
+//@ pure
+export function isValidTree(nodes: FugueNode[]): boolean {
+  //@ verify
+  if (nodes.length === 0) return false
+  if (!isRootId(nodes[0].id) || !nodes[0].deleted) return false
+  if (!strictlySortedById(nodes)) return false
+  if (!parentsExist(nodes)) return false
+  return allReachRootFrom(nodes, 0)
+}
+
+//@ pure
+//@ inline-ensures
+export function makeInitialTree(): FugueNode[] {
+  //@ verify
+  //@ ensures isValidTree(\result)
+  //@ ensures \result.length === 1
+  return [
+    {
+      id: { replica: 0, counter: 0 },
+      parent: { replica: 0, counter: 0 },
+      side: "right",
+      value: "",
+      deleted: true,
+    },
+  ]
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Part 3: Causal Readiness & Pure Canonical CRDT Integration
+// ═══════════════════════════════════════════════════════════════
+
+//@ pure
+export function canApplyOp(nodes: FugueNode[], op: FugueOp): boolean {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  if (op.tag === "insert") {
+    if (!isValidNodeId(op.id)) return false
+    if (findNodeIndex(nodes, op.parent) < 0) return false
+    const existing = findNodeIndex(nodes, op.id)
+    if (existing >= 0) {
+      const n = nodes[existing]
+      return idEq(n.parent, op.parent) && n.side === op.side && n.value === op.value
+    }
+    return true
+  }
+  return isValidNodeId(op.target) && findNodeIndex(nodes, op.target) >= 0
+}
+
+//@ pure
+//@ lemma-ensures
+export function integrateInsert(
+  nodes: FugueNode[],
+  id: FugueId,
+  parent: FugueId,
+  side: Side,
+  value: string,
+): FugueNode[] {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires isValidNodeId(id)
+  //@ requires findNodeIndex(nodes, parent) >= 0
+  //@ ensures isValidTree(\result)
+  //@ ensures findNodeIndex(\result, id) >= 0
+  //@ ensures findNodeIndex(nodes, id) >= 0 ==> \result.length === nodes.length
+  //@ ensures findNodeIndex(nodes, id) < 0 ==> \result.length === nodes.length + 1
+  if (findNodeIndex(nodes, id) >= 0) {
+    return nodes
+  }
+  const pos = findInsertPos(nodes, id)
+  const newNode: FugueNode = { id, parent, side, value, deleted: false }
+  return [...nodes.slice(0, pos), newNode, ...nodes.slice(pos)]
+}
+
+//@ pure
+//@ lemma-ensures
+export function integrateDelete(nodes: FugueNode[], target: FugueId): FugueNode[] {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires isValidNodeId(target)
+  //@ requires findNodeIndex(nodes, target) >= 0
+  //@ ensures isValidTree(\result)
+  //@ ensures \result.length === nodes.length
+  //@ ensures \result[findNodeIndex(nodes, target)].deleted
+  const idx = findNodeIndex(nodes, target)
+  const cur = nodes[idx]
+  if (cur.deleted) return nodes
+  const updated: FugueNode = {
+    id: cur.id,
+    parent: cur.parent,
+    side: cur.side,
+    value: cur.value,
+    deleted: true,
+  }
+  return [...nodes.slice(0, idx), updated, ...nodes.slice(idx + 1)]
+}
+
+//@ pure
+//@ lemma-ensures
+export function applyOp(nodes: FugueNode[], op: FugueOp): FugueNode[] {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires canApplyOp(nodes, op)
+  //@ ensures isValidTree(\result)
+  if (op.tag === "insert") {
+    return integrateInsert(nodes, op.id, op.parent, op.side, op.value)
+  }
+  return integrateDelete(nodes, op.target)
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Part 4: Deterministic Fugue In-Order Tree Traversal
+// ═══════════════════════════════════════════════════════════════
+
+//@ pure
+//@ inline-ensures
+export function collectSideChildrenFrom(
+  nodes: FugueNode[],
+  parentId: FugueId,
+  side: Side,
+  idx: number,
+): number[] {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires 1 <= idx && idx <= nodes.length
+  //@ ensures \result.length <= nodes.length - idx
+  //@ ensures forall(k: number, 0 <= k && k < \result.length ==> idx <= \result[k] && \result[k] < nodes.length && idEq(nodes[\result[k]].parent, parentId) && nodes[\result[k]].side === side)
+  //@ ensures forall(a: number, b: number, 0 <= a && a < b && b < \result.length ==> \result[a] < \result[b])
+  //@ decreases nodes.length - idx
+  if (idx === nodes.length) return []
+  const rest = collectSideChildrenFrom(nodes, parentId, side, idx + 1)
+  if (idEq(nodes[idx].parent, parentId) && nodes[idx].side === side) {
+    return [idx, ...rest]
+  }
+  return rest
+}
+
+//@ pure
+//@ inline-ensures
+export function collectSideChildren(nodes: FugueNode[], parentId: FugueId, side: Side): number[] {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ ensures \result.length <= nodes.length
+  //@ ensures forall(k: number, 0 <= k && k < \result.length ==> 1 <= \result[k] && \result[k] < nodes.length && idEq(nodes[\result[k]].parent, parentId) && nodes[\result[k]].side === side)
+  //@ ensures forall(a: number, b: number, 0 <= a && a < b && b < \result.length ==> \result[a] < \result[b])
+  return collectSideChildrenFrom(nodes, parentId, side, 1)
+}
+
+//@ pure
+//@ inline-ensures
+export function traverseSubtree(nodes: FugueNode[], idx: number, fuel: number): number[] {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires 0 <= idx && idx < nodes.length
+  //@ requires fuel >= 0
+  //@ ensures forall(k: number, 0 <= k && k < \result.length ==> 0 <= \result[k] && \result[k] < nodes.length)
+  //@ decreases fuel * (nodes.length + 3)
+  if (fuel === 0) return []
+  const lefts = collectSideChildren(nodes, nodes[idx].id, "left")
+  const rights = collectSideChildren(nodes, nodes[idx].id, "right")
+  const leftOrder = traverseChildren(nodes, lefts, 0, fuel - 1)
+  const rightOrder = traverseChildren(nodes, rights, 0, fuel - 1)
+  return [...leftOrder, idx, ...rightOrder]
+}
+
+//@ pure
+//@ inline-ensures
+export function traverseChildren(
+  nodes: FugueNode[],
+  children: number[],
+  pos: number,
+  fuel: number,
+): number[] {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires children.length <= nodes.length
+  //@ requires 0 <= pos && pos <= children.length
+  //@ requires forall(k: number, 0 <= k && k < children.length ==> 0 <= children[k] && children[k] < nodes.length)
+  //@ requires fuel >= 0
+  //@ ensures forall(k: number, 0 <= k && k < \result.length ==> 0 <= \result[k] && \result[k] < nodes.length)
+  //@ decreases fuel * (nodes.length + 3) + (children.length - pos) + 1
+  if (pos === children.length) return []
+  const head = traverseSubtree(nodes, children[pos], fuel)
+  const tail = traverseChildren(nodes, children, pos + 1, fuel)
+  return [...head, ...tail]
+}
+
+//@ pure
+//@ inline-ensures
+export function traverseTree(nodes: FugueNode[]): number[] {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ ensures forall(k: number, 0 <= k && k < \result.length ==> 0 <= \result[k] && \result[k] < nodes.length)
+  return traverseSubtree(nodes, 0, nodes.length + 1)
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Part 5: Visible Text Projection, Cursor Anchors & Fugue `planInsert`
+// ═══════════════════════════════════════════════════════════════
+
+//@ pure
+//@ inline-ensures
+export function filterVisibleFrom(nodes: FugueNode[], order: number[], idx: number): number[] {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires forall(k: number, 0 <= k && k < order.length ==> 0 <= order[k] && order[k] < nodes.length)
+  //@ requires 0 <= idx && idx <= order.length
+  //@ ensures forall(k: number, 0 <= k && k < \result.length ==> 0 <= \result[k] && \result[k] < nodes.length && !nodes[\result[k]].deleted)
+  //@ decreases order.length - idx
+  if (idx === order.length) return []
+  const rest = filterVisibleFrom(nodes, order, idx + 1)
+  if (!nodes[order[idx]].deleted) {
+    return [order[idx], ...rest]
+  }
+  return rest
+}
+
+//@ pure
+//@ inline-ensures
+export function visibleOrder(nodes: FugueNode[]): number[] {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ ensures forall(k: number, 0 <= k && k < \result.length ==> 0 <= \result[k] && \result[k] < nodes.length && !nodes[\result[k]].deleted)
+  return filterVisibleFrom(nodes, traverseTree(nodes), 0)
+}
+
+//@ pure
+export function visibleCount(nodes: FugueNode[]): number {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  return visibleOrder(nodes).length
+}
+
+//@ pure
+export function nodeAtVisibleIndex(nodes: FugueNode[], visIdx: number): FugueId {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires 0 <= visIdx && visIdx < visibleCount(nodes)
+  const vis = visibleOrder(nodes)
+  return nodes[vis[visIdx]].id
+}
+
+//@ pure
+//@ inline-ensures
+export function findInOrderFrom(
+  nodes: FugueNode[],
+  order: number[],
+  target: FugueId,
+  idx: number,
+): number {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires forall(k: number, 0 <= k && k < order.length ==> 0 <= order[k] && order[k] < nodes.length)
+  //@ requires 0 <= idx && idx <= order.length
+  //@ ensures \result === -1 || (idx <= \result && \result < order.length && idEq(nodes[order[\result]].id, target))
+  //@ decreases order.length - idx
+  if (idx === order.length) return -1
+  if (idEq(nodes[order[idx]].id, target)) return idx
+  return findInOrderFrom(nodes, order, target, idx + 1)
+}
+
+//@ pure
+export function visibleIndexOf(nodes: FugueNode[], target: FugueId): number {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  return findInOrderFrom(nodes, visibleOrder(nodes), target, 0)
+}
+
+//@ pure
+//@ inline-ensures
+export function countVisibleBefore(
+  nodes: FugueNode[],
+  order: number[],
+  target: FugueId,
+  bias: AnchorBias,
+  idx: number,
+): number {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires forall(k: number, 0 <= k && k < order.length ==> 0 <= order[k] && order[k] < nodes.length)
+  //@ requires 0 <= idx && idx <= order.length
+  //@ ensures 0 <= \result && \result <= filterVisibleFrom(nodes, order, idx).length
+  //@ decreases order.length - idx
+  if (idx === order.length) return 0
+  const nodeIdx = order[idx]
+  const isVis = !nodes[nodeIdx].deleted
+  if (idEq(nodes[nodeIdx].id, target)) {
+    return bias === "right" && isVis ? 1 : 0
+  }
+  const rest = countVisibleBefore(nodes, order, target, bias, idx + 1)
+  return (isVis ? 1 : 0) + rest
+}
+
+/**
+ * Resolves a cursor anchor (`anchorId`, `bias`) to a safe visible cursor offset
+ * in `[0, visibleCount(nodes)]` — even if `anchorId` was concurrently deleted
+ * by a remote peer!
+ */
+//@ pure
+//@ inline-ensures
+export function resolveAnchor(nodes: FugueNode[], anchorId: FugueId, bias: AnchorBias): number {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ ensures 0 <= \result && \result <= visibleCount(nodes)
+  return countVisibleBefore(nodes, traverseTree(nodes), anchorId, bias, 0)
+}
+
+//@ pure
+//@ inline-ensures
+export function leftmostDescendant(nodes: FugueNode[], idx: number, fuel: number): number {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires 0 <= idx && idx < nodes.length
+  //@ requires fuel >= 0
+  //@ ensures 0 <= \result && \result < nodes.length
+  //@ decreases fuel
+  if (fuel === 0) return idx
+  const lefts = collectSideChildren(nodes, nodes[idx].id, "left")
+  if (lefts.length === 0) return idx
+  return leftmostDescendant(nodes, lefts[0], fuel - 1)
+}
+
+/**
+ * Exact Fugue insertion attachment rule (Weidner & Kleppmann 2023):
+ *   - Let `leftOrigin` be the visible character immediately before `visIdx` (or ROOT if `visIdx === 0`).
+ *   - If `leftOrigin` has no right children: attach as a `right` child of `leftOrigin`.
+ *   - Otherwise: find `rightOrigin` = leftmost descendant of `leftOrigin`'s first right child
+ *     (guaranteed to have no left children!) and attach as a `left` child of `rightOrigin`.
+ */
+//@ pure
+//@ inline-ensures
+export function planInsert(nodes: FugueNode[], visIdx: number): InsertPlan {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires 0 <= visIdx && visIdx <= visibleCount(nodes)
+  //@ ensures findNodeIndex(nodes, \result.parent) >= 0
+  const vis = visibleOrder(nodes)
+  const leftIdx = visIdx === 0 ? 0 : vis[visIdx - 1]
+  const rights = collectSideChildren(nodes, nodes[leftIdx].id, "right")
+  if (rights.length === 0) {
+    return { parent: nodes[leftIdx].id, side: "right" }
+  }
+  const rightOriginIdx = leftmostDescendant(nodes, rights[0], nodes.length)
+  return { parent: nodes[rightOriginIdx].id, side: "left" }
+}
+
+//@ pure
+export function renderFromOrder(nodes: FugueNode[], vis: number[], idx: number): string {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires forall(k: number, 0 <= k && k < vis.length ==> 0 <= vis[k] && vis[k] < nodes.length)
+  //@ requires 0 <= idx && idx <= vis.length
+  //@ decreases vis.length - idx
+  if (idx === vis.length) return ""
+  return nodes[vis[idx]].value + renderFromOrder(nodes, vis, idx + 1)
+}
+
+//@ pure
+export function renderText(nodes: FugueNode[]): string {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  return renderFromOrder(nodes, visibleOrder(nodes), 0)
+}

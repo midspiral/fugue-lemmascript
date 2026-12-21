@@ -1,0 +1,71 @@
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup Dafny
+        uses: dafny-lang/setup-dafny-action@v1
+        with:
+          dafny-version: '4.11.0'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install library and example dependencies
+        run: |
+          npm ci
+          npm --prefix examples/editor ci
+
+      - uses: actions/checkout@v6
+        with:
+          repository: midspiral/LemmaScript
+          ref: main
+          path: .tooling/LemmaScript
+
+      - name: Build LemmaScript
+        working-directory: .tooling/LemmaScript
+        run: npm ci && npm run build
+
+      - uses: actions/checkout@v6
+        with:
+          repository: midspiral/lemmascript-quint
+          ref: main
+          path: .tooling/lemmascript-quint
+
+      - name: Build lemmascript-quint
+        working-directory: .tooling/lemmascript-quint
+        run: npm ci && npm run build
+
+      - name: Run full verification stack (Dafny, Quint, tests, MBT, examples)
+        env:
+          LEMMASCRIPT_ROOT: ${{ github.workspace }}/.tooling/LemmaScript
+          LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/.tooling/lemmascript-quint
+        run: npm run verify:all
+
+      - name: Smoke-test plain Node ESM dist export
+        run: node --input-type=module -e 'import { FugueDoc, applyTextDiff } from "./dist/index.js"; const d = new FugueDoc(1); applyTextDiff(d, "ok"); if (d.toString() !== "ok") process.exit(1);'
+
+      - name: Ensure committed proof files are clean
+        run: git diff --exit-code -- src/fugue.dfy proofs/fugue_laws.dfy

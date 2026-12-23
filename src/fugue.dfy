@@ -29,6 +29,8 @@ datatype FugueOp = insert(id: FugueId, parent: FugueId, side: Side, value: strin
 
 datatype InsertPlan = InsertPlan(parent: FugueId, side: Side)
 
+datatype ChildIndex = ChildIndex(lefts: seq<seq<int>>, rights: seq<seq<int>>)
+
 function isRootId(id: FugueId): bool
 {
   ((id.replica == 0) && (id.counter == 0))
@@ -285,6 +287,68 @@ lemma DeletePreservesReachesRoot(
   }
 }
 
+function noLeftRootChildrenFrom(nodes: seq<FugueNode>, idx: int): bool
+  requires (0 <= idx)
+  requires (idx <= |nodes|)
+  decreases (|nodes| - idx)
+{
+  ((idx == |nodes|) || (if (((idx > 0) && isRootId(nodes[idx].parent)) && nodes[idx].side.left?) then false else noLeftRootChildrenFrom(nodes, (idx + 1))))
+}
+
+lemma NoLeftRootChildrenElim(nodes: seq<FugueNode>, idx: int, k: int)
+  requires 0 <= idx <= k < |nodes|
+  requires noLeftRootChildrenFrom(nodes, idx)
+  ensures k == 0 || !(isRootId(nodes[k].parent) && nodes[k].side.left?)
+  decreases k - idx
+{
+  if idx < k {
+    NoLeftRootChildrenElim(nodes, idx + 1, k);
+  }
+}
+
+lemma NoLeftRootChildrenIntro(nodes: seq<FugueNode>, idx: int)
+  requires 0 <= idx <= |nodes|
+  requires forall k: int :: idx <= k < |nodes| ==> (k == 0 || !(isRootId(nodes[k].parent) && nodes[k].side.left?))
+  ensures noLeftRootChildrenFrom(nodes, idx)
+  decreases |nodes| - idx
+{
+  if idx < |nodes| {
+    NoLeftRootChildrenIntro(nodes, idx + 1);
+  }
+}
+
+lemma NoLeftRootChildrenCounterexample(nodes: seq<FugueNode>, idx: int) returns (bad: int)
+  requires 0 <= idx <= |nodes|
+  requires !noLeftRootChildrenFrom(nodes, idx)
+  ensures idx <= bad < |nodes| && bad > 0 && isRootId(nodes[bad].parent) && nodes[bad].side.left?
+  decreases |nodes| - idx
+{
+  if idx > 0 && isRootId(nodes[idx].parent) && nodes[idx].side.left? {
+    bad := idx;
+  } else {
+    bad := NoLeftRootChildrenCounterexample(nodes, idx + 1);
+  }
+}
+
+lemma noLeftRootChildrenFrom_ensures(nodes: seq<FugueNode>, idx: int)
+  requires (0 <= idx)
+  requires (idx <= |nodes|)
+  ensures (noLeftRootChildrenFrom(nodes, idx) <==> forall k: int :: ((idx <= k) ==> (k < |nodes|) ==> ((k == 0) || !((isRootId(nodes[k].parent) && nodes[k].side.left?)))))
+{
+  if noLeftRootChildrenFrom(nodes, idx) {
+    forall k: int
+      ensures (idx <= k) ==> (k < |nodes|) ==> ((k == 0) || !((isRootId(nodes[k].parent) && nodes[k].side.left?)))
+    {
+      if idx <= k && k < |nodes| {
+        NoLeftRootChildrenElim(nodes, idx, k);
+      }
+    }
+  } else {
+    var bad := NoLeftRootChildrenCounterexample(nodes, idx);
+    assert idx <= bad < |nodes| && bad > 0 && isRootId(nodes[bad].parent) && nodes[bad].side.left?;
+  }
+}
+
 function isValidTree(nodes: seq<FugueNode>): bool
 {
   if (|nodes| == 0) then
@@ -296,10 +360,13 @@ function isValidTree(nodes: seq<FugueNode>): bool
       if !(strictlySortedById(nodes)) then
         false
       else
-        if !(parentsExist(nodes)) then
+        if !(noLeftRootChildrenFrom(nodes, 0)) then
           false
         else
-          allReachRootFrom(nodes, 0)
+          if !(parentsExist(nodes)) then
+            false
+          else
+            allReachRootFrom(nodes, 0)
 }
 
 function makeInitialTree(): (res: seq<FugueNode>)
@@ -317,15 +384,18 @@ function canApplyOp(nodes: seq<FugueNode>, op: FugueOp): bool
       if !(isValidNodeId(i_op_id)) then
         false
       else
-        if (findNodeIndex(nodes, i_op_parent) < 0) then
+        if (isRootId(i_op_parent) && i_op_side.left?) then
           false
         else
-          var existing := findNodeIndex(nodes, i_op_id);
-          if (existing >= 0) then
-            var n := nodes[existing];
-            ((idEq(n.parent, i_op_parent) && (n.side == i_op_side)) && (n.value == i_op_value))
+          if (findNodeIndex(nodes, i_op_parent) < 0) then
+            false
           else
-            true
+            var existing := findNodeIndex(nodes, i_op_id);
+            if (existing >= 0) then
+              var n := nodes[existing];
+              ((idEq(n.parent, i_op_parent) && (n.side == i_op_side)) && (n.value == i_op_value))
+            else
+              true
     case delete(i_op_target) =>
       (isValidNodeId(i_op_target) && (findNodeIndex(nodes, i_op_target) >= 0))
   }
@@ -334,6 +404,7 @@ function canApplyOp(nodes: seq<FugueNode>, op: FugueOp): bool
 function integrateInsert(nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string): seq<FugueNode>
   requires isValidTree(nodes)
   requires isValidNodeId(id)
+  requires !((isRootId(parent) && side.left?))
   requires (findNodeIndex(nodes, parent) >= 0)
 {
   if (findNodeIndex(nodes, id) >= 0) then
@@ -347,6 +418,7 @@ function integrateInsert(nodes: seq<FugueNode>, id: FugueId, parent: FugueId, si
 lemma integrateInsert_ensures(nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string)
   requires isValidTree(nodes)
   requires isValidNodeId(id)
+  requires !((isRootId(parent) && side.left?))
   requires (findNodeIndex(nodes, parent) >= 0)
   ensures isValidTree(integrateInsert(nodes, id, parent, side, value))
   ensures (findNodeIndex(integrateInsert(nodes, id, parent, side, value), id) >= 0)
@@ -364,6 +436,17 @@ lemma integrateInsert_ensures(nodes: seq<FugueNode>, id: FugueId, parent: FugueI
   assert pos >= 1;
   assert res[0] == nodes[0];
   assert strictlySortedById(res);
+  forall k: int | 1 <= k < |res|
+    ensures !(isRootId(res[k].parent) && res[k].side.left?)
+  {
+    if k != pos {
+      var oldK := if k < pos then k else k - 1;
+      assert res[k] == nodes[oldK];
+      NoLeftRootChildrenElim(nodes, 0, oldK);
+    }
+  }
+  NoLeftRootChildrenIntro(res, 0);
+  assert noLeftRootChildrenFrom(res, 0);
   assert idEq(res[pos].id, id);
   assert findNodeIndex(res, id) == pos;
   forall k: int | 1 <= k < |res|
@@ -432,18 +515,25 @@ lemma integrateDelete_ensures(nodes: seq<FugueNode>, target: FugueId)
   assert idx >= 1;
   assert res == (nodes[0..idx] + [FugueNode(nodes[idx].id, nodes[idx].parent, nodes[idx].side, nodes[idx].value, true)]) + nodes[(idx + 1)..];
   forall i | 0 <= i < |nodes|
-    ensures res[i].id == nodes[i].id && res[i].parent == nodes[i].parent
+    ensures res[i].id == nodes[i].id && res[i].parent == nodes[i].parent && res[i].side == nodes[i].side
   {
     if i < idx {
       assert res[i] == nodes[i];
     } else if i == idx {
-      assert res[i].id == nodes[i].id && res[i].parent == nodes[i].parent;
+      assert res[i].id == nodes[i].id && res[i].parent == nodes[i].parent && res[i].side == nodes[i].side;
     } else {
       assert res[i] == nodes[i];
     }
   }
   assert res[0] == nodes[0];
   assert strictlySortedById(res);
+  forall k: int | 1 <= k < |res|
+    ensures !(isRootId(res[k].parent) && res[k].side.left?)
+  {
+    NoLeftRootChildrenElim(nodes, 0, k);
+  }
+  NoLeftRootChildrenIntro(res, 0);
+  assert noLeftRootChildrenFrom(res, 0);
   forall k: int | 1 <= k < |res|
     ensures findNodeIndex(res, res[k].parent) >= 0
   {
@@ -834,24 +924,28 @@ method canApplyOpFast(nodes: seq<FugueNode>, op: FugueOp) returns (res: bool)
       if !(i_t3) {
         return false;
       }
-      var i_t4 := binaryFindNode(nodes, op.parent);
-      if (i_t4 < 0) {
+      var i_t4 := isRootId(op.parent);
+      if (i_t4 && op.side.left?) {
         return false;
       }
-      var i_t5 := binaryFindNode(nodes, op.id);
-      var existing := i_t5;
+      var i_t5 := binaryFindNode(nodes, op.parent);
+      if (i_t5 < 0) {
+        return false;
+      }
+      var i_t6 := binaryFindNode(nodes, op.id);
+      var existing := i_t6;
       if (existing >= 0) {
         var n := nodes[existing];
-        var i_t6 := idEq(n.parent, op.parent);
-        return ((i_t6 && (n.side == op.side)) && (n.value == op.value));
+        var i_t7 := idEq(n.parent, op.parent);
+        return ((i_t7 && (n.side == op.side)) && (n.value == op.value));
       }
       return true;
     case delete(_) =>
-      var i_t7 := isValidNodeId(op.target);
-      var i_branch0 := i_t7;
+      var i_t8 := isValidNodeId(op.target);
+      var i_branch0 := i_t8;
       if i_branch0 {
-        var i_t8 := binaryFindNode(nodes, op.target);
-        i_branch0 := (i_t8 >= 0);
+        var i_t9 := binaryFindNode(nodes, op.target);
+        i_branch0 := (i_t9 >= 0);
       }
       return i_branch0;
   }
@@ -864,17 +958,17 @@ method applyOpFast(nodes: seq<FugueNode>, op: FugueOp) returns (res: seq<FugueNo
 {
   match op {
     case insert(_, _, _, _) =>
-      var i_t9 := binaryFindNode(nodes, op.id);
-      if (i_t9 >= 0) {
+      var i_t10 := binaryFindNode(nodes, op.id);
+      if (i_t10 >= 0) {
         return nodes;
       }
-      var i_t10 := binaryFindInsertPos(nodes, op.id);
-      var pos := i_t10;
+      var i_t11 := binaryFindInsertPos(nodes, op.id);
+      var pos := i_t11;
       var newNode := FugueNode(op.id, op.parent, op.side, op.value, false);
       return ((nodes[0..pos] + [newNode]) + nodes[pos..]);
     case delete(_) =>
-      var i_t11 := binaryFindNode(nodes, op.target);
-      var idx := i_t11;
+      var i_t12 := binaryFindNode(nodes, op.target);
+      var idx := i_t12;
       var cur := nodes[idx];
       if cur.deleted {
         return nodes;
@@ -882,6 +976,38 @@ method applyOpFast(nodes: seq<FugueNode>, op: FugueOp) returns (res: seq<FugueNo
       var updated := FugueNode(cur.id, cur.parent, cur.side, cur.value, true);
       return ((nodes[0..idx] + [updated]) + nodes[(idx + 1)..]);
   }
+}
+
+method findIdIndex(ids: seq<FugueId>, target: FugueId) returns (res: int)
+  ensures (res == findIdInListFrom(ids, target, 0))
+{
+  var i := 0;
+  while (i < |ids|)
+    invariant (0 <= i)
+    invariant (i <= |ids|)
+    invariant forall k: int :: ((0 <= k) ==> (k < i) ==> !(idEq(ids[k], target)))
+    invariant findIdInListFrom(ids, target, 0) == findIdInListFrom(ids, target, i)
+    decreases (|ids| - i)
+  {
+    var i_t13 := idEq(ids[i], target);
+    if i_t13 {
+      return i;
+    }
+    i := (i + 1);
+  }
+  return -1;
+}
+
+method remapIdFast(id: FugueId, oldIds: seq<FugueId>, newIds: seq<FugueId>) returns (res: FugueId)
+  requires (|oldIds| == |newIds|)
+  ensures (res == remapId(id, oldIds, newIds))
+{
+  var i_t14 := findIdIndex(oldIds, id);
+  var k := i_t14;
+  if (k >= 0) {
+    return newIds[k];
+  }
+  return id;
 }
 
 method remapIdList(ids: seq<FugueId>, oldIds: seq<FugueId>, newIds: seq<FugueId>) returns (res: seq<FugueId>)
@@ -898,8 +1024,8 @@ method remapIdList(ids: seq<FugueId>, oldIds: seq<FugueId>, newIds: seq<FugueId>
     invariant forall j: int :: ((0 <= j) ==> (j < i) ==> (out[j] == remapId(ids[j], oldIds, newIds)))
     decreases (|ids| - i)
   {
-    var i_t12 := remapId(ids[i], oldIds, newIds);
-    out := (out + [i_t12]);
+    var i_t15 := remapIdFast(ids[i], oldIds, newIds);
+    out := (out + [i_t15]);
     i := (i + 1);
   }
   return out;
@@ -914,9 +1040,9 @@ method remapUndoEntry(entry: UndoEntry, oldIds: seq<FugueId>, newIds: seq<FugueI
   ensures (res.anchor.id == remapId(entry.anchor.id, oldIds, newIds))
   ensures (res.anchor.bias == entry.anchor.bias)
 {
-  var i_t13 := remapIdList(entry.ids, oldIds, newIds);
-  var i_t14 := remapId(entry.anchor.id, oldIds, newIds);
-  return UndoEntry(entry.kind, i_t13, entry.values, CursorAnchor(i_t14, entry.anchor.bias));
+  var i_t16 := remapIdList(entry.ids, oldIds, newIds);
+  var i_t17 := remapIdFast(entry.anchor.id, oldIds, newIds);
+  return UndoEntry(entry.kind, i_t16, entry.values, CursorAnchor(i_t17, entry.anchor.bias));
 }
 
 method remapUndoStack(stack: seq<UndoEntry>, oldIds: seq<FugueId>, newIds: seq<FugueId>) returns (res: seq<UndoEntry>)
@@ -933,9 +1059,489 @@ method remapUndoStack(stack: seq<UndoEntry>, oldIds: seq<FugueId>, newIds: seq<F
     invariant forall k: int :: ((0 <= k) ==> (k < i) ==> ((((((out[k].kind == stack[k].kind) && (out[k].values == stack[k].values)) && (|out[k].ids| == |stack[k].ids|)) && (out[k].anchor.id == remapId(stack[k].anchor.id, oldIds, newIds))) && (out[k].anchor.bias == stack[k].anchor.bias)) && forall j: int :: ((0 <= j) ==> (j < |stack[k].ids|) ==> (out[k].ids[j] == remapId(stack[k].ids[j], oldIds, newIds)))))
     decreases (|stack| - i)
   {
-    var i_t15 := remapUndoEntry(stack[i], oldIds, newIds);
-    out := (out + [i_t15]);
+    var i_t18 := remapUndoEntry(stack[i], oldIds, newIds);
+    out := (out + [i_t18]);
     i := (i + 1);
   }
   return out;
+}
+
+ghost function {:opaque} CollectSideChildrenPrefix(nodes: seq<FugueNode>, parentId: FugueId, side: Side, limit: int): seq<int>
+  requires isValidTree(nodes)
+  requires 1 <= limit <= |nodes|
+  decreases limit - 1
+{
+  if limit == 1 then []
+  else
+    var prev := CollectSideChildrenPrefix(nodes, parentId, side, limit - 1);
+    if idEq(nodes[limit - 1].parent, parentId) && nodes[limit - 1].side == side then
+      prev + [limit - 1]
+    else
+      prev
+}
+
+lemma CollectSideChildrenPrefixSplit(nodes: seq<FugueNode>, parentId: FugueId, side: Side, idx: int)
+  requires isValidTree(nodes)
+  requires 1 <= idx <= |nodes|
+  ensures CollectSideChildrenPrefix(nodes, parentId, side, idx) + collectSideChildrenFrom(nodes, parentId, side, idx) ==
+          collectSideChildren(nodes, parentId, side)
+  decreases idx - 1
+{
+  reveal CollectSideChildrenPrefix();
+  if idx > 1 {
+    CollectSideChildrenPrefixSplit(nodes, parentId, side, idx - 1);
+    assert collectSideChildrenFrom(nodes, parentId, side, idx - 1) ==
+      (if idEq(nodes[idx - 1].parent, parentId) && nodes[idx - 1].side == side
+       then [idx - 1] + collectSideChildrenFrom(nodes, parentId, side, idx)
+       else collectSideChildrenFrom(nodes, parentId, side, idx));
+  }
+}
+
+method buildChildIndex(nodes: seq<FugueNode>) returns (res: ChildIndex)
+  requires isValidTree(nodes)
+  ensures (|res.lefts| == |nodes|)
+  ensures (|res.rights| == |nodes|)
+  ensures forall p: int :: ((0 <= p) ==> (p < |nodes|) ==> (res.lefts[p] == collectSideChildren(nodes, nodes[p].id, Side.left)))
+  ensures forall p: int :: ((0 <= p) ==> (p < |nodes|) ==> (res.rights[p] == collectSideChildren(nodes, nodes[p].id, Side.right)))
+{
+  reveal CollectSideChildrenPrefix();
+  var lefts: seq<seq<int>> := [];
+  var rights: seq<seq<int>> := [];
+  var z := 0;
+  while (z < |nodes|)
+    invariant (0 <= z)
+    invariant (z <= |nodes|)
+    invariant (|lefts| == z)
+    invariant (|rights| == z)
+    invariant forall p: int :: ((0 <= p) ==> (p < z) ==> ((|lefts[p]| == 0) && (|rights[p]| == 0)))
+    decreases (|nodes| - z)
+  {
+    lefts := (lefts + [[]]);
+    rights := (rights + [[]]);
+    z := (z + 1);
+  }
+  var i := 1;
+  while (i < |nodes|)
+    invariant (1 <= i)
+    invariant (i <= |nodes|)
+    invariant (|lefts| == |nodes|)
+    invariant (|rights| == |nodes|)
+    invariant forall p: int :: 0 <= p < |nodes| ==>
+      lefts[p] == CollectSideChildrenPrefix(nodes, nodes[p].id, Side.left, i) &&
+      rights[p] == CollectSideChildrenPrefix(nodes, nodes[p].id, Side.right, i)
+    decreases (|nodes| - i)
+  {
+    var i_t19 := binaryFindNode(nodes, nodes[i].parent);
+    var p := i_t19;
+    assert 0 <= p < |nodes| && idEq(nodes[p].id, nodes[i].parent);
+    forall q: int | 0 <= q < |nodes| && q != p
+      ensures !idEq(nodes[i].parent, nodes[q].id)
+    {
+      if q < p {
+        assert idLess(nodes[q].id, nodes[p].id);
+      } else {
+        assert idLess(nodes[p].id, nodes[q].id);
+      }
+    }
+    if nodes[i].side.left? {
+      lefts := lefts[p := (lefts[p] + [i])];
+    } else {
+      rights := rights[p := (rights[p] + [i])];
+    }
+    i := (i + 1);
+  }
+  forall p: int | 0 <= p < |nodes|
+    ensures lefts[p] == collectSideChildren(nodes, nodes[p].id, Side.left)
+    ensures rights[p] == collectSideChildren(nodes, nodes[p].id, Side.right)
+  {
+    CollectSideChildrenPrefixSplit(nodes, nodes[p].id, Side.left, |nodes|);
+    CollectSideChildrenPrefixSplit(nodes, nodes[p].id, Side.right, |nodes|);
+  }
+  return ChildIndex(lefts, rights);
+}
+
+ghost function TreeDepthFrom(nodes: seq<FugueNode>, idx: int, steps: nat): nat
+  requires isValidTree(nodes) && 0 <= idx < |nodes|
+  decreases steps
+{
+  if idx == 0 || steps == 0 then 0
+  else 1 + TreeDepthFrom(nodes, findNodeIndex(nodes, nodes[idx].parent), steps - 1)
+}
+
+lemma TreeDepthFromExact(nodes: seq<FugueNode>, idx: int, s1: nat, s2: nat)
+  requires isValidTree(nodes) && 0 <= idx < |nodes|
+  requires reachesRoot(nodes, idx, s1) && s1 <= s2
+  ensures TreeDepthFrom(nodes, idx, s1) == TreeDepthFrom(nodes, idx, s2)
+  ensures TreeDepthFrom(nodes, idx, s1) <= s1
+  decreases s1
+{
+  if idx != 0 {
+    var p := findNodeIndex(nodes, nodes[idx].parent);
+    TreeDepthFromExact(nodes, p, s1 - 1, s2 - 1);
+  }
+}
+
+ghost function NodeDepthFast(nodes: seq<FugueNode>, idx: int): nat
+  requires isValidTree(nodes) && 0 <= idx < |nodes|
+{
+  TreeDepthFrom(nodes, idx, |nodes|)
+}
+
+ghost function FrameFuel(nodes: seq<FugueNode>, idx: int): nat
+  requires isValidTree(nodes) && 0 <= idx < |nodes|
+{
+  if NodeDepthFast(nodes, idx) <= |nodes| then |nodes| + 1 - NodeDepthFast(nodes, idx) else 1
+}
+
+lemma FrameFuelChild(nodes: seq<FugueNode>, p: int, c: int)
+  requires isValidTree(nodes) && 0 <= p < |nodes| && 1 <= c < |nodes|
+  requires idEq(nodes[c].parent, nodes[p].id)
+  ensures NodeDepthFast(nodes, c) <= |nodes| && NodeDepthFast(nodes, p) < |nodes|
+  ensures NodeDepthFast(nodes, c) == NodeDepthFast(nodes, p) + 1
+  ensures FrameFuel(nodes, p) >= 2 && FrameFuel(nodes, c) == FrameFuel(nodes, p) - 1
+{
+  ValidTreeReachesRoot(nodes, c);
+  assert findNodeIndex(nodes, nodes[c].parent) == p by {
+    var q := findNodeIndex(nodes, nodes[c].parent);
+    if q < p {
+      assert idLess(nodes[q].id, nodes[p].id);
+    } else if p < q {
+      assert idLess(nodes[p].id, nodes[q].id);
+    }
+  }
+  assert reachesRoot(nodes, p, |nodes| - 1);
+  TreeDepthFromExact(nodes, c, |nodes|, |nodes|);
+  TreeDepthFromExact(nodes, p, |nodes| - 1, |nodes|);
+}
+
+ghost predicate ValidFrame(nodes: seq<FugueNode>, f: int)
+{
+  (-|nodes| <= f < 0) || (0 <= f < |nodes|)
+}
+
+ghost function {:opaque} EvalFrame(nodes: seq<FugueNode>, f: int): seq<int>
+  requires isValidTree(nodes) && ValidFrame(nodes, f)
+{
+  if f < 0 then [-f - 1]
+  else traverseSubtree(nodes, f, FrameFuel(nodes, f))
+}
+
+ghost function {:opaque} FrameWeight(nodes: seq<FugueNode>, f: int): nat
+  requires isValidTree(nodes) && ValidFrame(nodes, f)
+{
+  if f < 0 then 1
+  else 2 * |traverseSubtree(nodes, f, FrameFuel(nodes, f))|
+}
+
+lemma EvalFrameRoot(nodes: seq<FugueNode>)
+  requires isValidTree(nodes)
+  ensures ValidFrame(nodes, 0) && EvalFrame(nodes, 0) == traverseTree(nodes)
+{
+  reveal EvalFrame();
+  assert FrameFuel(nodes, 0) == |nodes| + 1;
+}
+
+lemma EvalFrameEmit(nodes: seq<FugueNode>, f: int)
+  requires isValidTree(nodes) && ValidFrame(nodes, f) && f < 0
+  ensures EvalFrame(nodes, f) == [-f - 1] && FrameWeight(nodes, f) == 1
+{
+  reveal EvalFrame();
+  reveal FrameWeight();
+}
+
+lemma EvalFrameChildNode(nodes: seq<FugueNode>, p: int, c: int)
+  requires isValidTree(nodes) && 0 <= p < |nodes| && 1 <= c < |nodes|
+  requires idEq(nodes[c].parent, nodes[p].id)
+  ensures FrameFuel(nodes, p) >= 2 && FrameFuel(nodes, c) == FrameFuel(nodes, p) - 1
+  ensures ValidFrame(nodes, c)
+  ensures EvalFrame(nodes, c) == traverseSubtree(nodes, c, FrameFuel(nodes, p) - 1)
+  ensures FrameWeight(nodes, c) == 2 * |traverseSubtree(nodes, c, FrameFuel(nodes, p) - 1)|
+{
+  FrameFuelChild(nodes, p, c);
+  reveal EvalFrame();
+  reveal FrameWeight();
+}
+
+lemma EvalFrameExpand(nodes: seq<FugueNode>, u: int)
+  requires isValidTree(nodes) && 0 <= u < |nodes|
+  ensures var ff := FrameFuel(nodes, u);
+          var l := collectSideChildren(nodes, nodes[u].id, Side.left);
+          var r := collectSideChildren(nodes, nodes[u].id, Side.right);
+          ff >= 1 &&
+          EvalFrame(nodes, u) == (traverseChildren(nodes, l, 0, ff - 1) + [u]) + traverseChildren(nodes, r, 0, ff - 1) &&
+          FrameWeight(nodes, u) == 2 * |traverseChildren(nodes, l, 0, ff - 1)| + 2 + 2 * |traverseChildren(nodes, r, 0, ff - 1)|
+{
+  ValidTreeReachesRoot(nodes, u);
+  TreeDepthFromExact(nodes, u, |nodes|, |nodes|);
+  reveal EvalFrame();
+  reveal FrameWeight();
+}
+
+lemma TraverseChildrenStep(nodes: seq<FugueNode>, children: seq<int>, pos: int, fuel: nat)
+  requires isValidTree(nodes)
+  requires |children| <= |nodes| && 0 <= pos < |children|
+  requires forall k :: 0 <= k < |children| ==> 0 <= children[k] < |nodes|
+  ensures traverseChildren(nodes, children, pos, fuel) ==
+          traverseSubtree(nodes, children[pos], fuel) + traverseChildren(nodes, children, pos + 1, fuel)
+{
+}
+
+ghost function {:opaque} EvalStack(nodes: seq<FugueNode>, stack: seq<int>): seq<int>
+  requires isValidTree(nodes)
+  requires forall k :: 0 <= k < |stack| ==> ValidFrame(nodes, stack[k])
+  decreases |stack|
+{
+  if |stack| == 0 then []
+  else EvalFrame(nodes, stack[|stack| - 1]) + EvalStack(nodes, stack[..|stack| - 1])
+}
+
+ghost function {:opaque} StackWeight(nodes: seq<FugueNode>, stack: seq<int>): nat
+  requires isValidTree(nodes)
+  requires forall k :: 0 <= k < |stack| ==> ValidFrame(nodes, stack[k])
+  decreases |stack|
+{
+  if |stack| == 0 then 0
+  else FrameWeight(nodes, stack[|stack| - 1]) + StackWeight(nodes, stack[..|stack| - 1])
+}
+
+lemma EvalStackEmpty(nodes: seq<FugueNode>)
+  requires isValidTree(nodes)
+  ensures EvalStack(nodes, []) == [] && StackWeight(nodes, []) == 0
+{
+  reveal EvalStack();
+  reveal StackWeight();
+}
+
+lemma EvalStackPush(nodes: seq<FugueNode>, s: seq<int>, f: int)
+  requires isValidTree(nodes)
+  requires forall k :: 0 <= k < |s| ==> ValidFrame(nodes, s[k])
+  requires ValidFrame(nodes, f)
+  ensures EvalStack(nodes, s + [f]) == EvalFrame(nodes, f) + EvalStack(nodes, s)
+  ensures StackWeight(nodes, s + [f]) == FrameWeight(nodes, f) + StackWeight(nodes, s)
+{
+  reveal EvalStack();
+  reveal StackWeight();
+  assert (s + [f])[..|s|] == s;
+}
+
+lemma EvalStackPop(nodes: seq<FugueNode>, s: seq<int>)
+  requires isValidTree(nodes)
+  requires |s| > 0
+  requires forall k :: 0 <= k < |s| ==> ValidFrame(nodes, s[k])
+  ensures EvalStack(nodes, s) == EvalFrame(nodes, s[|s| - 1]) + EvalStack(nodes, s[..|s| - 1])
+  ensures StackWeight(nodes, s) == FrameWeight(nodes, s[|s| - 1]) + StackWeight(nodes, s[..|s| - 1])
+{
+  reveal EvalStack();
+  reveal StackWeight();
+}
+
+method traverseTreeWithIndex(nodes: seq<FugueNode>, index: ChildIndex) returns (res: seq<int>)
+  requires isValidTree(nodes)
+  requires (|index.lefts| == |nodes|)
+  requires (|index.rights| == |nodes|)
+  requires forall p: int :: ((0 <= p) ==> (p < |nodes|) ==> (index.lefts[p] == collectSideChildren(nodes, nodes[p].id, Side.left)))
+  requires forall p: int :: ((0 <= p) ==> (p < |nodes|) ==> (index.rights[p] == collectSideChildren(nodes, nodes[p].id, Side.right)))
+  ensures (res == traverseTree(nodes))
+{
+  var out: seq<int> := [];
+  var stack := [0];
+  EvalFrameRoot(nodes);
+  EvalStackEmpty(nodes);
+  EvalStackPush(nodes, [], 0);
+  assert [] + [0] == [0];
+  assert EvalStack(nodes, stack) == traverseTree(nodes);
+  while (|stack| > 0)
+    invariant forall m :: 0 <= m < |stack| ==> ValidFrame(nodes, stack[m])
+    invariant out + EvalStack(nodes, stack) == traverseTree(nodes)
+    decreases StackWeight(nodes, stack)
+  {
+    ghost var oldStack := stack;
+    ghost var oldWeight := StackWeight(nodes, stack);
+    EvalStackPop(nodes, oldStack);
+    var frame := stack[(|stack| - 1)];
+    stack := (if (|stack| > 0) then stack[0..(|stack| - 1)] else stack);
+    ghost var restStack := stack;
+    assert restStack == oldStack[..|oldStack| - 1];
+    if (frame < 0) {
+      EvalFrameEmit(nodes, frame);
+      out := (out + [((-(frame)) - 1)]);
+      assert out + EvalStack(nodes, stack) == traverseTree(nodes);
+      assert StackWeight(nodes, stack) == oldWeight - 1;
+    } else {
+      EvalFrameExpand(nodes, frame);
+      ghost var ff := FrameFuel(nodes, frame);
+      var r := index.rights[frame];
+      var j := |r|;
+      assert traverseChildren(nodes, r, |r|, ff - 1) == [];
+      assert {:split_here} true;
+      while (j > 0)
+        invariant (0 <= j)
+        invariant (j <= |r|)
+        invariant forall m :: 0 <= m < |stack| ==> ValidFrame(nodes, stack[m])
+        invariant EvalStack(nodes, stack) == traverseChildren(nodes, r, j, ff - 1) + EvalStack(nodes, restStack)
+        invariant StackWeight(nodes, stack) == 2 * |traverseChildren(nodes, r, j, ff - 1)| + StackWeight(nodes, restStack)
+        decreases j
+      {
+        j := (j - 1);
+        ghost var prevStack := stack;
+        EvalFrameChildNode(nodes, frame, r[j]);
+        EvalStackPush(nodes, prevStack, r[j]);
+        TraverseChildrenStep(nodes, r, j, ff - 1);
+        assert EvalFrame(nodes, r[j]) + (traverseChildren(nodes, r, j + 1, ff - 1) + EvalStack(nodes, restStack)) ==
+               (EvalFrame(nodes, r[j]) + traverseChildren(nodes, r, j + 1, ff - 1)) + EvalStack(nodes, restStack);
+        stack := (stack + [r[j]]);
+      }
+      assert {:split_here} true;
+      ghost var afterR := stack;
+      ghost var rSeq := traverseChildren(nodes, r, 0, ff - 1);
+      EvalFrameEmit(nodes, -(frame + 1));
+      EvalStackPush(nodes, afterR, -(frame + 1));
+      stack := (stack + [(-((frame + 1)))]);
+      ghost var afterMid := stack;
+      var l := index.lefts[frame];
+      var k := |l|;
+      assert traverseChildren(nodes, l, |l|, ff - 1) == [];
+      assert {:split_here} true;
+      while (k > 0)
+        invariant (0 <= k)
+        invariant (k <= |l|)
+        invariant forall m :: 0 <= m < |stack| ==> ValidFrame(nodes, stack[m])
+        invariant EvalStack(nodes, stack) == traverseChildren(nodes, l, k, ff - 1) + EvalStack(nodes, afterMid)
+        invariant StackWeight(nodes, stack) == 2 * |traverseChildren(nodes, l, k, ff - 1)| + StackWeight(nodes, afterMid)
+        decreases k
+      {
+        k := (k - 1);
+        assert {:split_here} true;
+        ghost var prevStack := stack;
+        EvalFrameChildNode(nodes, frame, l[k]);
+        assert {:split_here} true;
+        EvalStackPush(nodes, prevStack, l[k]);
+        TraverseChildrenStep(nodes, l, k, ff - 1);
+        assert {:split_here} true;
+        assert EvalFrame(nodes, l[k]) + (traverseChildren(nodes, l, k + 1, ff - 1) + EvalStack(nodes, afterMid)) ==
+               (EvalFrame(nodes, l[k]) + traverseChildren(nodes, l, k + 1, ff - 1)) + EvalStack(nodes, afterMid);
+        assert {:split_here} true;
+        stack := (stack + [l[k]]);
+      }
+      assert {:split_here} true;
+      assert EvalStack(nodes, stack) == EvalFrame(nodes, frame) + EvalStack(nodes, restStack);
+      assert StackWeight(nodes, stack) == oldWeight - 1;
+    }
+  }
+  EvalStackEmpty(nodes);
+  return out;
+}
+
+method traverseTreeFast(nodes: seq<FugueNode>) returns (res: seq<int>)
+  requires isValidTree(nodes)
+  ensures (res == traverseTree(nodes))
+{
+  var i_t20 := buildChildIndex(nodes);
+  var index := i_t20;
+  var i_t21 := traverseTreeWithIndex(nodes, index);
+  return i_t21;
+}
+
+method visibleOrderFast(nodes: seq<FugueNode>, order: seq<int>) returns (res: seq<int>)
+  requires isValidTree(nodes)
+  requires forall k: int :: ((0 <= k) ==> (k < |order|) ==> ((0 <= order[k]) && (order[k] < |nodes|)))
+  ensures (res == filterVisibleFrom(nodes, order, 0))
+{
+  var vis: seq<int> := [];
+  var i := 0;
+  while (i < |order|)
+    invariant (0 <= i)
+    invariant (i <= |order|)
+    invariant vis + filterVisibleFrom(nodes, order, i) == filterVisibleFrom(nodes, order, 0)
+    decreases (|order| - i)
+  {
+    var idx := order[i];
+    ghost var rest := filterVisibleFrom(nodes, order, i + 1);
+    if !(nodes[idx].deleted) {
+      assert filterVisibleFrom(nodes, order, i) == [idx] + rest;
+      vis := (vis + [idx]);
+    } else {
+      assert filterVisibleFrom(nodes, order, i) == rest;
+    }
+    i := (i + 1);
+  }
+  return vis;
+}
+
+method renderFromOrderFast(nodes: seq<FugueNode>, vis: seq<int>) returns (res: string)
+  requires isValidTree(nodes)
+  requires forall k: int :: ((0 <= k) ==> (k < |vis|) ==> ((0 <= vis[k]) && (vis[k] < |nodes|)))
+  ensures (res == renderFromOrder(nodes, vis, 0))
+{
+  var out := "";
+  var i := 0;
+  while (i < |vis|)
+    invariant (0 <= i)
+    invariant (i <= |vis|)
+    invariant out + renderFromOrder(nodes, vis, i) == renderFromOrder(nodes, vis, 0)
+    decreases (|vis| - i)
+  {
+    out := (out + nodes[vis[i]].value);
+    i := (i + 1);
+  }
+  return out;
+}
+
+method resolveAnchorFast(nodes: seq<FugueNode>, order: seq<int>, anchorId: FugueId, bias: AnchorBias) returns (res: int)
+  requires isValidTree(nodes)
+  requires forall k: int :: ((0 <= k) ==> (k < |order|) ==> ((0 <= order[k]) && (order[k] < |nodes|)))
+  ensures (res == countVisibleBefore(nodes, order, anchorId, bias, 0))
+{
+  var count := 0;
+  var i := 0;
+  while (i < |order|)
+    invariant (0 <= i)
+    invariant (i <= |order|)
+    invariant count + countVisibleBefore(nodes, order, anchorId, bias, i) == countVisibleBefore(nodes, order, anchorId, bias, 0)
+    decreases (|order| - i)
+  {
+    var nodeIdx := order[i];
+    var isVis := !(nodes[nodeIdx].deleted);
+    var i_t22 := idEq(nodes[nodeIdx].id, anchorId);
+    if i_t22 {
+      return (if (bias.right? && isVis) then (count + 1) else count);
+    }
+    if isVis {
+      count := (count + 1);
+    }
+    i := (i + 1);
+  }
+  return count;
+}
+
+method planInsertFast(nodes: seq<FugueNode>, index: ChildIndex, vis: seq<int>, visIdx: int) returns (res: InsertPlan)
+  requires isValidTree(nodes)
+  requires (|index.lefts| == |nodes|)
+  requires (|index.rights| == |nodes|)
+  requires forall p: int :: ((0 <= p) ==> (p < |nodes|) ==> (index.lefts[p] == collectSideChildren(nodes, nodes[p].id, Side.left)))
+  requires forall p: int :: ((0 <= p) ==> (p < |nodes|) ==> (index.rights[p] == collectSideChildren(nodes, nodes[p].id, Side.right)))
+  requires (vis == visibleOrder(nodes))
+  requires (0 <= visIdx)
+  requires (visIdx <= |vis|)
+  ensures (res == planInsert(nodes, visIdx))
+{
+  var leftIdx := (if (visIdx == 0) then 0 else vis[(visIdx - 1)]);
+  var rights := index.rights[leftIdx];
+  if (|rights| == 0) {
+    return InsertPlan(nodes[leftIdx].id, Side.right);
+  }
+  var cur := rights[0];
+  var fuel := |nodes|;
+  while ((fuel > 0) && (|index.lefts[cur]| > 0))
+    invariant (0 <= cur)
+    invariant (cur < |nodes|)
+    invariant (0 <= fuel)
+    invariant (fuel <= |nodes|)
+    invariant (leftmostDescendant(nodes, cur, fuel) == leftmostDescendant(nodes, rights[0], |nodes|))
+    decreases fuel
+  {
+    cur := index.lefts[cur][0];
+    fuel := (fuel - 1);
+  }
+  return InsertPlan(nodes[cur].id, Side.left);
 }

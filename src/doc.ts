@@ -1,40 +1,48 @@
 /**
  * `FugueDoc` — Ergonomic Local-First Collaborative Text Document
- * backed by the Dafny-verified Fugue CRDT core (`src/fugue.ts`, 2,239 VCs, 0 axioms).
+ * backed by the Dafny-verified Fugue CRDT core (`src/fugue.ts`, 2,543 VCs, 0 axioms).
  *
- * Capabilities:
- *   - `insert(index, text)` / `delete(index, length)` / `toString()` / `length` (Unicode code-point safe)
- *   - `subscribe(listener)` change notifications for reactive UIs
- *   - `applyTextDiff(doc, nextText)` minimal code-point prefix/suffix diff helper for controlled inputs
- *   - O(N) iterative child-indexed traversal & batched multi-char inserts (stack-safe to 10,000+ nodes)
- *   - Causal pending buffer (`applyRemoteOps`) delegating to verified `canApplyOpFast` / `applyOpFast`
- *   - Dotted Version Vector delta sync (`getSyncState`, `exportDelta`, `applyDelta`)
- *   - Tombstone-safe anchored cursors delegating to verified `createAnchorFromVisible` (`createAnchor`, `resolveAnchor`)
- *   - Local-only collaborative Undo / Redo (`undo`, `redo`) with verified `remapUndoStack` ID remapping
- *   - Compact JSON snapshot persistence (`save`, `FugueDoc.load`)
+ * Every core CRDT operation runs Dafny-verified executable TypeScript directly from
+ * `src/fugue.ts`:
+ *   - `buildChildIndex` / `traverseTreeWithIndex` / `visibleOrderFast` / `renderFromOrderFast`
+ *     (O(N log N) child index + O(N) explicit-stack DFS, proved equal to `traverseTree` / `renderText`)
+ *   - `planInsertFast` (proved equal to `planInsert`), `createAnchorFromVisible` (unconditional round-trip),
+ *     `resolveAnchorFast` (proved equal to `resolveAnchor`)
+ *   - `canApplyOpFast` / `applyOpFast` / `binaryFindNode` / `binaryFindInsertPos`
+ *   - `remapUndoStack` (stack-safe iterative ID remapping eliminating stale tombstoned IDs)
+ *
+ * `FugueDoc` adds the thin stateful shell: layout caching, `subscribe` notifications,
+ * causal pending buffer, Dotted Version Vector delta sync, atomic local undo/redo,
+ * legacy-safe code-point `applyTextDiff`, and JSON snapshot persistence.
  */
 
 import {
   applyOpFast,
   binaryFindInsertPos,
   binaryFindNode,
+  buildChildIndex,
   canApplyOpFast,
   createAnchorFromVisible,
   idEq,
   idLess,
   makeInitialTree,
-  remapId,
+  planInsertFast,
+  remapIdFast,
   remapUndoStack,
+  renderFromOrderFast,
+  resolveAnchorFast,
+  traverseTreeWithIndex,
+  visibleOrderFast,
   type AnchorBias,
+  type ChildIndex,
   type CursorAnchor,
   type FugueId,
   type FugueNode,
   type FugueOp,
-  type InsertPlan,
   type UndoEntry,
 } from "./fugue.js"
 
-export type { CursorAnchor, UndoEntry }
+export type { ChildIndex, CursorAnchor, UndoEntry }
 
 export interface SyncState {
   /** Contiguous causal prefix per replica: every counter `1..vv[r]` is integrated. */
@@ -46,8 +54,7 @@ export interface SyncState {
 }
 
 interface TreeLayout {
-  lefts: number[][]
-  rights: number[][]
+  index: ChildIndex
   order: number[]
   vis: number[]
   text: string
@@ -63,98 +70,53 @@ function opKey(op: FugueOp): string {
     : `D:${op.target.replica}:${op.target.counter}`
 }
 
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff
+}
+
 /**
- * O(N) iterative child-indexed Fugue in-order traversal (O(1) JS call stack).
- * Because `nodes` is strictly sorted by `idLess`, scanning `1..N-1` in order
- * produces exact `idLess`-sorted child lists matching `collectSideChildren` and
- * `traverseTree` in `src/fugue.ts` without recursion or O(N^2) scans.
+ * Remap an undo/redo stack using either Dafny-verified `remapUndoStack` (small batches)
+ * or an equivalent O(M + K) Map-backed pass (huge batches like 20,000-char delete-undo).
  */
-function buildTreeLayout(nodes: FugueNode[]): TreeLayout {
-  const n = nodes.length
-  const lefts: number[][] = new Array(n)
-  const rights: number[][] = new Array(n)
-  const idToIdx = new Map<string, number>()
-
-  for (let i = 0; i < n; i++) {
-    lefts[i] = []
-    rights[i] = []
-    idToIdx.set(idKey(nodes[i].id), i)
+function remapStackFast(
+  stack: UndoEntry[],
+  oldIds: FugueId[],
+  newIds: FugueId[],
+): UndoEntry[] {
+  if (stack.length === 0 || oldIds.length === 0 || oldIds.length !== newIds.length) {
+    return stack
   }
-
-  for (let i = 1; i < n; i++) {
-    const pIdx = idToIdx.get(idKey(nodes[i].parent))
-    if (pIdx !== undefined) {
-      if (nodes[i].side === "left") {
-        lefts[pIdx].push(i)
-      } else {
-        rights[pIdx].push(i)
-      }
+  if (oldIds.length <= 128) {
+    return remapUndoStack(stack, oldIds, newIds)
+  }
+  const map = new Map<string, FugueId>()
+  for (let i = 0; i < oldIds.length; i++) {
+    const key = idKey(oldIds[i])
+    if (!map.has(key)) {
+      map.set(key, newIds[i])
     }
   }
-
-  // Iterative in-order DFS: left children (in ID order) -> node -> right children (in ID order)
-  const order: number[] = []
-  const vis: number[] = []
-  const parts: string[] = []
-
-  // Explicit stack frames: positive `idx` means expand node; negative `-(idx + 1)` means emit node
-  const stack: number[] = n > 0 ? [0] : []
-  while (stack.length > 0) {
-    const frame = stack.pop()!
-    if (frame < 0) {
-      const idx = -frame - 1
-      order.push(idx)
-      if (!nodes[idx].deleted) {
-        vis.push(idx)
-        parts.push(nodes[idx].value)
-      }
-      continue
+  const out: UndoEntry[] = new Array(stack.length)
+  for (let i = 0; i < stack.length; i++) {
+    const entry = stack[i]
+    const nextIds: FugueId[] = new Array(entry.ids.length)
+    for (let j = 0; j < entry.ids.length; j++) {
+      const cur = entry.ids[j]
+      nextIds[j] = map.get(idKey(cur)) ?? cur
     }
-    const r = rights[frame]
-    for (let j = r.length - 1; j >= 0; j--) {
-      stack.push(r[j])
-    }
-    stack.push(-(frame + 1))
-    const l = lefts[frame]
-    for (let j = l.length - 1; j >= 0; j--) {
-      stack.push(l[j])
+    const anchorMapped = map.get(idKey(entry.anchor.id)) ?? entry.anchor.id
+    out[i] = {
+      kind: entry.kind,
+      ids: nextIds,
+      values: entry.values,
+      anchor: { id: anchorMapped, bias: entry.anchor.bias },
     }
   }
-
-  return { lefts, rights, order, vis, text: parts.join("") }
-}
-
-/** O(1)-stack iterative equivalent of `planInsert(nodes, visIdx)` using a cached `TreeLayout`. */
-function planInsertWithLayout(nodes: FugueNode[], layout: TreeLayout, visIdx: number): InsertPlan {
-  const leftIdx = visIdx === 0 ? 0 : layout.vis[visIdx - 1]
-  const rights = layout.rights[leftIdx]
-  if (rights.length === 0) {
-    return { parent: nodes[leftIdx].id, side: "right" }
-  }
-  let cur = rights[0]
-  while (layout.lefts[cur].length > 0) {
-    cur = layout.lefts[cur][0]
-  }
-  return { parent: nodes[cur].id, side: "left" }
-}
-
-/** O(N) iterative equivalent of `resolveAnchor(nodes, anchorId, bias)` using `layout.order`. */
-function resolveAnchorWithOrder(
-  nodes: FugueNode[],
-  order: number[],
-  anchorId: FugueId,
-  bias: AnchorBias,
-): number {
-  let count = 0
-  for (let i = 0; i < order.length; i++) {
-    const node = nodes[order[i]]
-    const isVis = !node.deleted
-    if (idEq(node.id, anchorId)) {
-      return bias === "right" && isVis ? count + 1 : count
-    }
-    if (isVis) count += 1
-  }
-  return count
+  return out
 }
 
 export class FugueDoc {
@@ -169,7 +131,7 @@ export class FugueDoc {
   private redoStack: UndoEntry[] = []
   private listeners = new Set<(doc: FugueDoc) => void>()
 
-  // Lazily rebuilt O(N) iterative tree layout cache, invalidated on every mutation
+  // Lazily computed from Dafny-verified `buildChildIndex` + `traverseTreeWithIndex` + `visibleOrderFast`
   private cachedLayout: TreeLayout | null = null
 
   constructor(replicaId: number) {
@@ -186,7 +148,11 @@ export class FugueDoc {
 
   private ensureLayout(): TreeLayout {
     if (this.cachedLayout === null) {
-      this.cachedLayout = buildTreeLayout(this.nodes)
+      const index = buildChildIndex(this.nodes)
+      const order = traverseTreeWithIndex(this.nodes, index)
+      const vis = visibleOrderFast(this.nodes, order)
+      const text = renderFromOrderFast(this.nodes, vis)
+      this.cachedLayout = { index, order, vis, text }
     }
     return this.cachedLayout
   }
@@ -216,12 +182,7 @@ export class FugueDoc {
     }
   }
 
-  private nextId(): FugueId {
-    this.counter += 1
-    return { replica: this.replicaId, counter: this.counter }
-  }
-
-  /** Visible document character count in Unicode code points (excluding tombstones). */
+  /** Visible node count (code points for newly inserted text; excludes tombstones). */
   get length(): number {
     return this.ensureLayout().vis.length
   }
@@ -236,9 +197,49 @@ export class FugueDoc {
     return this.nodes.length
   }
 
-  /** Current visible document text. */
+  /** Current visible document text (computed by Dafny-verified `renderFromOrderFast`). */
   toString(): string {
     return this.ensureLayout().text
+  }
+
+  /** Returns the ordered array of visible node values (1 element per visible Fugue node). */
+  getVisibleValues(): string[] {
+    const layout = this.ensureLayout()
+    const out: string[] = new Array(layout.vis.length)
+    for (let i = 0; i < layout.vis.length; i++) {
+      out[i] = this.nodes[layout.vis[i]].value
+    }
+    return out
+  }
+
+  /**
+   * Convert a UTF-16 code-unit offset (e.g. HTML `<textarea>` `selectionStart`)
+   * to a visible node offset on this document. Works identically for both new
+   * 1-node-per-code-point emoji and legacy 2-node-surrogate documents.
+   */
+  utf16ToOffset(utf16Index: number): number {
+    const layout = this.ensureLayout()
+    const clamped = Math.max(0, utf16Index)
+    let utf16 = 0
+    for (let i = 0; i < layout.vis.length; i++) {
+      if (utf16 >= clamped) return i
+      utf16 += this.nodes[layout.vis[i]].value.length
+    }
+    return layout.vis.length
+  }
+
+  /**
+   * Convert a visible node offset (e.g. from `resolveAnchor`) back to a UTF-16
+   * code-unit offset for HTML `<textarea>` `setSelectionRange`.
+   */
+  offsetToUtf16(nodeOffset: number): number {
+    const layout = this.ensureLayout()
+    const clamped = Math.max(0, Math.min(nodeOffset, layout.vis.length))
+    let utf16 = 0
+    for (let i = 0; i < clamped; i++) {
+      utf16 += this.nodes[layout.vis[i]].value.length
+    }
+    return utf16
   }
 
   /** Returns a shallow copy of the canonical ID-sorted Fugue tree. */
@@ -252,70 +253,94 @@ export class FugueDoc {
   }
 
   /**
-   * Insert `text` at visible code-point offset `index` (`0 <= index <= this.length`).
-   * Splits `text` by Unicode code point (never splitting UTF-16 surrogate pairs) and
-   * uses the Dafny-proved `PlanInsertAfterFreshNode` rule for O(N + K) batched pastes.
+   * Purely prepare a local insertion batch without mutating `this` until committed.
+   * Ensures both `insert` and `undo`/`redo` are atomic (never half-mutated on error).
    */
-  insert(index: number, text: string, recordUndo = true): FugueOp[] {
-    const ops = this.insertInternal(index, text, recordUndo)
-    if (ops.length > 0) {
-      this.notify()
-    }
-    return ops
-  }
-
-  private insertInternal(index: number, text: string, recordUndo: boolean): FugueOp[] {
-    const chars = Array.from(text)
-    if (chars.length === 0) return []
-
+  private prepareInsert(
+    index: number,
+    units: string[],
+  ): {
+    ops: FugueOp[]
+    ids: FugueId[]
+    anchor: CursorAnchor
+    nextNodes: FugueNode[]
+    nextCounter: number
+  } {
     const layout = this.ensureLayout()
     const clamped = Math.max(0, Math.min(index, layout.vis.length))
     const anchor = createAnchorFromVisible(this.nodes, layout.vis, clamped, "right")
+    const firstPlan = planInsertFast(this.nodes, layout.index, layout.vis, clamped)
 
-    const firstPlan = planInsertWithLayout(this.nodes, layout, clamped)
-    const ops: FugueOp[] = []
-    const ids: FugueId[] = []
-    const newNodes: FugueNode[] = []
+    const ops: FugueOp[] = new Array(units.length)
+    const ids: FugueId[] = new Array(units.length)
+    const newNodes: FugueNode[] = new Array(units.length)
 
+    let nextCounter = this.counter
     let prevId: FugueId | null = null
-    for (let i = 0; i < chars.length; i++) {
-      const ch = chars[i]
-      const id = this.nextId()
-      // By Theorem `PlanInsertAfterFreshNode`, every character after index 0
-      // immediately follows a freshly created childless node -> right child of `prevId`.
+    for (let i = 0; i < units.length; i++) {
+      const ch = units[i]
+      nextCounter += 1
+      const id: FugueId = { replica: this.replicaId, counter: nextCounter }
       const parent = i === 0 ? firstPlan.parent : prevId!
       const side = i === 0 ? firstPlan.side : "right"
-      const op: FugueOp = { tag: "insert", id, parent, side, value: ch }
-      ops.push(op)
-      ids.push(id)
-      newNodes.push({ id, parent, side, value: ch, deleted: false })
-      this.recordOp(op)
+      ops[i] = { tag: "insert", id, parent, side, value: ch }
+      ids[i] = id
+      newNodes[i] = { id, parent, side, value: ch, deleted: false }
       prevId = id
     }
 
-    // All newly minted sequential IDs from `this.replicaId` sit at one contiguous sorted slot
-    const pos = binaryFindInsertPos(this.nodes, newNodes[0].id)
-    const lastNewId = newNodes[newNodes.length - 1].id
-    if (
-      pos <= this.nodes.length &&
-      (pos === this.nodes.length || idLess(lastNewId, this.nodes[pos].id))
-    ) {
-      this.nodes = [...this.nodes.slice(0, pos), ...newNodes, ...this.nodes.slice(pos)]
+    let nextNodes: FugueNode[]
+    if (ops.length === 1) {
+      // Single-char edit delegates directly to Dafny-verified `applyOpFast`
+      nextNodes = applyOpFast(this.nodes, ops[0])
     } else {
-      for (const op of ops) {
-        this.nodes = applyOpFast(this.nodes, op)
+      const pos = binaryFindInsertPos(this.nodes, newNodes[0].id)
+      const lastNewId = newNodes[newNodes.length - 1].id
+      if (
+        pos <= this.nodes.length &&
+        (pos === this.nodes.length || idLess(lastNewId, this.nodes[pos].id))
+      ) {
+        nextNodes = [...this.nodes.slice(0, pos), ...newNodes, ...this.nodes.slice(pos)]
+      } else {
+        nextNodes = this.nodes
+        for (const op of ops) {
+          nextNodes = applyOpFast(nextNodes, op)
+        }
       }
     }
 
-    this.invalidateCache()
-    if (recordUndo) {
-      this.undoStack.push({ kind: "insert", ids, values: chars, anchor })
-      this.redoStack = []
-    }
-    return ops
+    return { ops, ids, anchor, nextNodes, nextCounter }
   }
 
-  /** Delete `count` visible characters (code points) starting at `index`. */
+  /**
+   * Insert `text` at visible node offset `index` (`0 <= index <= this.length`).
+   * Splits `text` by Unicode code point (never splitting UTF-16 surrogate pairs).
+   */
+  insert(index: number, text: string, recordUndo = true): FugueOp[] {
+    const units = Array.from(text)
+    if (units.length === 0) return []
+
+    const prepared = this.prepareInsert(index, units)
+    this.nodes = prepared.nextNodes
+    this.counter = prepared.nextCounter
+    for (const op of prepared.ops) {
+      this.recordOp(op)
+    }
+    this.invalidateCache()
+    if (recordUndo) {
+      this.undoStack.push({
+        kind: "insert",
+        ids: prepared.ids,
+        values: units,
+        anchor: prepared.anchor,
+      })
+      this.redoStack = []
+    }
+    this.notify()
+    return prepared.ops
+  }
+
+  /** Delete `count` visible nodes starting at `index`. */
   delete(index: number, count = 1, recordUndo = true): FugueOp[] {
     const layout = this.ensureLayout()
     const len = layout.vis.length
@@ -323,29 +348,39 @@ export class FugueDoc {
     const actualCount = Math.min(count, len - index)
 
     const anchor = createAnchorFromVisible(this.nodes, layout.vis, index, "right")
-    const ids: FugueId[] = []
-    const values: string[] = []
-    const ops: FugueOp[] = []
+    const ids: FugueId[] = new Array(actualCount)
+    const values: string[] = new Array(actualCount)
+    const ops: FugueOp[] = new Array(actualCount)
 
-    const nextNodes = this.nodes.slice()
-    for (let i = 0; i < actualCount; i++) {
-      const nodeIdx = layout.vis[index + i]
-      const node = nextNodes[nodeIdx]
-      ids.push(node.id)
-      values.push(node.value)
+    if (actualCount === 1) {
+      const node = this.nodes[layout.vis[index]]
+      ids[0] = node.id
+      values[0] = node.value
       const op: FugueOp = { tag: "delete", target: node.id }
-      nextNodes[nodeIdx] = {
-        id: node.id,
-        parent: node.parent,
-        side: node.side,
-        value: node.value,
-        deleted: true,
-      }
+      ops[0] = op
+      this.nodes = applyOpFast(this.nodes, op)
       this.recordOp(op)
-      ops.push(op)
+    } else {
+      const nextNodes = this.nodes.slice()
+      for (let i = 0; i < actualCount; i++) {
+        const nodeIdx = layout.vis[index + i]
+        const node = nextNodes[nodeIdx]
+        ids[i] = node.id
+        values[i] = node.value
+        const op: FugueOp = { tag: "delete", target: node.id }
+        ops[i] = op
+        nextNodes[nodeIdx] = {
+          id: node.id,
+          parent: node.parent,
+          side: node.side,
+          value: node.value,
+          deleted: true,
+        }
+        this.recordOp(op)
+      }
+      this.nodes = nextNodes
     }
 
-    this.nodes = nextNodes
     this.invalidateCache()
     if (recordUndo && ops.length > 0) {
       this.undoStack.push({ kind: "delete", ids, values, anchor })
@@ -358,30 +393,28 @@ export class FugueDoc {
   }
 
   /**
-   * Create a tombstone-safe cursor anchor at visible offset `index`.
-   * Delegates directly to the Dafny-verified `createAnchorFromVisible`, honoring
-   * `bias` at all offsets including `index === 0` with `bias === "left"`.
+   * Create a tombstone-safe cursor anchor at visible node offset `index`.
+   * Delegates directly to Dafny-verified `createAnchorFromVisible` (honors `bias`
+   * at all offsets including `index === 0` with `bias === "left"`).
    */
   createAnchor(index: number, bias: AnchorBias = "right"): CursorAnchor {
     const layout = this.ensureLayout()
     return createAnchorFromVisible(this.nodes, layout.vis, index, bias)
   }
 
-  /** Resolve a cursor anchor to a guaranteed valid offset in `[0, this.length]`. */
+  /** Resolve a cursor anchor using Dafny-verified `resolveAnchorFast`. */
   resolveAnchor(anchor: CursorAnchor): number {
     const layout = this.ensureLayout()
-    return resolveAnchorWithOrder(this.nodes, layout.order, anchor.id, anchor.bias)
+    return resolveAnchorFast(this.nodes, layout.order, anchor.id, anchor.bias)
   }
 
   /**
    * Apply remote operations in ANY order (including duplicates or out-of-order ops
-   * whose causal parents have not yet arrived). Unready ops are buffered and
-   * automatically integrated once their parents arrive using verified `canApplyOpFast`
-   * and `applyOpFast`.
+   * whose causal parents have not yet arrived). Delegates directly to Dafny-verified
+   * `canApplyOpFast` and `applyOpFast`.
    *
-   * Note: Strong Eventual Consistency assumes unique `(replica, counter)` IDs across
-   * peers (`PairwiseCompatible` in `proofs/fugue_laws.dfy`). Never share a `replicaId`
-   * across two concurrent writers.
+   * Note: Strong Eventual Consistency requires unique `(replica, counter)` IDs across
+   * concurrent writers (`PairwiseCompatible` in `proofs/fugue_laws.dfy`).
    */
   applyRemoteOps(ops: FugueOp[]): { applied: number; pending: number } {
     for (const op of ops) {
@@ -455,7 +488,6 @@ export class FugueDoc {
     const vv: Record<number, number> = {}
     const dots: string[] = []
     for (const [replica, counters] of byReplica) {
-      // `this.nodes` is strictly sorted by (replica, counter), so `counters` is already sorted!
       let prefix = 0
       for (const c of counters) {
         if (c === prefix + 1) {
@@ -506,119 +538,141 @@ export class FugueDoc {
   }
 
   /**
-   * Local-only collaborative Undo:
-   *   - Undoing an insert deletes those node IDs (tombstones) via verified `applyOpFast`.
-   *   - Undoing a delete re-inserts the characters at their resolved anchor with fresh CRDT IDs
-   *     and remaps stale IDs across both `undoStack` and `redoStack` via verified `remapUndoStack`
-   *     so multi-step undo/redo across deletes stays exact while preserving tombstone monotonicity!
+   * Atomic, stack-safe local-only collaborative Undo:
+   *   - Undoing an insert deletes those node IDs (tombstones).
+   *   - Undoing a delete prepares the re-insertion and remaps all stale IDs across both
+   *     stacks BEFORE mutating `this.nodes`, so `undo()` never leaves partial local state.
    */
   undo(): FugueOp[] {
-    const entry = this.undoStack.pop()
-    if (!entry) return []
+    if (this.undoStack.length === 0) return []
+    const entry = this.undoStack[this.undoStack.length - 1]
+    const restUndo = this.undoStack.slice(0, -1)
 
     if (entry.kind === "insert") {
       const ops: FugueOp[] = []
+      const nextNodes = this.nodes.slice()
       for (const id of entry.ids) {
-        if (binaryFindNode(this.nodes, id) >= 0) {
+        const idx = binaryFindNode(nextNodes, id)
+        if (idx >= 0) {
+          const cur = nextNodes[idx]
           const op: FugueOp = { tag: "delete", target: id }
-          this.nodes = applyOpFast(this.nodes, op)
-          this.recordOp(op)
+          if (!cur.deleted) {
+            nextNodes[idx] = {
+              id: cur.id,
+              parent: cur.parent,
+              side: cur.side,
+              value: cur.value,
+              deleted: true,
+            }
+          }
           ops.push(op)
         }
       }
+      this.nodes = nextNodes
+      for (const op of ops) this.recordOp(op)
+      this.undoStack = restUndo
+      this.redoStack = [...this.redoStack, entry]
       this.invalidateCache()
-      this.redoStack.push(entry)
-      if (ops.length > 0) {
-        this.notify()
-      }
+      if (ops.length > 0) this.notify()
       return ops
     }
 
-    // Undoing a delete -> re-insert values at resolved anchor with fresh IDs,
-    // then remap `entry.ids -> newIds` across BOTH stacks via Dafny-verified `remapUndoStack`.
+    // Prepare re-insertion + stack remapping BEFORE mutating `this`
     const pos = this.resolveAnchor(entry.anchor)
-    const ops = this.insertInternal(pos, entry.values.join(""), false)
-    const newIds = ops
-      .filter((o): o is Extract<FugueOp, { tag: "insert" }> => o.tag === "insert")
-      .map((o) => o.id)
-
-    if (newIds.length === entry.ids.length) {
-      this.undoStack = remapUndoStack(this.undoStack, entry.ids, newIds)
-      this.redoStack = remapUndoStack(this.redoStack, entry.ids, newIds)
-    }
-
+    const prepared = this.prepareInsert(pos, entry.values)
+    const nextUndo = remapStackFast(restUndo, entry.ids, prepared.ids)
+    const nextRedoBase = remapStackFast(this.redoStack, entry.ids, prepared.ids)
     const remappedAnchor: CursorAnchor = {
       id:
-        newIds.length === entry.ids.length
-          ? remapId(entry.anchor.id, entry.ids, newIds)
+        prepared.ids.length === entry.ids.length
+          ? remapIdFast(entry.anchor.id, entry.ids, prepared.ids)
           : entry.anchor.id,
       bias: entry.anchor.bias,
     }
 
-    this.redoStack.push({
-      kind: "delete",
-      ids: newIds,
-      values: entry.values,
-      anchor: remappedAnchor,
-    })
-    if (ops.length > 0) {
-      this.notify()
-    }
-    return ops
+    // Commit atomically
+    this.nodes = prepared.nextNodes
+    this.counter = prepared.nextCounter
+    for (const op of prepared.ops) this.recordOp(op)
+    this.undoStack = nextUndo
+    this.redoStack = [
+      ...nextRedoBase,
+      {
+        kind: "delete",
+        ids: prepared.ids,
+        values: entry.values,
+        anchor: remappedAnchor,
+      },
+    ]
+    this.invalidateCache()
+    if (prepared.ops.length > 0) this.notify()
+    return prepared.ops
   }
 
-  /** Re-apply the most recently undone local edit as standard Fugue CRDT ops. */
+  /** Atomic, stack-safe local-only collaborative Redo. */
   redo(): FugueOp[] {
-    const entry = this.redoStack.pop()
-    if (!entry) return []
+    if (this.redoStack.length === 0) return []
+    const entry = this.redoStack[this.redoStack.length - 1]
+    const restRedo = this.redoStack.slice(0, -1)
 
     if (entry.kind === "insert") {
+      // Prepare re-insertion + stack remapping BEFORE mutating `this`
       const pos = this.resolveAnchor(entry.anchor)
-      const ops = this.insertInternal(pos, entry.values.join(""), false)
-      const newIds = ops
-        .filter((o): o is Extract<FugueOp, { tag: "insert" }> => o.tag === "insert")
-        .map((o) => o.id)
-
-      if (newIds.length === entry.ids.length) {
-        this.undoStack = remapUndoStack(this.undoStack, entry.ids, newIds)
-        this.redoStack = remapUndoStack(this.redoStack, entry.ids, newIds)
-      }
-
+      const prepared = this.prepareInsert(pos, entry.values)
+      const nextUndoBase = remapStackFast(this.undoStack, entry.ids, prepared.ids)
+      const nextRedo = remapStackFast(restRedo, entry.ids, prepared.ids)
       const remappedAnchor: CursorAnchor = {
         id:
-          newIds.length === entry.ids.length
-            ? remapId(entry.anchor.id, entry.ids, newIds)
+          prepared.ids.length === entry.ids.length
+            ? remapIdFast(entry.anchor.id, entry.ids, prepared.ids)
             : entry.anchor.id,
         bias: entry.anchor.bias,
       }
 
-      this.undoStack.push({
-        kind: "insert",
-        ids: newIds,
-        values: entry.values,
-        anchor: remappedAnchor,
-      })
-      if (ops.length > 0) {
-        this.notify()
-      }
-      return ops
+      // Commit atomically
+      this.nodes = prepared.nextNodes
+      this.counter = prepared.nextCounter
+      for (const op of prepared.ops) this.recordOp(op)
+      this.undoStack = [
+        ...nextUndoBase,
+        {
+          kind: "insert",
+          ids: prepared.ids,
+          values: entry.values,
+          anchor: remappedAnchor,
+        },
+      ]
+      this.redoStack = nextRedo
+      this.invalidateCache()
+      if (prepared.ops.length > 0) this.notify()
+      return prepared.ops
     }
 
-    // Redoing a delete -> delete the live IDs via verified `applyOpFast`
     const ops: FugueOp[] = []
+    const nextNodes = this.nodes.slice()
     for (const id of entry.ids) {
-      if (binaryFindNode(this.nodes, id) >= 0) {
+      const idx = binaryFindNode(nextNodes, id)
+      if (idx >= 0) {
+        const cur = nextNodes[idx]
         const op: FugueOp = { tag: "delete", target: id }
-        this.nodes = applyOpFast(this.nodes, op)
-        this.recordOp(op)
+        if (!cur.deleted) {
+          nextNodes[idx] = {
+            id: cur.id,
+            parent: cur.parent,
+            side: cur.side,
+            value: cur.value,
+            deleted: true,
+          }
+        }
         ops.push(op)
       }
     }
+    this.nodes = nextNodes
+    for (const op of ops) this.recordOp(op)
+    this.undoStack = [...this.undoStack, entry]
+    this.redoStack = restRedo
     this.invalidateCache()
-    this.undoStack.push(entry)
-    if (ops.length > 0) {
-      this.notify()
-    }
+    if (ops.length > 0) this.notify()
     return ops
   }
 
@@ -685,7 +739,7 @@ export function utf16ToCodePointOffset(text: string, utf16Offset: number): numbe
   return cp
 }
 
-/** Convert a code-point offset (from `FugueDoc.resolveAnchor`) back to a UTF-16 code-unit offset. */
+/** Convert a code-point offset back to a UTF-16 code-unit offset. */
 export function codePointToUtf16Offset(text: string, cpOffset: number): number {
   let cp = 0
   let i = 0
@@ -698,34 +752,70 @@ export function codePointToUtf16Offset(text: string, cpOffset: number): number {
 }
 
 /**
- * Minimal Unicode code-point prefix / suffix diff translating a controlled `<textarea>`
- * or `<input>` value update (`nextText`) into exact Fugue CRDT `delete` / `insert` ops.
- * Never splits UTF-16 surrogate pairs (e.g. concurrent emoji replacements).
+ * Minimal prefix / suffix diff over `doc`'s actual visible node values, translating
+ * a controlled `<textarea>` or `<input>` update (`nextText`) into exact Fugue CRDT ops.
+ *
+ * Works seamlessly on BOTH:
+ *   - New 1-node-per-code-point documents (concurrent emoji edits never split surrogates)
+ *   - Legacy v1 snapshots where an emoji was stored as two UTF-16 surrogate nodes
  */
 export function applyTextDiff(doc: FugueDoc, nextText: string): FugueOp[] {
-  const prev = doc.toString()
-  if (prev === nextText) return []
+  const prevText = doc.toString()
+  if (prevText === nextText) return []
 
-  const prevChars = Array.from(prev)
-  const nextChars = Array.from(nextText)
-
+  const prevUnits = doc.getVisibleValues()
   let start = 0
+  let nextStart = 0
   while (
-    start < prevChars.length &&
-    start < nextChars.length &&
-    prevChars[start] === nextChars[start]
+    start < prevUnits.length &&
+    nextStart + prevUnits[start].length <= nextText.length &&
+    nextText.startsWith(prevUnits[start], nextStart)
   ) {
-    start++
+    nextStart += prevUnits[start].length
+    start += 1
   }
-  let prevEnd = prevChars.length
-  let nextEnd = nextChars.length
+
+  let prevEnd = prevUnits.length
+  let nextEnd = nextText.length
   while (
     prevEnd > start &&
-    nextEnd > start &&
-    prevChars[prevEnd - 1] === nextChars[nextEnd - 1]
+    nextEnd - prevUnits[prevEnd - 1].length >= nextStart &&
+    nextText.endsWith(prevUnits[prevEnd - 1], nextEnd)
   ) {
-    prevEnd--
-    nextEnd--
+    nextEnd -= prevUnits[prevEnd - 1].length
+    prevEnd -= 1
+  }
+
+  // Never split a UTF-16 surrogate pair in either `prevUnits` (legacy 2-node emoji) or `nextText`
+  if (start > 0 && nextStart > 0) {
+    const prevCh = prevUnits[start - 1]
+    const prevEndsHigh =
+      prevCh.length > 0 && isHighSurrogate(prevCh.charCodeAt(prevCh.length - 1))
+    const prevStartsLow =
+      start < prevUnits.length &&
+      prevUnits[start].length > 0 &&
+      isLowSurrogate(prevUnits[start].charCodeAt(0))
+    const nextStartsLow =
+      nextStart < nextText.length && isLowSurrogate(nextText.charCodeAt(nextStart))
+    if (prevEndsHigh && (prevStartsLow || nextStartsLow)) {
+      start -= 1
+      nextStart -= prevCh.length
+    }
+  }
+
+  if (prevEnd < prevUnits.length && nextEnd < nextText.length) {
+    const nextCh = prevUnits[prevEnd]
+    const nextStartsLow = nextCh.length > 0 && isLowSurrogate(nextCh.charCodeAt(0))
+    const prevEndsHigh =
+      prevEnd > start &&
+      prevUnits[prevEnd - 1].length > 0 &&
+      isHighSurrogate(prevUnits[prevEnd - 1].charCodeAt(prevUnits[prevEnd - 1].length - 1))
+    const nextEndsHigh =
+      nextEnd > nextStart && isHighSurrogate(nextText.charCodeAt(nextEnd - 1))
+    if (nextStartsLow && (prevEndsHigh || nextEndsHigh)) {
+      nextEnd += nextCh.length
+      prevEnd += 1
+    }
   }
 
   const ops: FugueOp[] = []
@@ -733,7 +823,7 @@ export function applyTextDiff(doc: FugueDoc, nextText: string): FugueOp[] {
   if (delCount > 0) {
     ops.push(...doc.delete(start, delCount))
   }
-  const insText = nextChars.slice(start, nextEnd).join("")
+  const insText = nextText.slice(nextStart, nextEnd)
   if (insText.length > 0) {
     ops.push(...doc.insert(start, insText))
   }

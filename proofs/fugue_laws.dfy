@@ -78,7 +78,7 @@ lemma CanonicalSortedSeqEq(a: seq<FugueNode>, b: seq<FugueNode>)
 }
 
 lemma InsertMembership(nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string, x: FugueNode)
-  requires isValidTree(nodes) && isValidNodeId(id) && findNodeIndex(nodes, parent) >= 0
+  requires isValidTree(nodes) && isValidNodeId(id) && !(isRootId(parent) && side.left?) && findNodeIndex(nodes, parent) >= 0
   ensures findNodeIndex(nodes, id) < 0 ==>
     (x in integrateInsert(nodes, id, parent, side, value) <==> (x in nodes || x == FugueNode(id, parent, side, value, false)))
   ensures findNodeIndex(nodes, id) >= 0 ==>
@@ -93,7 +93,7 @@ lemma InsertMembership(nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side
   }
 }
 
-lemma DeleteMembership(nodes: seq<FugueNode>, target: FugueId, x: FugueNode)
+lemma {:isolate_assertions} DeleteMembership(nodes: seq<FugueNode>, target: FugueId, x: FugueNode)
   requires isValidTree(nodes) && isValidNodeId(target) && findNodeIndex(nodes, target) >= 0
   ensures var idx := findNodeIndex(nodes, target);
           var cur := nodes[idx];
@@ -1291,12 +1291,6 @@ lemma VisibleIndexBijection(nodes: seq<FugueNode>)
 
 // ── 7. Theorem 7: Anchor Round-Trip (`createAnchor` <-> `resolveAnchor`) ────
 
-ghost predicate NoLeftChildrenOfRoot(nodes: seq<FugueNode>)
-  requires isValidTree(nodes)
-{
-  collectSideChildren(nodes, nodes[0].id, Side.left) == []
-}
-
 lemma CountVisibleBeforeAtHit(
   nodes: seq<FugueNode>, order: seq<int>, target: FugueId,
   bias: AnchorBias, idx: int, hit: int
@@ -1353,7 +1347,6 @@ lemma FilterVisiblePrefixIndex(
 
 lemma CreateResolveAnchorRoundTrip(nodes: seq<FugueNode>, visIdx: int, bias: AnchorBias)
   requires isValidTree(nodes)
-  requires NoLeftChildrenOfRoot(nodes)
   requires 0 <= visIdx <= visibleCount(nodes)
   ensures var a := createAnchor(nodes, visIdx, bias);
           resolveAnchor(nodes, a.id, a.bias) == visIdx
@@ -1364,7 +1357,13 @@ lemma CreateResolveAnchorRoundTrip(nodes: seq<FugueNode>, visIdx: int, bias: Anc
   var a := createAnchor(nodes, visIdx, bias);
 
   var lefts := collectSideChildren(nodes, nodes[0].id, Side.left);
-  assert lefts == [];
+  assert lefts == [] by {
+    if |lefts| > 0 {
+      var k := lefts[0];
+      NoLeftRootChildrenElim(nodes, 0, k);
+      assert 1 <= k < |nodes| && isRootId(nodes[k].parent) && nodes[k].side.left?;
+    }
+  }
   assert traverseChildren(nodes, lefts, 0, |nodes|) == [];
   assert tr[0] == 0;
 
@@ -1454,6 +1453,7 @@ lemma NewNodeHasNoChildren(
   nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string
 )
   requires isValidTree(nodes) && isValidNodeId(id)
+  requires !(isRootId(parent) && side.left?)
   requires findNodeIndex(nodes, parent) >= 0
   requires findNodeIndex(nodes, id) < 0
   ensures var res := integrateInsert(nodes, id, parent, side, value);
@@ -1499,6 +1499,7 @@ lemma PlanInsertAfterFreshNode(
   visPos: int
 )
   requires isValidTree(nodes) && isValidNodeId(id1)
+  requires !(isRootId(parent1) && side1.left?)
   requires findNodeIndex(nodes, parent1) >= 0 && findNodeIndex(nodes, id1) < 0
   requires var nodes1 := integrateInsert(nodes, id1, parent1, side1, v1);
            isValidTree(nodes1) &&
@@ -1512,25 +1513,4 @@ lemma PlanInsertAfterFreshNode(
   var vis := visibleOrder(nodes1);
   assert nodes1[vis[visPos]].id == id1;
   assert collectSideChildren(nodes1, id1, Side.right) == [];
-}
-
-/**
- * Backward prepending contiguity: whenever `id1` is the leftmost descendant of
- * `leftOrigin`'s first right child (for instance, right after prepending at a gap),
- * prepending the next character at the same visible position `visPos` ALWAYS
- * attaches as a `left` child of `id1` — keeping the entire backward-prepended
- * run inside `id1`'s single subtree.
- */
-lemma PlanInsertBeforeLeftmostChild(
-  nodes: seq<FugueNode>, visPos: int, idx1: int
-)
-  requires isValidTree(nodes)
-  requires 0 <= visPos <= visibleCount(nodes)
-  requires 1 <= idx1 < |nodes|
-  requires var vis := visibleOrder(nodes);
-           var leftIdx := if visPos == 0 then 0 else vis[visPos - 1];
-           var rights := collectSideChildren(nodes, nodes[leftIdx].id, Side.right);
-           |rights| > 0 && leftmostDescendant(nodes, rights[0], |nodes|) == idx1
-  ensures planInsert(nodes, visPos) == InsertPlan(nodes[idx1].id, Side.left)
-{
 }

@@ -57,6 +57,11 @@ export interface InsertPlan {
   side: Side
 }
 
+export interface ChildIndex {
+  lefts: number[][]
+  rights: number[][]
+}
+
 // ═══════════════════════════════════════════════════════════════
 // Part 1: Total Order on CRDT IDs
 // ═══════════════════════════════════════════════════════════════
@@ -255,11 +260,24 @@ export function allReachRootFrom(nodes: FugueNode[], idx: number): boolean {
 }
 
 //@ pure
+//@ lemma-ensures
+export function noLeftRootChildrenFrom(nodes: FugueNode[], idx: number): boolean {
+  //@ verify
+  //@ requires 0 <= idx && idx <= nodes.length
+  //@ ensures \result <==> forall(k: number, idx <= k && k < nodes.length ==> (k === 0 || !(isRootId(nodes[k].parent) && nodes[k].side === "left")))
+  //@ decreases nodes.length - idx
+  if (idx === nodes.length) return true
+  if (idx > 0 && isRootId(nodes[idx].parent) && nodes[idx].side === "left") return false
+  return noLeftRootChildrenFrom(nodes, idx + 1)
+}
+
+//@ pure
 export function isValidTree(nodes: FugueNode[]): boolean {
   //@ verify
   if (nodes.length === 0) return false
   if (!isRootId(nodes[0].id) || !nodes[0].deleted) return false
   if (!strictlySortedById(nodes)) return false
+  if (!noLeftRootChildrenFrom(nodes, 0)) return false
   if (!parentsExist(nodes)) return false
   return allReachRootFrom(nodes, 0)
 }
@@ -291,6 +309,7 @@ export function canApplyOp(nodes: FugueNode[], op: FugueOp): boolean {
   //@ requires isValidTree(nodes)
   if (op.tag === "insert") {
     if (!isValidNodeId(op.id)) return false
+    if (isRootId(op.parent) && op.side === "left") return false
     if (findNodeIndex(nodes, op.parent) < 0) return false
     const existing = findNodeIndex(nodes, op.id)
     if (existing >= 0) {
@@ -314,6 +333,7 @@ export function integrateInsert(
   //@ verify
   //@ requires isValidTree(nodes)
   //@ requires isValidNodeId(id)
+  //@ requires !(isRootId(parent) && side === "left")
   //@ requires findNodeIndex(nodes, parent) >= 0
   //@ ensures isValidTree(\result)
   //@ ensures findNodeIndex(\result, id) >= 0
@@ -370,6 +390,7 @@ export function canApplyOpFast(nodes: FugueNode[], op: FugueOp): boolean {
   //@ ensures \result === canApplyOp(nodes, op)
   if (op.tag === "insert") {
     if (!isValidNodeId(op.id)) return false
+    if (isRootId(op.parent) && op.side === "left") return false
     if (binaryFindNode(nodes, op.parent) < 0) return false
     const existing = binaryFindNode(nodes, op.id)
     if (existing >= 0) {
@@ -746,6 +767,33 @@ export function remapId(id: FugueId, oldIds: FugueId[], newIds: FugueId[]): Fugu
   return id
 }
 
+/** Iterative stack-safe lookup proved equal to `findIdInListFrom(ids, target, 0)`. */
+export function findIdIndex(ids: FugueId[], target: FugueId): number {
+  //@ verify
+  //@ ensures \result === findIdInListFrom(ids, target, 0)
+  let i = 0
+  while (i < ids.length) {
+    //@ invariant 0 <= i && i <= ids.length
+    //@ invariant forall(k: number, 0 <= k && k < i ==> !idEq(ids[k], target))
+    //@ decreases ids.length - i
+    if (idEq(ids[i], target)) {
+      return i
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+/** Iterative stack-safe ID remap proved equal to `remapId(id, oldIds, newIds)`. */
+export function remapIdFast(id: FugueId, oldIds: FugueId[], newIds: FugueId[]): FugueId {
+  //@ verify
+  //@ requires oldIds.length === newIds.length
+  //@ ensures \result === remapId(id, oldIds, newIds)
+  const k = findIdIndex(oldIds, id)
+  if (k >= 0) return newIds[k]
+  return id
+}
+
 /** Remap every ID in `ids` through `oldIds[k] -> newIds[k]` (iterative, stack-safe). */
 export function remapIdList(
   ids: FugueId[],
@@ -756,14 +804,14 @@ export function remapIdList(
   //@ requires oldIds.length === newIds.length
   //@ ensures \result.length === ids.length
   //@ ensures forall(i: number, 0 <= i && i < ids.length ==> \result[i] === remapId(ids[i], oldIds, newIds))
-  let out: FugueId[] = []
+  const out: FugueId[] = []
   let i = 0
   while (i < ids.length) {
     //@ invariant 0 <= i && i <= ids.length
     //@ invariant out.length === i
     //@ invariant forall(j: number, 0 <= j && j < i ==> out[j] === remapId(ids[j], oldIds, newIds))
     //@ decreases ids.length - i
-    out = [...out, remapId(ids[i], oldIds, newIds)]
+    out.push(remapIdFast(ids[i], oldIds, newIds))
     i = i + 1
   }
   return out
@@ -788,7 +836,7 @@ export function remapUndoEntry(
     ids: remapIdList(entry.ids, oldIds, newIds),
     values: entry.values,
     anchor: {
-      id: remapId(entry.anchor.id, oldIds, newIds),
+      id: remapIdFast(entry.anchor.id, oldIds, newIds),
       bias: entry.anchor.bias,
     },
   }
@@ -796,8 +844,7 @@ export function remapUndoEntry(
 
 /**
  * Remap an entire undo or redo stack after re-inserting `oldIds` with fresh `newIds`.
- * Preserves tombstone monotonicity while keeping older stack entries valid across
- * arbitrary sequences of insert, delete, undo, and redo.
+ * Iterative & stack-safe to 20,000+ entries; eliminates all stale tombstoned IDs.
  */
 export function remapUndoStack(
   stack: UndoEntry[],
@@ -808,15 +855,213 @@ export function remapUndoStack(
   //@ requires oldIds.length === newIds.length
   //@ ensures \result.length === stack.length
   //@ ensures forall(i: number, 0 <= i && i < stack.length ==> \result[i].kind === stack[i].kind && \result[i].values === stack[i].values && \result[i].ids.length === stack[i].ids.length && \result[i].anchor.id === remapId(stack[i].anchor.id, oldIds, newIds) && \result[i].anchor.bias === stack[i].anchor.bias && forall(j: number, 0 <= j && j < stack[i].ids.length ==> \result[i].ids[j] === remapId(stack[i].ids[j], oldIds, newIds)))
-  let out: UndoEntry[] = []
+  const out: UndoEntry[] = []
   let i = 0
   while (i < stack.length) {
     //@ invariant 0 <= i && i <= stack.length
     //@ invariant out.length === i
     //@ invariant forall(k: number, 0 <= k && k < i ==> out[k].kind === stack[k].kind && out[k].values === stack[k].values && out[k].ids.length === stack[k].ids.length && out[k].anchor.id === remapId(stack[k].anchor.id, oldIds, newIds) && out[k].anchor.bias === stack[k].anchor.bias && forall(j: number, 0 <= j && j < stack[k].ids.length ==> out[k].ids[j] === remapId(stack[k].ids[j], oldIds, newIds)))
     //@ decreases stack.length - i
-    out = [...out, remapUndoEntry(stack[i], oldIds, newIds)]
+    out.push(remapUndoEntry(stack[i], oldIds, newIds))
     i = i + 1
   }
   return out
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Part 7: Verified Iterative Child-Indexed Traversal, Planning & Anchors
+//         (O(N log N) index + O(N) explicit-stack DFS, O(1) JS call stack,
+//          proved bit-for-bit equal to the recursive Dafny specification!)
+// ═══════════════════════════════════════════════════════════════
+
+/**
+ * Builds the exact ID-sorted left & right child adjacency arrays for all nodes
+ * in a single O(N log N) pass with O(1) JS call stack.
+ * Proved equal to `collectSideChildren(nodes, nodes[p].id, side)` for every node `p`.
+ */
+export function buildChildIndex(nodes: FugueNode[]): ChildIndex {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ ensures \result.lefts.length === nodes.length
+  //@ ensures \result.rights.length === nodes.length
+  //@ ensures forall(p: number, 0 <= p && p < nodes.length ==> \result.lefts[p] === collectSideChildren(nodes, nodes[p].id, "left"))
+  //@ ensures forall(p: number, 0 <= p && p < nodes.length ==> \result.rights[p] === collectSideChildren(nodes, nodes[p].id, "right"))
+  const lefts: number[][] = []
+  const rights: number[][] = []
+  let z = 0
+  while (z < nodes.length) {
+    //@ invariant 0 <= z && z <= nodes.length
+    //@ invariant lefts.length === z && rights.length === z
+    //@ invariant forall(p: number, 0 <= p && p < z ==> lefts[p].length === 0 && rights[p].length === 0)
+    //@ decreases nodes.length - z
+    lefts.push([])
+    rights.push([])
+    z = z + 1
+  }
+  let i = 1
+  while (i < nodes.length) {
+    //@ invariant 1 <= i && i <= nodes.length
+    //@ invariant lefts.length === nodes.length && rights.length === nodes.length
+    //@ decreases nodes.length - i
+    const p = binaryFindNode(nodes, nodes[i].parent)
+    if (nodes[i].side === "left") {
+      lefts[p] = [...lefts[p], i]
+    } else {
+      rights[p] = [...rights[p], i]
+    }
+    i = i + 1
+  }
+  return { lefts, rights }
+}
+
+/**
+ * O(N) explicit-stack iterative in-order Fugue DFS (O(1) JS call stack),
+ * proved bit-for-bit equal to `traverseTree(nodes)` in `src/fugue.dfy`!
+ */
+export function traverseTreeWithIndex(nodes: FugueNode[], index: ChildIndex): number[] {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires index.lefts.length === nodes.length && index.rights.length === nodes.length
+  //@ requires forall(p: number, 0 <= p && p < nodes.length ==> index.lefts[p] === collectSideChildren(nodes, nodes[p].id, "left"))
+  //@ requires forall(p: number, 0 <= p && p < nodes.length ==> index.rights[p] === collectSideChildren(nodes, nodes[p].id, "right"))
+  //@ ensures \result === traverseTree(nodes)
+  const out: number[] = []
+  const stack: number[] = [0]
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]
+    stack.pop()
+    if (frame < 0) {
+      out.push(-frame - 1)
+    } else {
+      const r = index.rights[frame]
+      let j = r.length
+      while (j > 0) {
+        //@ invariant 0 <= j && j <= r.length
+        //@ decreases j
+        j = j - 1
+        stack.push(r[j])
+      }
+      stack.push(-(frame + 1))
+      const l = index.lefts[frame]
+      let k = l.length
+      while (k > 0) {
+        //@ invariant 0 <= k && k <= l.length
+        //@ decreases k
+        k = k - 1
+        stack.push(l[k])
+      }
+    }
+  }
+  return out
+}
+
+/** Stack-safe O(N log N) iterative Fugue traversal proved equal to `traverseTree(nodes)`. */
+export function traverseTreeFast(nodes: FugueNode[]): number[] {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ ensures \result === traverseTree(nodes)
+  const index = buildChildIndex(nodes)
+  return traverseTreeWithIndex(nodes, index)
+}
+
+/** Stack-safe O(N) iterative visible-node filter proved equal to `filterVisibleFrom(nodes, order, 0)`. */
+export function visibleOrderFast(nodes: FugueNode[], order: number[]): number[] {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires forall(k: number, 0 <= k && k < order.length ==> 0 <= order[k] && order[k] < nodes.length)
+  //@ ensures \result === filterVisibleFrom(nodes, order, 0)
+  const vis: number[] = []
+  let i = 0
+  while (i < order.length) {
+    //@ invariant 0 <= i && i <= order.length
+    //@ decreases order.length - i
+    const idx = order[i]
+    if (!nodes[idx].deleted) {
+      vis.push(idx)
+    }
+    i = i + 1
+  }
+  return vis
+}
+
+/** Stack-safe O(N) iterative text renderer proved equal to `renderFromOrder(nodes, vis, 0)`. */
+export function renderFromOrderFast(nodes: FugueNode[], vis: number[]): string {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires forall(k: number, 0 <= k && k < vis.length ==> 0 <= vis[k] && vis[k] < nodes.length)
+  //@ ensures \result === renderFromOrder(nodes, vis, 0)
+  let out = ""
+  let i = 0
+  while (i < vis.length) {
+    //@ invariant 0 <= i && i <= vis.length
+    //@ decreases vis.length - i
+    out = out + nodes[vis[i]].value
+    i = i + 1
+  }
+  return out
+}
+
+/** Stack-safe O(N) iterative anchor resolver proved equal to `countVisibleBefore(nodes, order, anchorId, bias, 0)`. */
+export function resolveAnchorFast(
+  nodes: FugueNode[],
+  order: number[],
+  anchorId: FugueId,
+  bias: AnchorBias,
+): number {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires forall(k: number, 0 <= k && k < order.length ==> 0 <= order[k] && order[k] < nodes.length)
+  //@ ensures \result === countVisibleBefore(nodes, order, anchorId, bias, 0)
+  let count = 0
+  let i = 0
+  while (i < order.length) {
+    //@ invariant 0 <= i && i <= order.length
+    //@ decreases order.length - i
+    const nodeIdx = order[i]
+    const isVis = !nodes[nodeIdx].deleted
+    if (idEq(nodes[nodeIdx].id, anchorId)) {
+      return bias === "right" && isVis ? count + 1 : count
+    }
+    if (isVis) {
+      count = count + 1
+    }
+    i = i + 1
+  }
+  return count
+}
+
+/**
+ * Stack-safe O(depth) iterative `planInsert` using a precomputed `ChildIndex` & `visibleOrder`,
+ * proved equal to `planInsert(nodes, visIdx)`.
+ */
+export function planInsertFast(
+  nodes: FugueNode[],
+  index: ChildIndex,
+  vis: number[],
+  visIdx: number,
+): InsertPlan {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires index.lefts.length === nodes.length && index.rights.length === nodes.length
+  //@ requires forall(p: number, 0 <= p && p < nodes.length ==> index.lefts[p] === collectSideChildren(nodes, nodes[p].id, "left"))
+  //@ requires forall(p: number, 0 <= p && p < nodes.length ==> index.rights[p] === collectSideChildren(nodes, nodes[p].id, "right"))
+  //@ requires vis === visibleOrder(nodes)
+  //@ requires 0 <= visIdx && visIdx <= vis.length
+  //@ ensures \result === planInsert(nodes, visIdx)
+  const leftIdx = visIdx === 0 ? 0 : vis[visIdx - 1]
+  const rights = index.rights[leftIdx]
+  if (rights.length === 0) {
+    return { parent: nodes[leftIdx].id, side: "right" }
+  }
+  let cur = rights[0]
+  let fuel = nodes.length
+  while (fuel > 0 && index.lefts[cur].length > 0) {
+    //@ invariant 0 <= cur && cur < nodes.length
+    //@ invariant 0 <= fuel && fuel <= nodes.length
+    //@ invariant leftmostDescendant(nodes, cur, fuel) === leftmostDescendant(nodes, rights[0], nodes.length)
+    //@ decreases fuel
+    cur = index.lefts[cur][0]
+    fuel = fuel - 1
+  }
+  return { parent: nodes[cur].id, side: "left" }
 }

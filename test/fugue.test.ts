@@ -20,18 +20,27 @@ import {
   applyTextDiff,
   binaryFindInsertPos,
   binaryFindNode,
+  buildChildIndex,
   canApplyOp,
   canApplyOpFast,
   codePointToUtf16Offset,
   createAnchor as coreCreateAnchor,
+  findIdIndex,
   findInsertPos,
   findNodeIndex,
   isValidTree,
   planInsert,
+  planInsertFast,
+  renderFromOrderFast,
   renderText,
   resolveAnchor as coreResolveAnchor,
+  resolveAnchorFast,
+  traverseTree,
+  traverseTreeFast,
+  traverseTreeWithIndex,
   utf16ToCodePointOffset,
   visibleOrder,
+  visibleOrderFast,
   type FugueOp,
 } from "../src/index"
 
@@ -515,9 +524,20 @@ test("Differential check: fast iterative core helpers match Dafny-verified spec 
       assert.equal(binaryFindNode(tree, tree[i].id), findNodeIndex(tree, tree[i].id))
       assert.equal(binaryFindInsertPos(tree, tree[i].id), findInsertPos(tree, tree[i].id))
     }
-    // Check planInsert + canApplyOpFast + applyOpFast parity
+    // Check planInsert + canApplyOpFast + applyOpFast + verified iterative traversal parity
+    const index = buildChildIndex(tree)
+    const fastOrder = traverseTreeWithIndex(tree, index)
+    assert.deepEqual(fastOrder, traverseTree(tree))
+    assert.deepEqual(traverseTreeFast(tree), traverseTree(tree))
+    const fastVis = visibleOrderFast(tree, fastOrder)
+    assert.deepEqual(fastVis, visibleOrder(tree))
+    assert.equal(renderFromOrderFast(tree, fastVis), renderText(tree))
+
     const testPos = Math.floor(rand() * (doc.length + 1))
     const plan = planInsert(tree, testPos)
+    assert.deepEqual(planInsertFast(tree, index, fastVis, testPos), plan)
+    const a = coreCreateAnchor(tree, testPos, "left")
+    assert.equal(resolveAnchorFast(tree, fastOrder, a.id, a.bias), coreResolveAnchor(tree, a.id, a.bias))
     const testOp: FugueOp = {
       tag: "insert",
       id: { replica: 99, counter: step + 1 },
@@ -528,4 +548,102 @@ test("Differential check: fast iterative core helpers match Dafny-verified spec 
     assert.equal(canApplyOpFast(tree, testOp), canApplyOp(tree, testOp))
     assert.deepEqual(applyOpFast(tree, testOp), applyOp(tree, testOp))
   }
+})
+
+test("Legacy main-saved emoji documents (2-node surrogates) edit, delete, and replace cleanly", () => {
+  // Simulate a snapshot saved on `main` where "😀abc" was stored as 5 UTF-16 code-unit nodes
+  const legacyOps: FugueOp[] = [
+    { tag: "insert", id: { replica: 1, counter: 1 }, parent: { replica: 0, counter: 0 }, side: "right", value: "\uD83D" },
+    { tag: "insert", id: { replica: 1, counter: 2 }, parent: { replica: 1, counter: 1 }, side: "right", value: "\uDE00" },
+    { tag: "insert", id: { replica: 1, counter: 3 }, parent: { replica: 1, counter: 2 }, side: "right", value: "a" },
+    { tag: "insert", id: { replica: 1, counter: 4 }, parent: { replica: 1, counter: 3 }, side: "right", value: "b" },
+    { tag: "insert", id: { replica: 1, counter: 5 }, parent: { replica: 1, counter: 4 }, side: "right", value: "c" },
+  ]
+  const legacySnapshot = JSON.stringify({
+    version: 1,
+    replicaId: 1,
+    counter: 5,
+    ops: legacyOps,
+    pending: [],
+  })
+
+  // Case 1: typing "X" before "c" produces "😀abXc" (not "😀aXbc"!)
+  const d1 = FugueDoc.load(legacySnapshot)
+  assert.equal(d1.toString(), "😀abc")
+  applyTextDiff(d1, "😀abXc")
+  assert.equal(d1.toString(), "😀abXc")
+
+  // Case 2: deleting the legacy emoji deletes BOTH surrogate nodes (no lone surrogate left!)
+  const d2 = FugueDoc.load(legacySnapshot)
+  applyTextDiff(d2, "abc")
+  assert.equal(d2.toString(), "abc")
+  assert.equal(d2.length, 3)
+
+  // Case 3: replacing legacy "😀" with "😁" deletes both legacy nodes and inserts 1 code-point node
+  const d3 = FugueDoc.load(legacySnapshot)
+  applyTextDiff(d3, "😁abc")
+  assert.equal(d3.toString(), "😁abc")
+  assert.equal(d3.length, 4)
+
+  // Case 4: doc.utf16ToOffset / doc.offsetToUtf16 work on BOTH legacy and new docs
+  const dLegacy = FugueDoc.load(legacySnapshot)
+  assert.equal(dLegacy.utf16ToOffset(2), 2) // after 2-node emoji
+  assert.equal(dLegacy.offsetToUtf16(2), 2)
+  assert.equal(d3.utf16ToOffset(2), 1) // after 1-node emoji
+  assert.equal(d3.offsetToUtf16(1), 2)
+})
+
+test("Very large 20,000-character delete + undo succeeds without stack overflow and syncs peer cleanly", () => {
+  const alice = new FugueDoc(1)
+  const bob = new FugueDoc(2)
+
+  const big = "a".repeat(20_000)
+  bob.applyRemoteOps(alice.insert(0, big))
+  assert.equal(alice.length, 20_000)
+  assert.equal(bob.length, 20_000)
+
+  // Delete all 20,000 chars and sync
+  bob.applyRemoteOps(alice.delete(0, 20_000))
+  assert.equal(alice.toString(), "")
+  assert.equal(bob.toString(), "")
+
+  // Undo the 20,000-char delete (previously threw RangeError inside recursive findIdInListFrom!)
+  const undo1 = alice.undo()
+  assert.equal(undo1.length, 20_000)
+  bob.applyRemoteOps(undo1)
+  assert.equal(alice.length, 20_000)
+  assert.equal(bob.length, 20_000)
+  assert.equal(FugueDoc.treesEqual(alice, bob), true)
+
+  // Undo the original 20,000-char insert -> both peers cleanly return to ""
+  const undo2 = alice.undo()
+  assert.equal(undo2.length, 20_000)
+  bob.applyRemoteOps(undo2)
+  assert.equal(alice.toString(), "")
+  assert.equal(bob.toString(), "")
+  assert.equal(FugueDoc.treesEqual(alice, bob), true)
+
+  // Also check verified iterative `findIdIndex` directly at 20,000 elements
+  const ids = Array.from({ length: 20_000 }, (_, i) => ({ replica: 1, counter: i + 1 }))
+  assert.equal(findIdIndex(ids, { replica: 1, counter: 20_000 }), 19_999)
+  assert.equal(findIdIndex(ids, { replica: 9, counter: 1 }), -1)
+})
+
+test("Invalid left-child-of-ROOT remote op is rejected so anchor round-trip holds unconditionally", () => {
+  const doc = new FugueDoc(1)
+  doc.insert(0, "abc")
+  const badOp: FugueOp = {
+    tag: "insert",
+    id: { replica: 2, counter: 1 },
+    parent: { replica: 0, counter: 0 },
+    side: "left",
+    value: "X",
+  }
+  assert.equal(canApplyOp(doc.getTree(), badOp), false)
+  assert.equal(canApplyOpFast(doc.getTree(), badOp), false)
+  const res = doc.applyRemoteOps([badOp])
+  assert.equal(res.applied, 0)
+  assert.equal(doc.toString(), "abc")
+  assert.equal(doc.resolveAnchor(doc.createAnchor(0, "right")), 0)
+  assert.equal(doc.resolveAnchor(doc.createAnchor(0, "left")), 0)
 })

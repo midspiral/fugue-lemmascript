@@ -1335,6 +1335,56 @@ lemma EvalStackPop(nodes: seq<FugueNode>, s: seq<int>)
   reveal StackWeight();
 }
 
+lemma PushChildStep(nodes: seq<FugueNode>, frame: int, cs: seq<int>, k: int, ff: nat, prev: seq<int>, base: seq<int>)
+  requires isValidTree(nodes) && 0 <= frame < |nodes| && ff == FrameFuel(nodes, frame)
+  requires |cs| <= |nodes| && 0 <= k < |cs|
+  requires forall m :: 0 <= m < |cs| ==> 1 <= cs[m] < |nodes| && idEq(nodes[cs[m]].parent, nodes[frame].id)
+  requires forall m :: 0 <= m < |prev| ==> ValidFrame(nodes, prev[m])
+  requires forall m :: 0 <= m < |base| ==> ValidFrame(nodes, base[m])
+  requires ff >= 2
+  requires EvalStack(nodes, prev) == traverseChildren(nodes, cs, k + 1, ff - 1) + EvalStack(nodes, base)
+  requires StackWeight(nodes, prev) == 2 * |traverseChildren(nodes, cs, k + 1, ff - 1)| + StackWeight(nodes, base)
+  ensures ValidFrame(nodes, cs[k])
+  ensures forall m :: 0 <= m < |prev + [cs[k]]| ==> ValidFrame(nodes, (prev + [cs[k]])[m])
+  ensures EvalStack(nodes, prev + [cs[k]]) == traverseChildren(nodes, cs, k, ff - 1) + EvalStack(nodes, base)
+  ensures StackWeight(nodes, prev + [cs[k]]) == 2 * |traverseChildren(nodes, cs, k, ff - 1)| + StackWeight(nodes, base)
+{
+  EvalFrameChildNode(nodes, frame, cs[k]);
+  EvalStackPush(nodes, prev, cs[k]);
+  TraverseChildrenStep(nodes, cs, k, ff - 1);
+  var h, t, b := EvalFrame(nodes, cs[k]), traverseChildren(nodes, cs, k + 1, ff - 1), EvalStack(nodes, base);
+  assert h + (t + b) == (h + t) + b;
+}
+
+lemma ExpandJoinStep(
+  nodes: seq<FugueNode>, frame: int, ff: nat,
+  l: seq<int>, r: seq<int>,
+  stack: seq<int>, afterMid: seq<int>, afterR: seq<int>, restStack: seq<int>, oldWeight: nat
+)
+  requires isValidTree(nodes) && 0 <= frame < |nodes| && ff == FrameFuel(nodes, frame) && ff >= 1
+  requires l == collectSideChildren(nodes, nodes[frame].id, Side.left)
+  requires r == collectSideChildren(nodes, nodes[frame].id, Side.right)
+  requires forall m :: 0 <= m < |stack| ==> ValidFrame(nodes, stack[m])
+  requires forall m :: 0 <= m < |afterMid| ==> ValidFrame(nodes, afterMid[m])
+  requires forall m :: 0 <= m < |afterR| ==> ValidFrame(nodes, afterR[m])
+  requires forall m :: 0 <= m < |restStack| ==> ValidFrame(nodes, restStack[m])
+  requires EvalStack(nodes, afterR) == traverseChildren(nodes, r, 0, ff - 1) + EvalStack(nodes, restStack)
+  requires StackWeight(nodes, afterR) == 2 * |traverseChildren(nodes, r, 0, ff - 1)| + StackWeight(nodes, restStack)
+  requires EvalStack(nodes, afterMid) == [frame] + EvalStack(nodes, afterR)
+  requires StackWeight(nodes, afterMid) == 1 + StackWeight(nodes, afterR)
+  requires EvalStack(nodes, stack) == traverseChildren(nodes, l, 0, ff - 1) + EvalStack(nodes, afterMid)
+  requires StackWeight(nodes, stack) == 2 * |traverseChildren(nodes, l, 0, ff - 1)| + StackWeight(nodes, afterMid)
+  requires oldWeight == FrameWeight(nodes, frame) + StackWeight(nodes, restStack)
+  ensures EvalStack(nodes, stack) == EvalFrame(nodes, frame) + EvalStack(nodes, restStack)
+  ensures StackWeight(nodes, stack) == oldWeight - 1
+{
+  EvalFrameExpand(nodes, frame);
+  var lSeq := traverseChildren(nodes, l, 0, ff - 1);
+  var rSeq := traverseChildren(nodes, r, 0, ff - 1);
+  var tail := EvalStack(nodes, restStack);
+  assert lSeq + ([frame] + (rSeq + tail)) == ((lSeq + [frame]) + rSeq) + tail;
+}
+
 method traverseTreeWithIndex(nodes: seq<FugueNode>, index: ChildIndex) returns (res: seq<int>)
   requires isValidTree(nodes)
   requires (|index.lefts| == |nodes|)
@@ -1372,6 +1422,8 @@ method traverseTreeWithIndex(nodes: seq<FugueNode>, index: ChildIndex) returns (
       ghost var ff := FrameFuel(nodes, frame);
       var r := index.rights[frame];
       var j := |r|;
+      assert r == collectSideChildren(nodes, nodes[frame].id, Side.right);
+      assert forall m :: 0 <= m < |r| ==> 1 <= r[m] < |nodes| && idEq(nodes[r[m]].parent, nodes[frame].id);
       assert traverseChildren(nodes, r, |r|, ff - 1) == [];
       assert {:split_here} true;
       while (j > 0)
@@ -1383,12 +1435,8 @@ method traverseTreeWithIndex(nodes: seq<FugueNode>, index: ChildIndex) returns (
         decreases j
       {
         j := (j - 1);
-        ghost var prevStack := stack;
         EvalFrameChildNode(nodes, frame, r[j]);
-        EvalStackPush(nodes, prevStack, r[j]);
-        TraverseChildrenStep(nodes, r, j, ff - 1);
-        assert EvalFrame(nodes, r[j]) + (traverseChildren(nodes, r, j + 1, ff - 1) + EvalStack(nodes, restStack)) ==
-               (EvalFrame(nodes, r[j]) + traverseChildren(nodes, r, j + 1, ff - 1)) + EvalStack(nodes, restStack);
+        PushChildStep(nodes, frame, r, j, ff, stack, restStack);
         stack := (stack + [r[j]]);
       }
       assert {:split_here} true;
@@ -1398,8 +1446,13 @@ method traverseTreeWithIndex(nodes: seq<FugueNode>, index: ChildIndex) returns (
       EvalStackPush(nodes, afterR, -(frame + 1));
       stack := (stack + [(-((frame + 1)))]);
       ghost var afterMid := stack;
+      assert EvalStack(nodes, afterMid) == [frame] + EvalStack(nodes, afterR);
+      assert StackWeight(nodes, afterMid) == 1 + StackWeight(nodes, afterR);
+      assert {:split_here} true;
       var l := index.lefts[frame];
       var k := |l|;
+      assert l == collectSideChildren(nodes, nodes[frame].id, Side.left);
+      assert forall m :: 0 <= m < |l| ==> 1 <= l[m] < |nodes| && idEq(nodes[l[m]].parent, nodes[frame].id);
       assert traverseChildren(nodes, l, |l|, ff - 1) == [];
       assert {:split_here} true;
       while (k > 0)
@@ -1411,21 +1464,15 @@ method traverseTreeWithIndex(nodes: seq<FugueNode>, index: ChildIndex) returns (
         decreases k
       {
         k := (k - 1);
-        assert {:split_here} true;
-        ghost var prevStack := stack;
         EvalFrameChildNode(nodes, frame, l[k]);
-        assert {:split_here} true;
-        EvalStackPush(nodes, prevStack, l[k]);
-        TraverseChildrenStep(nodes, l, k, ff - 1);
-        assert {:split_here} true;
-        assert EvalFrame(nodes, l[k]) + (traverseChildren(nodes, l, k + 1, ff - 1) + EvalStack(nodes, afterMid)) ==
-               (EvalFrame(nodes, l[k]) + traverseChildren(nodes, l, k + 1, ff - 1)) + EvalStack(nodes, afterMid);
-        assert {:split_here} true;
+        PushChildStep(nodes, frame, l, k, ff, stack, afterMid);
         stack := (stack + [l[k]]);
       }
       assert {:split_here} true;
-      assert EvalStack(nodes, stack) == EvalFrame(nodes, frame) + EvalStack(nodes, restStack);
-      assert StackWeight(nodes, stack) == oldWeight - 1;
+      ExpandJoinStep(nodes, frame, ff, l, r, stack, afterMid, afterR, restStack, oldWeight);
+      assert {:split_here} true;
+      assert EvalStack(nodes, stack) == EvalStack(nodes, oldStack);
+      assert StackWeight(nodes, stack) < oldWeight;
     }
   }
   EvalStackEmpty(nodes);

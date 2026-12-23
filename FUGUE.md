@@ -50,7 +50,7 @@ The paper introduces two closely related algorithms:
 
 ## 5. What `fugue-lemmascript` Adds: Machine-Checked Proofs on Executable Code
 
-The paper's theorems are proved by hand on an abstract mathematical presentation. `fugue-lemmascript` mechanizes the core CRDT and fast-runtime properties directly against the runnable TypeScript in Dafny ([`src/fugue.dfy`](src/fugue.dfy) + [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy) — **2,543 VCs, 0 errors, 0 axioms**):
+The paper's theorems are proved by hand on an abstract mathematical presentation. `fugue-lemmascript` mechanizes the core CRDT and fast-runtime properties directly against the runnable TypeScript in Dafny ([`src/fugue.dfy`](src/fugue.dfy) + [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy) — **2,622 VCs, 0 errors, 0 axioms**):
 
 | Property | Mechanized Lemma (`proofs/fugue_laws.dfy` / `src/fugue.dfy`) | Scope |
 |---|---|---|

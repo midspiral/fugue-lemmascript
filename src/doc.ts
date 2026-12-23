@@ -1,6 +1,6 @@
 /**
  * `FugueDoc` — Ergonomic Local-First Collaborative Text Document
- * backed by the Dafny-verified Fugue CRDT core (`src/fugue.ts`, 2,543 VCs, 0 axioms).
+ * backed by the Dafny-verified Fugue CRDT core (`src/fugue.ts`, 2,622 VCs, 0 axioms).
  *
  * Every core CRDT operation runs Dafny-verified executable TypeScript directly from
  * `src/fugue.ts`:

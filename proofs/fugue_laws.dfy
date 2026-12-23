@@ -1221,7 +1221,7 @@ lemma FugueNonInterleaving(
 
 // ── 6. Theorem 6: Visible-Index <-> CRDT-ID Bijection ───────────────────────
 
-lemma FilterVisibleDistinct(nodes: seq<FugueNode>, order: seq<int>, idx: int)
+lemma {:isolate_assertions} FilterVisibleDistinct(nodes: seq<FugueNode>, order: seq<int>, idx: int)
   requires isValidTree(nodes)
   requires forall k :: 0 <= k < |order| ==> 0 <= order[k] < |nodes|
   requires 0 <= idx <= |order|
@@ -1234,8 +1234,30 @@ lemma FilterVisibleDistinct(nodes: seq<FugueNode>, order: seq<int>, idx: int)
   if idx < |order| {
     FilterVisibleDistinct(nodes, order, idx + 1);
     var rest := filterVisibleFrom(nodes, order, idx + 1);
-    if !nodes[order[idx]].deleted {
-      assert order[idx] !in rest;
+    var vis := filterVisibleFrom(nodes, order, idx);
+    var o := order[idx];
+    if !nodes[o].deleted {
+      assert o !in rest;
+      assert vis == [o] + rest;
+    } else {
+      assert vis == rest;
+    }
+    forall x
+      ensures x in vis <==> (exists k :: idx <= k < |order| && order[k] == x && !nodes[x].deleted)
+    {
+      if x in vis {
+        if x == o && !nodes[o].deleted {
+          assert order[idx] == x;
+        } else {
+          assert x in rest;
+          var k :| idx + 1 <= k < |order| && order[k] == x && !nodes[x].deleted;
+          assert idx <= k < |order| && order[k] == x;
+        }
+      }
+      if exists k :: idx <= k < |order| && order[k] == x && !nodes[x].deleted {
+        var k :| idx <= k < |order| && order[k] == x && !nodes[x].deleted;
+        if k > idx { assert x in rest; }
+      }
     }
   }
 }

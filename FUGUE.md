@@ -62,10 +62,3 @@ The paper's theorems are proved by hand on an abstract mathematical presentation
 | Visible-Index ↔ CRDT-ID Bijection & Anchor Bounds | `VisibleIndexBijection`, `resolveAnchor`, `binaryFindNode` | Unbounded (`0 <= resolveAnchor <= visibleCount`) |
 
 **Honest boundary:** `planInsert`'s exact local-placement theorem (that inserting at visible index `i` lands between visible elements `i - 1` and `i`) and `src/doc.ts`'s Dotted Version Vector delta completeness are validated by tests and Quint MBT rather than yet proved in Dafny. See [RETROSPECTIVE.md](RETROSPECTIVE.md) for the full verification scorecard.
-
----
-
-## 6. Choosing Between `fugue-lemmascript` and Other Implementations
-
-- **Use `fugue-lemmascript`** when you want a tiny, zero-dependency, zero-WASM, mechanically verified plain-text CRDT in pure TypeScript for short-to-medium collaborative documents (notes, abstracts, chat/comment drafts, per-block editors — up to a few thousand characters per `FugueDoc`), or when you want to study machine-checked CRDT proofs directly on runnable TypeScript.
-- **Use [`mweidner037/fugue`](https://github.com/mweidner037/fugue) / `@collabs/collabs`, Yjs, Automerge, or Loro** when you need FugueMax, rich-text formatting marks, or RLE-compacted performance on 100k+ character monolithic documents.

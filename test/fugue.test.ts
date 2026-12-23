@@ -15,10 +15,23 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import {
   FugueDoc,
+  applyOp,
+  applyOpFast,
   applyTextDiff,
+  binaryFindInsertPos,
   binaryFindNode,
+  canApplyOp,
+  canApplyOpFast,
+  codePointToUtf16Offset,
+  createAnchor as coreCreateAnchor,
+  findInsertPos,
   findNodeIndex,
   isValidTree,
+  planInsert,
+  renderText,
+  resolveAnchor as coreResolveAnchor,
+  utf16ToCodePointOffset,
+  visibleOrder,
   type FugueOp,
 } from "../src/index"
 
@@ -313,4 +326,206 @@ test("applyTextDiff and subscribe emit minimal CRDT ops and reactive notificatio
   const countBefore = seen.length
   alice.insert(alice.length, "!")
   assert.equal(seen.length, countBefore)
+})
+
+test("Undo/redo regression: multi-step undo/redo across deletes remaps stale IDs cleanly", () => {
+  // Case 1: insert "abc", delete all, undo twice -> ""
+  const d1 = new FugueDoc(1)
+  const peer1 = new FugueDoc(2)
+  peer1.applyRemoteOps(d1.insert(0, "abc"))
+  peer1.applyRemoteOps(d1.delete(0, 3))
+  assert.equal(d1.toString(), "")
+  peer1.applyRemoteOps(d1.undo())
+  assert.equal(d1.toString(), "abc")
+  peer1.applyRemoteOps(d1.undo())
+  assert.equal(d1.toString(), "")
+  assert.equal(peer1.toString(), "")
+  assert.equal(FugueDoc.treesEqual(d1, peer1), true)
+
+  // Case 2: insert "abc", delete "b", undo twice, redo once -> "abc" (not "abcb"), redo again -> "ac"
+  const d2 = new FugueDoc(1)
+  const peer2 = new FugueDoc(2)
+  peer2.applyRemoteOps(d2.insert(0, "abc"))
+  peer2.applyRemoteOps(d2.delete(1, 1))
+  assert.equal(d2.toString(), "ac")
+  peer2.applyRemoteOps(d2.undo())
+  assert.equal(d2.toString(), "abc")
+  peer2.applyRemoteOps(d2.undo())
+  assert.equal(d2.toString(), "")
+  peer2.applyRemoteOps(d2.redo())
+  assert.equal(d2.toString(), "abc")
+  peer2.applyRemoteOps(d2.redo())
+  assert.equal(d2.toString(), "ac")
+  peer2.applyRemoteOps(d2.undo())
+  assert.equal(d2.toString(), "abc")
+  assert.equal(peer2.toString(), "abc")
+  assert.equal(FugueDoc.treesEqual(d2, peer2), true)
+
+  // Randomized 150-step single-peer undo/redo oracle check against ground-truth text stack
+  const rand = mulberry32(0x5eed1234)
+  const doc = new FugueDoc(1)
+  const peer = new FugueDoc(2)
+  const history: string[] = [""]
+  let histPos = 0
+
+  for (let step = 0; step < 150; step++) {
+    const r = rand()
+    if (r < 0.35 || (doc.length === 0 && !doc.canUndo() && !doc.canRedo())) {
+      const pos = Math.floor(rand() * (doc.length + 1))
+      const chunk = r < 0.15 ? "xy" : "a"
+      peer.applyRemoteOps(doc.insert(pos, chunk))
+      const cur = history[histPos]
+      const next = cur.slice(0, pos) + chunk + cur.slice(pos)
+      history.splice(histPos + 1, history.length - (histPos + 1), next)
+      histPos += 1
+    } else if (r < 0.65 && doc.length > 0) {
+      const pos = Math.floor(rand() * doc.length)
+      const cnt = Math.min(doc.length - pos, r < 0.5 ? 1 : 2)
+      peer.applyRemoteOps(doc.delete(pos, cnt))
+      const cur = history[histPos]
+      const next = cur.slice(0, pos) + cur.slice(pos + cnt)
+      history.splice(histPos + 1, history.length - (histPos + 1), next)
+      histPos += 1
+    } else if (r < 0.85 && doc.canUndo()) {
+      peer.applyRemoteOps(doc.undo())
+      histPos -= 1
+    } else if (doc.canRedo()) {
+      peer.applyRemoteOps(doc.redo())
+      histPos += 1
+    }
+    assert.equal(doc.toString(), history[histPos], `mismatch at step ${step}`)
+    assert.equal(peer.toString(), history[histPos], `peer mismatch at step ${step}`)
+    assert.equal(FugueDoc.treesEqual(doc, peer), true)
+  }
+})
+
+test("Cursor anchor bias at index 0 & full round-trip parity with Dafny core", () => {
+  const doc = new FugueDoc(1)
+  doc.insert(0, "abc")
+
+  // `createAnchor(0, "left")` stays attached to 'a', so prepending shifts it to 1
+  const leftAt0 = doc.createAnchor(0, "left")
+  const rightAt0 = doc.createAnchor(0, "right")
+  assert.equal(doc.resolveAnchor(leftAt0), 0)
+  assert.equal(doc.resolveAnchor(rightAt0), 0)
+
+  doc.insert(0, "X")
+  assert.equal(doc.toString(), "Xabc")
+  assert.equal(doc.resolveAnchor(leftAt0), 1)
+  assert.equal(doc.resolveAnchor(rightAt0), 0)
+
+  // Exhaustive parity between FugueDoc fast layout and Dafny-verified src/fugue.ts
+  const tree = doc.getTree()
+  assert.equal(doc.toString(), renderText(tree))
+  for (let i = 0; i <= doc.length; i++) {
+    for (const bias of ["left", "right"] as const) {
+      const aFast = doc.createAnchor(i, bias)
+      const aCore = coreCreateAnchor(tree, i, bias)
+      assert.deepEqual(aFast, aCore)
+      assert.equal(doc.resolveAnchor(aFast), i)
+      assert.equal(coreResolveAnchor(tree, aCore.id, aCore.bias), i)
+    }
+  }
+})
+
+test("Emoji & Unicode surrogate-pair safety under concurrent applyTextDiff replacements", () => {
+  const alice = new FugueDoc(1)
+  const bob = new FugueDoc(2)
+
+  bob.applyRemoteOps(alice.insert(0, "hi 😀!"))
+  assert.equal(alice.length, 5) // 5 Unicode code points
+  assert.equal(alice.toString(), "hi 😀!")
+
+  // Concurrent emoji replacements ("😀" -> "😁" vs "😀" -> "😂") never leave lone surrogates
+  const opsA = applyTextDiff(alice, "hi 😁!")
+  const opsB = applyTextDiff(bob, "hi 😂!")
+  bob.applyRemoteOps(opsA)
+  alice.applyRemoteOps(opsB)
+
+  assert.equal(alice.toString(), bob.toString())
+  assert.equal(FugueDoc.treesEqual(alice, bob), true)
+  assert.ok(alice.toString() === "hi 😁😂!" || alice.toString() === "hi 😂😁!")
+  // Verify well-formed UTF-16 (no lone high or low surrogates)
+  assert.equal(
+    Array.from(alice.toString()).every((cp) => {
+      const code = cp.codePointAt(0)!
+      return code < 0xd800 || code > 0xdfff
+    }),
+    true,
+  )
+
+  // UTF-16 <-> code-point offset helpers
+  const sample = "hi 😁!"
+  assert.equal(utf16ToCodePointOffset(sample, 0), 0)
+  assert.equal(utf16ToCodePointOffset(sample, 3), 3)
+  assert.equal(utf16ToCodePointOffset(sample, 5), 4)
+  assert.equal(codePointToUtf16Offset(sample, 4), 5)
+  assert.equal(codePointToUtf16Offset(sample, 5), 6)
+})
+
+test("Scale & stack safety: 2,000-char paste and 6,000-node tree with tombstones run fast without stack overflow", () => {
+  const doc = new FugueDoc(1)
+
+  // Paste 2,000 chars in one shot (previously 67s!)
+  const tPaste = performance.now()
+  doc.insert(0, "a".repeat(2000))
+  const dtPaste = performance.now() - tPaste
+  assert.equal(doc.length, 2000)
+  assert.ok(dtPaste < 500, `2,000-char paste took ${dtPaste.toFixed(1)}ms`)
+
+  // Single keystroke at 2,000 chars (previously 328ms!)
+  const tKey = performance.now()
+  doc.insert(1000, "X")
+  const dtKey = performance.now() - tKey
+  assert.ok(dtKey < 100, `keystroke at 2,000 chars took ${dtKey.toFixed(1)}ms`)
+
+  // Build 6,000+ nodes including tombstones (previously RangeError stack overflow at 4,000!)
+  doc.insert(doc.length, "b".repeat(2500))
+  doc.delete(0, 1500)
+  doc.insert(0, "c".repeat(1600))
+  assert.ok(doc.nodeCount > 6000, `expected >6,000 nodes, got ${doc.nodeCount}`)
+
+  const tRender = performance.now()
+  const rendered = doc.toString()
+  const dtRender = performance.now() - tRender
+  assert.equal(rendered.length, 4601)
+  assert.ok(dtRender < 200, `6,000-node render took ${dtRender.toFixed(1)}ms`)
+
+  // Save & load 6,000-node snapshot without stack overflow
+  const reloaded = FugueDoc.load(doc.save())
+  assert.equal(reloaded.toString(), rendered)
+  assert.equal(FugueDoc.treesEqual(doc, reloaded), true)
+})
+
+test("Differential check: fast iterative core helpers match Dafny-verified spec on random trees", () => {
+  const rand = mulberry32(0xcafebabe)
+  const doc = new FugueDoc(1)
+  for (let step = 0; step < 80; step++) {
+    if (rand() < 0.75 || doc.length === 0) {
+      const pos = Math.floor(rand() * (doc.length + 1))
+      doc.insert(pos, String.fromCharCode(97 + (step % 26)))
+    } else {
+      const pos = Math.floor(rand() * doc.length)
+      doc.delete(pos, 1)
+    }
+    const tree = doc.getTree()
+    assert.equal(doc.toString(), renderText(tree))
+    assert.equal(doc.length, visibleOrder(tree).length)
+    for (let i = 0; i < tree.length; i++) {
+      assert.equal(binaryFindNode(tree, tree[i].id), findNodeIndex(tree, tree[i].id))
+      assert.equal(binaryFindInsertPos(tree, tree[i].id), findInsertPos(tree, tree[i].id))
+    }
+    // Check planInsert + canApplyOpFast + applyOpFast parity
+    const testPos = Math.floor(rand() * (doc.length + 1))
+    const plan = planInsert(tree, testPos)
+    const testOp: FugueOp = {
+      tag: "insert",
+      id: { replica: 99, counter: step + 1 },
+      parent: plan.parent,
+      side: plan.side,
+      value: "z",
+    }
+    assert.equal(canApplyOpFast(tree, testOp), canApplyOp(tree, testOp))
+    assert.deepEqual(applyOpFast(tree, testOp), applyOp(tree, testOp))
+  }
 })

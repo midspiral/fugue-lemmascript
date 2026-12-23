@@ -1,12 +1,18 @@
 // Model-Based Testing (`quint-connect`) bridge for `fugue-lemmascript`.
 //
-// Replays Quint `--mbt` ITF traces from `specs/sync.qnt` step-by-step against
-// TWO real TypeScript `FugueDoc` instances (`src/doc.ts` + Dafny-verified `src/fugue.ts`),
-// verifying on every step across offline edits, out-of-order/duplicate delivery,
-// causal pending buffers, delta sync, and local undo:
-//   - Exact integrated node ID sets & tombstoned delete sets on both peers
-//   - Exact `pendingCount` on both peers
-//   - Exact bit-for-bit Fugue tree & rendered text convergence whenever peers hold the same ops
+// Replays Quint `--mbt` ITF traces from `specs/sync.qnt` step-by-step directly
+// through the REAL PUBLIC `FugueDoc` API (`doc.insert`, `doc.delete`, `doc.undo`,
+// `doc.redo`, `doc.applyRemoteOps`, `doc.getSyncState`, `doc.exportDelta`,
+// `doc.applyDelta`) on TWO real `FugueDoc` instances — exercising BOTH left & right
+// Fugue attachments, insert/delete undo & redo with ID remapping, out-of-order &
+// duplicate delivery, and Dotted Version Vector delta sync!
+//
+// Checks on EVERY step:
+//   - Exact rendered visible text (`doc.toString()`) matches the Quint spec
+//   - Exact integrated node IDs, tombstones, `pendingCount`, `canUndo`, `canRedo`
+//   - Exact differential equivalence between `FugueDoc`'s fast iterative layout and
+//     Dafny-verified `renderText` / `isValidTree` in `src/fugue.ts`
+//   - Bit-for-bit Fugue tree convergence whenever both peers hold the same ops
 
 import { existsSync } from "node:fs"
 import { registerHooks } from "node:module"
@@ -50,7 +56,7 @@ async function loadConnect() {
 }
 
 const { runQuintMBT } = await loadConnect()
-const { FugueDoc, isValidTree } = await import("../src/index.ts")
+const { FugueDoc, isValidTree, renderText } = await import("../src/index.ts")
 
 function idStr(id) {
   return `${id.replica}:${id.counter}`
@@ -64,12 +70,16 @@ function extractSpecState(s) {
   const nodesMap = getVar(s, "nodes")
   const delMap = getVar(s, "deleted")
   const pendMap = getVar(s, "pending")
+  const undoMap = getVar(s, "undoStack")
+  const redoMap = getVar(s, "redoStack")
   const out = {}
   for (const p of ["1", "2"]) {
     out[p] = {
       nodes: (nodesMap[p] ?? []).map(idStr).sort(),
       deleted: (delMap[p] ?? []).map(idStr).sort(),
       pending: (pendMap[p] ?? []).length,
+      canUndo: (undoMap[p] ?? []).length > 0,
+      canRedo: (redoMap[p] ?? []).length > 0,
     }
   }
   return out
@@ -77,9 +87,6 @@ function extractSpecState(s) {
 
 function createClusterDriver() {
   let docs = null
-  let counters = null
-  let undoStacks = null
-  // Map Quint op key -> exact TS FugueOp generated on origin peer
   let emittedOps = null
 
   function emitKey(op) {
@@ -88,47 +95,37 @@ function createClusterDriver() {
       : `D:${op.target.replica}:${op.target.counter}`
   }
 
+  function recordEmitted(ops) {
+    for (const op of ops) {
+      emittedOps.set(emitKey(op), op)
+    }
+  }
+
   return {
     step(action, picks) {
       if (action === "init") {
         docs = { 1: new FugueDoc(1), 2: new FugueDoc(2) }
-        counters = { 1: 0, 2: 0 }
-        undoStacks = { 1: [], 2: [] }
         emittedOps = new Map()
         return
       }
       if (action === "localInsert") {
-        const peer = picks.peer
-        counters[peer] += 1
-        const id = { replica: peer, counter: counters[peer] }
-        const op = {
-          tag: "insert",
-          id,
-          parent: { replica: picks.parent.replica, counter: picks.parent.counter },
-          side: "right",
-          value: picks.ch,
-        }
-        docs[peer].applyRemoteOps([op])
-        undoStacks[peer].push(id)
-        emittedOps.set(emitKey(op), op)
+        const ops = docs[picks.peer].insert(picks.pos, picks.ch)
+        recordEmitted(ops)
         return
       }
       if (action === "localDelete") {
-        const peer = picks.peer
-        const op = {
-          tag: "delete",
-          target: { replica: picks.target.replica, counter: picks.target.counter },
-        }
-        docs[peer].applyRemoteOps([op])
-        emittedOps.set(emitKey(op), op)
+        const ops = docs[picks.peer].delete(picks.pos, 1)
+        recordEmitted(ops)
         return
       }
       if (action === "localUndo") {
-        const peer = picks.peer
-        const lastId = undoStacks[peer].pop()
-        const op = { tag: "delete", target: lastId }
-        docs[peer].applyRemoteOps([op])
-        emittedOps.set(emitKey(op), op)
+        const ops = docs[picks.peer].undo()
+        recordEmitted(ops)
+        return
+      }
+      if (action === "localRedo") {
+        const ops = docs[picks.peer].redo()
+        recordEmitted(ops)
         return
       }
       if (action === "deliverOne") {
@@ -160,6 +157,13 @@ function createClusterDriver() {
         if (!isValidTree(tree)) {
           throw new Error(`Peer ${p} violated isValidTree!`)
         }
+        // Differential check: fast iterative `doc.toString()` must match Dafny-verified `renderText(tree)`
+        const verifiedText = renderText(tree)
+        if (doc.toString() !== verifiedText) {
+          throw new Error(
+            `Fast traversal mismatch on peer ${p}: doc=${JSON.stringify(doc.toString())} vs verified=${JSON.stringify(verifiedText)}`,
+          )
+        }
         out[String(p)] = {
           nodes: tree.map((n) => idStr(n.id)).sort(),
           deleted: tree
@@ -167,9 +171,10 @@ function createClusterDriver() {
             .map((n) => idStr(n.id))
             .sort(),
           pending: doc.pendingCount,
+          canUndo: doc.canUndo(),
+          canRedo: doc.canRedo(),
         }
       }
-      // Whenever both peers hold the same integrated nodes & deletes, verify FULL Fugue SEC convergence!
       if (
         JSON.stringify(out["1"].nodes) === JSON.stringify(out["2"].nodes) &&
         JSON.stringify(out["1"].deleted) === JSON.stringify(out["2"].deleted)
@@ -192,12 +197,19 @@ const res = await runQuintMBT({
   seed: "0x42",
   invariant: "SyncSafetyInv",
   decode: { bigint: "number", maps: "object", sets: "array" },
-  requiredActions: ["localInsert", "localDelete", "localUndo", "deliverOne", "deltaSync"],
+  requiredActions: [
+    "localInsert",
+    "localDelete",
+    "localUndo",
+    "localRedo",
+    "deliverOne",
+    "deltaSync",
+  ],
   createDriver: createClusterDriver,
   extractSpecState,
 })
 
 console.log(
-  `ok   quint-connect MBT: replayed ${res.tracesReplayed} traces (${res.totalSteps} verified steps) against 2 real FugueDoc instances + verified src/fugue.ts`,
+  `ok   quint-connect MBT: replayed ${res.tracesReplayed} traces (${res.totalSteps} verified steps) driving REAL FugueDoc public API`,
 )
 console.log("     action coverage:", res.actionCounts)

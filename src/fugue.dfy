@@ -17,6 +17,12 @@ datatype Side = left | right
 
 datatype AnchorBias = left | right
 
+datatype UndoKind = insert | delete
+
+datatype CursorAnchor = CursorAnchor(id: FugueId, bias: AnchorBias)
+
+datatype UndoEntry = UndoEntry(kind: UndoKind, ids: seq<FugueId>, values: seq<string>, anchor: CursorAnchor)
+
 datatype FugueNode = FugueNode(id: FugueId, parent: FugueId, side: Side, value: string, deleted: bool)
 
 datatype FugueOp = insert(id: FugueId, parent: FugueId, side: Side, value: string) | delete(target: FugueId)
@@ -702,6 +708,62 @@ function renderText(nodes: seq<FugueNode>): string
   renderFromOrder(nodes, visibleOrder(nodes), 0)
 }
 
+function createAnchorFromVisible(nodes: seq<FugueNode>, vis: seq<int>, visIdx: int, bias: AnchorBias): (res: CursorAnchor)
+  requires isValidTree(nodes)
+  requires forall k: int :: ((0 <= k) ==> (k < |vis|) ==> (((0 <= vis[k]) && (vis[k] < |nodes|)) && !(nodes[vis[k]].deleted)))
+  ensures (findNodeIndex(nodes, res.id) >= 0)
+{
+  var clamped := (if (visIdx < 0) then 0 else (if (visIdx > |vis|) then |vis| else visIdx));
+  if (|vis| == 0) then
+    CursorAnchor(FugueId(0, 0), AnchorBias.right)
+  else
+    if bias.right? then
+      if (clamped == 0) then
+        CursorAnchor(FugueId(0, 0), AnchorBias.right)
+      else
+        CursorAnchor(nodes[vis[(clamped - 1)]].id, AnchorBias.right)
+    else
+      if (clamped < |vis|) then
+        CursorAnchor(nodes[vis[clamped]].id, AnchorBias.left)
+      else
+        CursorAnchor(nodes[vis[(|vis| - 1)]].id, AnchorBias.right)
+}
+
+function createAnchor(nodes: seq<FugueNode>, visIdx: int, bias: AnchorBias): (res: CursorAnchor)
+  requires isValidTree(nodes)
+  ensures (findNodeIndex(nodes, res.id) >= 0)
+{
+  createAnchorFromVisible(nodes, visibleOrder(nodes), visIdx, bias)
+}
+
+function findIdInListFrom(ids: seq<FugueId>, target: FugueId, idx: int): (res: int)
+  requires (0 <= idx)
+  requires (idx <= |ids|)
+  ensures ((res == -1) || (((idx <= res) && (res < |ids|)) && idEq(ids[res], target)))
+  ensures ((res == -1) ==> forall k: int :: ((idx <= k) ==> (k < |ids|) ==> !(idEq(ids[k], target))))
+  decreases (|ids| - idx)
+{
+  if (idx == |ids|) then
+    -1
+  else
+    if idEq(ids[idx], target) then
+      idx
+    else
+      findIdInListFrom(ids, target, (idx + 1))
+}
+
+function remapId(id: FugueId, oldIds: seq<FugueId>, newIds: seq<FugueId>): (res: FugueId)
+  requires (|oldIds| == |newIds|)
+  ensures ((findIdInListFrom(oldIds, id, 0) >= 0) ==> (res == newIds[findIdInListFrom(oldIds, id, 0)]))
+  ensures ((findIdInListFrom(oldIds, id, 0) < 0) ==> (res == id))
+{
+  var k := findIdInListFrom(oldIds, id, 0);
+  if (k >= 0) then
+    newIds[k]
+  else
+    id
+}
+
 method binaryFindNode(nodes: seq<FugueNode>, target: FugueId) returns (res: int)
   requires strictlySortedById(nodes)
   ensures (res == findNodeIndex(nodes, target))
@@ -729,4 +791,151 @@ method binaryFindNode(nodes: seq<FugueNode>, target: FugueId) returns (res: int)
     }
   }
   return -1;
+}
+
+method binaryFindInsertPos(nodes: seq<FugueNode>, target: FugueId) returns (res: int)
+  requires strictlySortedById(nodes)
+  ensures (res == findInsertPos(nodes, target))
+{
+  var lo := 0;
+  var hi := |nodes|;
+  while (lo < hi)
+    invariant (0 <= lo)
+    invariant (lo <= hi)
+    invariant (hi <= |nodes|)
+    invariant forall k: int :: ((0 <= k) ==> (k < lo) ==> idLess(nodes[k].id, target))
+    invariant forall k: int :: ((hi <= k) ==> (k < |nodes|) ==> !(idLess(nodes[k].id, target)))
+    decreases (hi - lo)
+  {
+    var mid := (lo + JSFloorDiv((hi - lo), 2));
+    var i_t2 := idLess(nodes[mid].id, target);
+    if i_t2 {
+      lo := (mid + 1);
+    } else {
+      hi := mid;
+    }
+  }
+  var expectedPos := findInsertPos(nodes, target);
+  if lo < expectedPos {
+    assert idLess(nodes[lo].id, target);
+  } else if expectedPos < lo {
+    assert idLess(nodes[expectedPos].id, target);
+  }
+  return lo;
+}
+
+method canApplyOpFast(nodes: seq<FugueNode>, op: FugueOp) returns (res: bool)
+  requires isValidTree(nodes)
+  ensures (res == canApplyOp(nodes, op))
+{
+  match op {
+    case insert(_, _, _, _) =>
+      var i_t3 := isValidNodeId(op.id);
+      if !(i_t3) {
+        return false;
+      }
+      var i_t4 := binaryFindNode(nodes, op.parent);
+      if (i_t4 < 0) {
+        return false;
+      }
+      var i_t5 := binaryFindNode(nodes, op.id);
+      var existing := i_t5;
+      if (existing >= 0) {
+        var n := nodes[existing];
+        var i_t6 := idEq(n.parent, op.parent);
+        return ((i_t6 && (n.side == op.side)) && (n.value == op.value));
+      }
+      return true;
+    case delete(_) =>
+      var i_t7 := isValidNodeId(op.target);
+      var i_branch0 := i_t7;
+      if i_branch0 {
+        var i_t8 := binaryFindNode(nodes, op.target);
+        i_branch0 := (i_t8 >= 0);
+      }
+      return i_branch0;
+  }
+}
+
+method applyOpFast(nodes: seq<FugueNode>, op: FugueOp) returns (res: seq<FugueNode>)
+  requires isValidTree(nodes)
+  requires canApplyOp(nodes, op)
+  ensures (res == applyOp(nodes, op))
+{
+  match op {
+    case insert(_, _, _, _) =>
+      var i_t9 := binaryFindNode(nodes, op.id);
+      if (i_t9 >= 0) {
+        return nodes;
+      }
+      var i_t10 := binaryFindInsertPos(nodes, op.id);
+      var pos := i_t10;
+      var newNode := FugueNode(op.id, op.parent, op.side, op.value, false);
+      return ((nodes[0..pos] + [newNode]) + nodes[pos..]);
+    case delete(_) =>
+      var i_t11 := binaryFindNode(nodes, op.target);
+      var idx := i_t11;
+      var cur := nodes[idx];
+      if cur.deleted {
+        return nodes;
+      }
+      var updated := FugueNode(cur.id, cur.parent, cur.side, cur.value, true);
+      return ((nodes[0..idx] + [updated]) + nodes[(idx + 1)..]);
+  }
+}
+
+method remapIdList(ids: seq<FugueId>, oldIds: seq<FugueId>, newIds: seq<FugueId>) returns (res: seq<FugueId>)
+  requires (|oldIds| == |newIds|)
+  ensures (|res| == |ids|)
+  ensures forall i: int :: ((0 <= i) ==> (i < |ids|) ==> (res[i] == remapId(ids[i], oldIds, newIds)))
+{
+  var out: seq<FugueId> := [];
+  var i := 0;
+  while (i < |ids|)
+    invariant (0 <= i)
+    invariant (i <= |ids|)
+    invariant (|out| == i)
+    invariant forall j: int :: ((0 <= j) ==> (j < i) ==> (out[j] == remapId(ids[j], oldIds, newIds)))
+    decreases (|ids| - i)
+  {
+    var i_t12 := remapId(ids[i], oldIds, newIds);
+    out := (out + [i_t12]);
+    i := (i + 1);
+  }
+  return out;
+}
+
+method remapUndoEntry(entry: UndoEntry, oldIds: seq<FugueId>, newIds: seq<FugueId>) returns (res: UndoEntry)
+  requires (|oldIds| == |newIds|)
+  ensures (res.kind == entry.kind)
+  ensures (res.values == entry.values)
+  ensures (|res.ids| == |entry.ids|)
+  ensures forall i: int :: ((0 <= i) ==> (i < |entry.ids|) ==> (res.ids[i] == remapId(entry.ids[i], oldIds, newIds)))
+  ensures (res.anchor.id == remapId(entry.anchor.id, oldIds, newIds))
+  ensures (res.anchor.bias == entry.anchor.bias)
+{
+  var i_t13 := remapIdList(entry.ids, oldIds, newIds);
+  var i_t14 := remapId(entry.anchor.id, oldIds, newIds);
+  return UndoEntry(entry.kind, i_t13, entry.values, CursorAnchor(i_t14, entry.anchor.bias));
+}
+
+method remapUndoStack(stack: seq<UndoEntry>, oldIds: seq<FugueId>, newIds: seq<FugueId>) returns (res: seq<UndoEntry>)
+  requires (|oldIds| == |newIds|)
+  ensures (|res| == |stack|)
+  ensures forall i: int :: ((0 <= i) ==> (i < |stack|) ==> ((((((res[i].kind == stack[i].kind) && (res[i].values == stack[i].values)) && (|res[i].ids| == |stack[i].ids|)) && (res[i].anchor.id == remapId(stack[i].anchor.id, oldIds, newIds))) && (res[i].anchor.bias == stack[i].anchor.bias)) && forall j: int :: ((0 <= j) ==> (j < |stack[i].ids|) ==> (res[i].ids[j] == remapId(stack[i].ids[j], oldIds, newIds)))))
+{
+  var out: seq<UndoEntry> := [];
+  var i := 0;
+  while (i < |stack|)
+    invariant (0 <= i)
+    invariant (i <= |stack|)
+    invariant (|out| == i)
+    invariant forall k: int :: ((0 <= k) ==> (k < i) ==> ((((((out[k].kind == stack[k].kind) && (out[k].values == stack[k].values)) && (|out[k].ids| == |stack[k].ids|)) && (out[k].anchor.id == remapId(stack[k].anchor.id, oldIds, newIds))) && (out[k].anchor.bias == stack[k].anchor.bias)) && forall j: int :: ((0 <= j) ==> (j < |stack[k].ids|) ==> (out[k].ids[j] == remapId(stack[k].ids[j], oldIds, newIds)))))
+    decreases (|stack| - i)
+  {
+    var i_t15 := remapUndoEntry(stack[i], oldIds, newIds);
+    out := (out + [i_t15]);
+    i := (i + 1);
+  }
+  return out;
 }

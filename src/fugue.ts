@@ -25,6 +25,21 @@ export type Side = "left" | "right"
 
 export type AnchorBias = "left" | "right"
 
+export type UndoKind = "insert" | "delete"
+
+export interface CursorAnchor {
+  id: FugueId
+  bias: AnchorBias
+}
+
+export interface UndoEntry {
+  kind: UndoKind
+  ids: FugueId[]
+  values: string[]
+  /** Anchor before the first affected character (for re-insertion on delete-undo / insert-redo). */
+  anchor: CursorAnchor
+}
+
 export interface FugueNode {
   id: FugueId
   parent: FugueId
@@ -165,6 +180,28 @@ export function findInsertPos(nodes: FugueNode[], target: FugueId): number {
   //@ ensures forall(k: number, 0 <= k && k < \result ==> idLess(nodes[k].id, target))
   //@ ensures \result < nodes.length ==> !idLess(nodes[\result].id, target)
   return findInsertPosFrom(nodes, target, 0)
+}
+
+/** O(log N) iterative binary search proved equivalent to `findInsertPos`. */
+export function binaryFindInsertPos(nodes: FugueNode[], target: FugueId): number {
+  //@ verify
+  //@ requires strictlySortedById(nodes)
+  //@ ensures \result === findInsertPos(nodes, target)
+  let lo = 0
+  let hi = nodes.length
+  while (lo < hi) {
+    //@ invariant 0 <= lo && lo <= hi && hi <= nodes.length
+    //@ invariant forall(k: number, 0 <= k && k < lo ==> idLess(nodes[k].id, target))
+    //@ invariant forall(k: number, hi <= k && k < nodes.length ==> !idLess(nodes[k].id, target))
+    //@ decreases hi - lo
+    const mid = lo + Math.floor((hi - lo) / 2)
+    if (idLess(nodes[mid].id, target)) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  return lo
 }
 
 //@ pure
@@ -324,6 +361,57 @@ export function applyOp(nodes: FugueNode[], op: FugueOp): FugueNode[] {
     return integrateInsert(nodes, op.id, op.parent, op.side, op.value)
   }
   return integrateDelete(nodes, op.target)
+}
+
+/** O(log N) stack-safe causal readiness check proved identical to `canApplyOp`. */
+export function canApplyOpFast(nodes: FugueNode[], op: FugueOp): boolean {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ ensures \result === canApplyOp(nodes, op)
+  if (op.tag === "insert") {
+    if (!isValidNodeId(op.id)) return false
+    if (binaryFindNode(nodes, op.parent) < 0) return false
+    const existing = binaryFindNode(nodes, op.id)
+    if (existing >= 0) {
+      const n = nodes[existing]
+      return idEq(n.parent, op.parent) && n.side === op.side && n.value === op.value
+    }
+    return true
+  }
+  return isValidNodeId(op.target) && binaryFindNode(nodes, op.target) >= 0
+}
+
+/** O(N) stack-safe CRDT op integration proved identical to `applyOp`. */
+export function applyOpFast(nodes: FugueNode[], op: FugueOp): FugueNode[] {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires canApplyOp(nodes, op)
+  //@ ensures \result === applyOp(nodes, op)
+  if (op.tag === "insert") {
+    if (binaryFindNode(nodes, op.id) >= 0) {
+      return nodes
+    }
+    const pos = binaryFindInsertPos(nodes, op.id)
+    const newNode: FugueNode = {
+      id: op.id,
+      parent: op.parent,
+      side: op.side,
+      value: op.value,
+      deleted: false,
+    }
+    return [...nodes.slice(0, pos), newNode, ...nodes.slice(pos)]
+  }
+  const idx = binaryFindNode(nodes, op.target)
+  const cur = nodes[idx]
+  if (cur.deleted) return nodes
+  const updated: FugueNode = {
+    id: cur.id,
+    parent: cur.parent,
+    side: cur.side,
+    value: cur.value,
+    deleted: true,
+  }
+  return [...nodes.slice(0, idx), updated, ...nodes.slice(idx + 1)]
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -578,4 +666,157 @@ export function renderText(nodes: FugueNode[]): string {
   //@ verify
   //@ requires isValidTree(nodes)
   return renderFromOrder(nodes, visibleOrder(nodes), 0)
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Part 6: Verified Cursor Anchor Creation & Undo/Redo ID Remapping
+// ═══════════════════════════════════════════════════════════════
+
+/**
+ * Creates a tombstone-safe cursor anchor from a precomputed visible order.
+ * Respects `bias` at EVERY offset, including `visIdx === 0` with `bias === "left"`
+ * on a non-empty document (attaches to the left side of the first visible character).
+ */
+//@ pure
+//@ inline-ensures
+export function createAnchorFromVisible(
+  nodes: FugueNode[],
+  vis: number[],
+  visIdx: number,
+  bias: AnchorBias,
+): CursorAnchor {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires forall(k: number, 0 <= k && k < vis.length ==> 0 <= vis[k] && vis[k] < nodes.length && !nodes[vis[k]].deleted)
+  //@ ensures findNodeIndex(nodes, \result.id) >= 0
+  const clamped = visIdx < 0 ? 0 : visIdx > vis.length ? vis.length : visIdx
+  if (vis.length === 0) {
+    return { id: { replica: 0, counter: 0 }, bias: "right" }
+  }
+  if (bias === "right") {
+    if (clamped === 0) {
+      return { id: { replica: 0, counter: 0 }, bias: "right" }
+    }
+    return { id: nodes[vis[clamped - 1]].id, bias: "right" }
+  }
+  if (clamped < vis.length) {
+    return { id: nodes[vis[clamped]].id, bias: "left" }
+  }
+  return { id: nodes[vis[vis.length - 1]].id, bias: "right" }
+}
+
+/** Creates a tombstone-safe cursor anchor at visible offset `visIdx`. */
+//@ pure
+//@ inline-ensures
+export function createAnchor(
+  nodes: FugueNode[],
+  visIdx: number,
+  bias: AnchorBias,
+): CursorAnchor {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ ensures findNodeIndex(nodes, \result.id) >= 0
+  return createAnchorFromVisible(nodes, visibleOrder(nodes), visIdx, bias)
+}
+
+/** Pure recursive lookup of `target` inside an ID array (used for Undo/Redo ID remapping). */
+//@ pure
+//@ inline-ensures
+export function findIdInListFrom(ids: FugueId[], target: FugueId, idx: number): number {
+  //@ verify
+  //@ requires 0 <= idx && idx <= ids.length
+  //@ ensures \result === -1 || (idx <= \result && \result < ids.length && idEq(ids[\result], target))
+  //@ ensures \result === -1 ==> forall(k: number, idx <= k && k < ids.length ==> !idEq(ids[k], target))
+  //@ decreases ids.length - idx
+  if (idx === ids.length) return -1
+  if (idEq(ids[idx], target)) return idx
+  return findIdInListFrom(ids, target, idx + 1)
+}
+
+/** Remap a single CRDT ID through `oldIds[k] -> newIds[k]`. */
+//@ pure
+//@ inline-ensures
+export function remapId(id: FugueId, oldIds: FugueId[], newIds: FugueId[]): FugueId {
+  //@ verify
+  //@ requires oldIds.length === newIds.length
+  //@ ensures findIdInListFrom(oldIds, id, 0) >= 0 ==> \result === newIds[findIdInListFrom(oldIds, id, 0)]
+  //@ ensures findIdInListFrom(oldIds, id, 0) < 0 ==> \result === id
+  const k = findIdInListFrom(oldIds, id, 0)
+  if (k >= 0) return newIds[k]
+  return id
+}
+
+/** Remap every ID in `ids` through `oldIds[k] -> newIds[k]` (iterative, stack-safe). */
+export function remapIdList(
+  ids: FugueId[],
+  oldIds: FugueId[],
+  newIds: FugueId[],
+): FugueId[] {
+  //@ verify
+  //@ requires oldIds.length === newIds.length
+  //@ ensures \result.length === ids.length
+  //@ ensures forall(i: number, 0 <= i && i < ids.length ==> \result[i] === remapId(ids[i], oldIds, newIds))
+  let out: FugueId[] = []
+  let i = 0
+  while (i < ids.length) {
+    //@ invariant 0 <= i && i <= ids.length
+    //@ invariant out.length === i
+    //@ invariant forall(j: number, 0 <= j && j < i ==> out[j] === remapId(ids[j], oldIds, newIds))
+    //@ decreases ids.length - i
+    out = [...out, remapId(ids[i], oldIds, newIds)]
+    i = i + 1
+  }
+  return out
+}
+
+/** Remap an `UndoEntry`'s node IDs and cursor anchor after delete-undo / insert-redo re-insertion. */
+export function remapUndoEntry(
+  entry: UndoEntry,
+  oldIds: FugueId[],
+  newIds: FugueId[],
+): UndoEntry {
+  //@ verify
+  //@ requires oldIds.length === newIds.length
+  //@ ensures \result.kind === entry.kind
+  //@ ensures \result.values === entry.values
+  //@ ensures \result.ids.length === entry.ids.length
+  //@ ensures forall(i: number, 0 <= i && i < entry.ids.length ==> \result.ids[i] === remapId(entry.ids[i], oldIds, newIds))
+  //@ ensures \result.anchor.id === remapId(entry.anchor.id, oldIds, newIds)
+  //@ ensures \result.anchor.bias === entry.anchor.bias
+  return {
+    kind: entry.kind,
+    ids: remapIdList(entry.ids, oldIds, newIds),
+    values: entry.values,
+    anchor: {
+      id: remapId(entry.anchor.id, oldIds, newIds),
+      bias: entry.anchor.bias,
+    },
+  }
+}
+
+/**
+ * Remap an entire undo or redo stack after re-inserting `oldIds` with fresh `newIds`.
+ * Preserves tombstone monotonicity while keeping older stack entries valid across
+ * arbitrary sequences of insert, delete, undo, and redo.
+ */
+export function remapUndoStack(
+  stack: UndoEntry[],
+  oldIds: FugueId[],
+  newIds: FugueId[],
+): UndoEntry[] {
+  //@ verify
+  //@ requires oldIds.length === newIds.length
+  //@ ensures \result.length === stack.length
+  //@ ensures forall(i: number, 0 <= i && i < stack.length ==> \result[i].kind === stack[i].kind && \result[i].values === stack[i].values && \result[i].ids.length === stack[i].ids.length && \result[i].anchor.id === remapId(stack[i].anchor.id, oldIds, newIds) && \result[i].anchor.bias === stack[i].anchor.bias && forall(j: number, 0 <= j && j < stack[i].ids.length ==> \result[i].ids[j] === remapId(stack[i].ids[j], oldIds, newIds)))
+  let out: UndoEntry[] = []
+  let i = 0
+  while (i < stack.length) {
+    //@ invariant 0 <= i && i <= stack.length
+    //@ invariant out.length === i
+    //@ invariant forall(k: number, 0 <= k && k < i ==> out[k].kind === stack[k].kind && out[k].values === stack[k].values && out[k].ids.length === stack[k].ids.length && out[k].anchor.id === remapId(stack[k].anchor.id, oldIds, newIds) && out[k].anchor.bias === stack[k].anchor.bias && forall(j: number, 0 <= j && j < stack[k].ids.length ==> out[k].ids[j] === remapId(stack[k].ids[j], oldIds, newIds)))
+    //@ decreases stack.length - i
+    out = [...out, remapUndoEntry(stack[i], oldIds, newIds)]
+    i = i + 1
+  }
+  return out
 }

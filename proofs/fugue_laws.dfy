@@ -251,9 +251,9 @@ lemma CommInsertInsert(
   id2: FugueId, p2: FugueId, side2: Side, v2: string
 )
   requires isValidTree(nodes)
-  requires canApplyOp(nodes, insert(id1, p1, side1, v1))
-  requires canApplyOp(nodes, insert(id2, p2, side2, v2))
-  requires OpsCompatible(insert(id1, p1, side1, v1), insert(id2, p2, side2, v2))
+  requires canApplyOp(nodes, FugueOp.insert(id1, p1, side1, v1))
+  requires canApplyOp(nodes, FugueOp.insert(id2, p2, side2, v2))
+  requires OpsCompatible(FugueOp.insert(id1, p1, side1, v1), FugueOp.insert(id2, p2, side2, v2))
   ensures isValidTree(integrateInsert(nodes, id1, p1, side1, v1))
   ensures isValidTree(integrateInsert(nodes, id2, p2, side2, v2))
   ensures findNodeIndex(integrateInsert(nodes, id1, p1, side1, v1), p2) >= 0
@@ -261,8 +261,8 @@ lemma CommInsertInsert(
   ensures integrateInsert(integrateInsert(nodes, id1, p1, side1, v1), id2, p2, side2, v2) ==
           integrateInsert(integrateInsert(nodes, id2, p2, side2, v2), id1, p1, side1, v1)
 {
-  var op1 := insert(id1, p1, side1, v1);
-  var op2 := insert(id2, p2, side2, v2);
+  var op1 := FugueOp.insert(id1, p1, side1, v1);
+  var op2 := FugueOp.insert(id2, p2, side2, v2);
   ApplyOpPreservesCanApply(nodes, op1, op2);
   ApplyOpPreservesCanApply(nodes, op2, op1);
   if idEq(id1, id2) {
@@ -315,8 +315,8 @@ lemma CommInsertDelete(
   t2: FugueId
 )
   requires isValidTree(nodes)
-  requires canApplyOp(nodes, insert(id1, p1, side1, v1))
-  requires canApplyOp(nodes, delete(t2))
+  requires canApplyOp(nodes, FugueOp.insert(id1, p1, side1, v1))
+  requires canApplyOp(nodes, FugueOp.delete(t2))
   ensures isValidTree(integrateInsert(nodes, id1, p1, side1, v1))
   ensures isValidTree(integrateDelete(nodes, t2))
   ensures findNodeIndex(integrateInsert(nodes, id1, p1, side1, v1), t2) >= 0
@@ -324,8 +324,8 @@ lemma CommInsertDelete(
   ensures integrateDelete(integrateInsert(nodes, id1, p1, side1, v1), t2) ==
           integrateInsert(integrateDelete(nodes, t2), id1, p1, side1, v1)
 {
-  var op1 := insert(id1, p1, side1, v1);
-  var op2 := delete(t2);
+  var op1 := FugueOp.insert(id1, p1, side1, v1);
+  var op2 := FugueOp.delete(t2);
   ApplyOpPreservesCanApply(nodes, op1, op2);
   ApplyOpPreservesCanApply(nodes, op2, op1);
   var s1 := integrateInsert(nodes, id1, p1, side1, v1);
@@ -367,15 +367,15 @@ lemma CommInsertDelete(
 
 lemma CommDeleteDelete(nodes: seq<FugueNode>, t1: FugueId, t2: FugueId)
   requires isValidTree(nodes)
-  requires canApplyOp(nodes, delete(t1)) && canApplyOp(nodes, delete(t2))
+  requires canApplyOp(nodes, FugueOp.delete(t1)) && canApplyOp(nodes, FugueOp.delete(t2))
   ensures isValidTree(integrateDelete(nodes, t1)) && isValidTree(integrateDelete(nodes, t2))
   ensures findNodeIndex(integrateDelete(nodes, t1), t2) >= 0
   ensures findNodeIndex(integrateDelete(nodes, t2), t1) >= 0
   ensures integrateDelete(integrateDelete(nodes, t1), t2) ==
           integrateDelete(integrateDelete(nodes, t2), t1)
 {
-  ApplyOpPreservesCanApply(nodes, delete(t1), delete(t2));
-  ApplyOpPreservesCanApply(nodes, delete(t2), delete(t1));
+  ApplyOpPreservesCanApply(nodes, FugueOp.delete(t1), FugueOp.delete(t2));
+  ApplyOpPreservesCanApply(nodes, FugueOp.delete(t2), FugueOp.delete(t1));
   var s1 := integrateDelete(nodes, t1);
   var s2 := integrateDelete(nodes, t2);
   var s12 := integrateDelete(s1, t2);
@@ -1287,4 +1287,250 @@ lemma VisibleIndexBijection(nodes: seq<FugueNode>)
     var k :| 0 <= k < |vis| && vis[k] == idx;
     FindInOrderExact(nodes, vis, nodes[idx].id, 0, k);
   }
+}
+
+// ── 7. Theorem 7: Anchor Round-Trip (`createAnchor` <-> `resolveAnchor`) ────
+
+ghost predicate NoLeftChildrenOfRoot(nodes: seq<FugueNode>)
+  requires isValidTree(nodes)
+{
+  collectSideChildren(nodes, nodes[0].id, Side.left) == []
+}
+
+lemma CountVisibleBeforeAtHit(
+  nodes: seq<FugueNode>, order: seq<int>, target: FugueId,
+  bias: AnchorBias, idx: int, hit: int
+)
+  requires isValidTree(nodes)
+  requires forall k :: 0 <= k < |order| ==> 0 <= order[k] < |nodes|
+  requires SeqAllDistinct(order)
+  requires 0 <= idx <= hit < |order|
+  requires idEq(nodes[order[hit]].id, target)
+  ensures var visBefore := |filterVisibleFrom(nodes, order[..hit], idx)|;
+          countVisibleBefore(nodes, order, target, bias, idx) ==
+            visBefore + (if bias.right? && !nodes[order[hit]].deleted then 1 else 0)
+  decreases hit - idx
+{
+  if idx == hit {
+    assert order[..hit] == order[..idx];
+  } else {
+    assert order[idx] != order[hit];
+    if idEq(nodes[order[idx]].id, target) {
+      FindNodeUnique(nodes, order[idx], target);
+      FindNodeUnique(nodes, order[hit], target);
+      assert false;
+    }
+    CountVisibleBeforeAtHit(nodes, order, target, bias, idx + 1, hit);
+    assert order[..hit][idx] == order[idx];
+  }
+}
+
+lemma FilterVisiblePrefixIndex(
+  nodes: seq<FugueNode>, order: seq<int>, idx: int, k: int
+) returns (hit: int)
+  requires isValidTree(nodes)
+  requires forall p :: 0 <= p < |order| ==> 0 <= order[p] < |nodes|
+  requires 0 <= idx <= |order|
+  requires 0 <= k < |filterVisibleFrom(nodes, order, idx)|
+  ensures idx <= hit < |order|
+  ensures order[hit] == filterVisibleFrom(nodes, order, idx)[k]
+  ensures !nodes[order[hit]].deleted
+  ensures |filterVisibleFrom(nodes, order[..hit], idx)| == k
+  decreases |order| - idx
+{
+  if !nodes[order[idx]].deleted {
+    if k == 0 {
+      hit := idx;
+    } else {
+      hit := FilterVisiblePrefixIndex(nodes, order, idx + 1, k - 1);
+      assert order[..hit][idx] == order[idx];
+    }
+  } else {
+    hit := FilterVisiblePrefixIndex(nodes, order, idx + 1, k);
+    assert order[..hit][idx] == order[idx];
+  }
+}
+
+lemma CreateResolveAnchorRoundTrip(nodes: seq<FugueNode>, visIdx: int, bias: AnchorBias)
+  requires isValidTree(nodes)
+  requires NoLeftChildrenOfRoot(nodes)
+  requires 0 <= visIdx <= visibleCount(nodes)
+  ensures var a := createAnchor(nodes, visIdx, bias);
+          resolveAnchor(nodes, a.id, a.bias) == visIdx
+{
+  TraversalBijection(nodes);
+  var tr := traverseTree(nodes);
+  var vis := visibleOrder(nodes);
+  var a := createAnchor(nodes, visIdx, bias);
+
+  var lefts := collectSideChildren(nodes, nodes[0].id, Side.left);
+  assert lefts == [];
+  assert traverseChildren(nodes, lefts, 0, |nodes|) == [];
+  assert tr[0] == 0;
+
+  if |vis| == 0 {
+    assert visIdx == 0;
+    assert a == CursorAnchor(FugueId(0, 0), AnchorBias.right);
+    CountVisibleBeforeAtHit(nodes, tr, a.id, a.bias, 0, 0);
+  } else if bias.right? {
+    if visIdx == 0 {
+      assert a == CursorAnchor(FugueId(0, 0), AnchorBias.right);
+      CountVisibleBeforeAtHit(nodes, tr, a.id, a.bias, 0, 0);
+    } else {
+      var hit := FilterVisiblePrefixIndex(nodes, tr, 0, visIdx - 1);
+      assert a == CursorAnchor(nodes[vis[visIdx - 1]].id, AnchorBias.right);
+      CountVisibleBeforeAtHit(nodes, tr, a.id, a.bias, 0, hit);
+    }
+  } else {
+    if visIdx < |vis| {
+      var hit := FilterVisiblePrefixIndex(nodes, tr, 0, visIdx);
+      assert a == CursorAnchor(nodes[vis[visIdx]].id, AnchorBias.left);
+      CountVisibleBeforeAtHit(nodes, tr, a.id, a.bias, 0, hit);
+    } else {
+      var hit := FilterVisiblePrefixIndex(nodes, tr, 0, |vis| - 1);
+      assert a == CursorAnchor(nodes[vis[|vis| - 1]].id, AnchorBias.right);
+      CountVisibleBeforeAtHit(nodes, tr, a.id, a.bias, 0, hit);
+    }
+  }
+}
+
+// ── 8. Theorem 8: Undo / Redo Stack ID-Remapping Soundness ──────────────────
+
+lemma RemapStackEliminatesStaleIds(
+  stack: seq<UndoEntry>, oldIds: seq<FugueId>, newIds: seq<FugueId>
+)
+  requires |oldIds| == |newIds|
+  requires forall a, b :: 0 <= a < |oldIds| && 0 <= b < |newIds| ==> !idEq(oldIds[a], newIds[b])
+  ensures forall i :: 0 <= i < |stack| ==>
+            (forall m :: 0 <= m < |oldIds| ==> !idEq(remapId(stack[i].anchor.id, oldIds, newIds), oldIds[m])) &&
+            (forall j, m :: 0 <= j < |stack[i].ids| && 0 <= m < |oldIds| ==>
+              !idEq(remapId(stack[i].ids[j], oldIds, newIds), oldIds[m]))
+{
+  forall i | 0 <= i < |stack|
+    ensures (forall m :: 0 <= m < |oldIds| ==> !idEq(remapId(stack[i].anchor.id, oldIds, newIds), oldIds[m])) &&
+            (forall j, m :: 0 <= j < |stack[i].ids| && 0 <= m < |oldIds| ==>
+              !idEq(remapId(stack[i].ids[j], oldIds, newIds), oldIds[m]))
+  {
+    forall m | 0 <= m < |oldIds|
+      ensures !idEq(remapId(stack[i].anchor.id, oldIds, newIds), oldIds[m])
+    {
+      var k := findIdInListFrom(oldIds, stack[i].anchor.id, 0);
+      if k >= 0 {
+        assert remapId(stack[i].anchor.id, oldIds, newIds) == newIds[k];
+      } else {
+        assert !idEq(oldIds[m], stack[i].anchor.id);
+      }
+    }
+    forall j, m | 0 <= j < |stack[i].ids| && 0 <= m < |oldIds|
+      ensures !idEq(remapId(stack[i].ids[j], oldIds, newIds), oldIds[m])
+    {
+      var k := findIdInListFrom(oldIds, stack[i].ids[j], 0);
+      if k >= 0 {
+        assert remapId(stack[i].ids[j], oldIds, newIds) == newIds[k];
+      } else {
+        assert !idEq(oldIds[m], stack[i].ids[j]);
+      }
+    }
+  }
+}
+
+// ── 9. Theorem 9: `planInsert` Keeps Sequential Forward & Backward Runs in One Subtree ──
+
+lemma CollectSideChildrenEmptyIfNoParent(
+  nodes: seq<FugueNode>, parentId: FugueId, side: Side, idx: int
+)
+  requires isValidTree(nodes)
+  requires 1 <= idx <= |nodes|
+  requires forall k :: idx <= k < |nodes| ==> !idEq(nodes[k].parent, parentId)
+  ensures collectSideChildrenFrom(nodes, parentId, side, idx) == []
+  decreases |nodes| - idx
+{
+  if idx < |nodes| {
+    CollectSideChildrenEmptyIfNoParent(nodes, parentId, side, idx + 1);
+  }
+}
+
+lemma NewNodeHasNoChildren(
+  nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string
+)
+  requires isValidTree(nodes) && isValidNodeId(id)
+  requires findNodeIndex(nodes, parent) >= 0
+  requires findNodeIndex(nodes, id) < 0
+  ensures var res := integrateInsert(nodes, id, parent, side, value);
+          isValidTree(res) &&
+          collectSideChildren(res, id, Side.left) == [] &&
+          collectSideChildren(res, id, Side.right) == []
+{
+  integrateInsert_ensures(nodes, id, parent, side, value);
+  var res := integrateInsert(nodes, id, parent, side, value);
+  var pos := findInsertPos(nodes, id);
+  assert res == (nodes[0..pos] + [FugueNode(id, parent, side, value, false)]) + nodes[pos..];
+  forall k | 1 <= k < |res|
+    ensures !idEq(res[k].parent, id)
+  {
+    if k == pos {
+      assert idEq(res[k].parent, parent);
+      if idEq(parent, id) {
+        assert findNodeIndex(nodes, id) >= 0;
+      }
+    } else {
+      var orig := if k < pos then k else k - 1;
+      assert res[k] == nodes[orig];
+      if idEq(nodes[orig].parent, id) {
+        assert findNodeIndex(nodes, nodes[orig].parent) >= 0;
+        var hit := findNodeIndex(nodes, nodes[orig].parent);
+        FindNodeUnique(nodes, hit, id);
+      }
+    }
+  }
+  CollectSideChildrenEmptyIfNoParent(res, id, Side.left, 1);
+  CollectSideChildrenEmptyIfNoParent(res, id, Side.right, 1);
+}
+
+/**
+ * Forward run contiguity: immediately after inserting a fresh character `id1`,
+ * typing the next character immediately after it (`visPos + 1`) ALWAYS attaches
+ * as a `right` child of `id1` — keeping the entire typed word inside `id1`'s
+ * single subtree (which `FugueNonInterleaving` proves cannot interleave with
+ * any concurrent sibling run).
+ */
+lemma PlanInsertAfterFreshNode(
+  nodes: seq<FugueNode>, id1: FugueId, parent1: FugueId, side1: Side, v1: string,
+  visPos: int
+)
+  requires isValidTree(nodes) && isValidNodeId(id1)
+  requires findNodeIndex(nodes, parent1) >= 0 && findNodeIndex(nodes, id1) < 0
+  requires var nodes1 := integrateInsert(nodes, id1, parent1, side1, v1);
+           isValidTree(nodes1) &&
+           0 <= visPos < visibleCount(nodes1) &&
+           idEq(nodeAtVisibleIndex(nodes1, visPos), id1)
+  ensures var nodes1 := integrateInsert(nodes, id1, parent1, side1, v1);
+          planInsert(nodes1, visPos + 1) == InsertPlan(id1, Side.right)
+{
+  NewNodeHasNoChildren(nodes, id1, parent1, side1, v1);
+  var nodes1 := integrateInsert(nodes, id1, parent1, side1, v1);
+  var vis := visibleOrder(nodes1);
+  assert nodes1[vis[visPos]].id == id1;
+  assert collectSideChildren(nodes1, id1, Side.right) == [];
+}
+
+/**
+ * Backward prepending contiguity: whenever `id1` is the leftmost descendant of
+ * `leftOrigin`'s first right child (for instance, right after prepending at a gap),
+ * prepending the next character at the same visible position `visPos` ALWAYS
+ * attaches as a `left` child of `id1` — keeping the entire backward-prepended
+ * run inside `id1`'s single subtree.
+ */
+lemma PlanInsertBeforeLeftmostChild(
+  nodes: seq<FugueNode>, visPos: int, idx1: int
+)
+  requires isValidTree(nodes)
+  requires 0 <= visPos <= visibleCount(nodes)
+  requires 1 <= idx1 < |nodes|
+  requires var vis := visibleOrder(nodes);
+           var leftIdx := if visPos == 0 then 0 else vis[visPos - 1];
+           var rights := collectSideChildren(nodes, nodes[leftIdx].id, Side.right);
+           |rights| > 0 && leftmostDescendant(nodes, rights[0], |nodes|) == idx1
+  ensures planInsert(nodes, visPos) == InsertPlan(nodes[idx1].id, Side.left)
+{
 }

@@ -41,7 +41,7 @@ The paper introduces two closely related algorithms:
 
 | Dimension | Paper / `mweidner037/fugue` | `fugue-lemmascript` | Why |
 |---|---|---|---|
-| **Tree storage** | Mutable pointer/B-tree structure with **run-length encoding (RLE) / spans** ($O(\log N)$ per edit on 100k+ char docs) | Immutable canonical `idLess`-sorted flat array `FugueNode[]` ($O(N)$ per edit, $O(\log N)$ `binaryFindNode`) | Makes **Idempotence**, **Commutativity**, and **Strong Eventual Consistency** reduce to literal sequence equality (`applyOp(applyOp(doc, a), b) == applyOp(applyOp(doc, b), a)`) in Dafny with **zero axioms**. |
+| **Tree storage** | Mutable pointer/B-tree structure with **run-length encoding (RLE) / spans** ($O(\log N)$ per edit on 100k+ char docs) | Canonical `idLess`-sorted `FugueNode[]` with Dafny-verified iterative $O(\log N)$ binary search (`canApplyOpFast`/`applyOpFast`) + $O(N)$ iterative child-indexed traversal in `FugueDoc` | Makes **Idempotence**, **Commutativity**, and **Strong Eventual Consistency** reduce to literal sequence equality (`applyOp(applyOp(doc, a), b) == applyOp(applyOp(doc, b), a)`) in Dafny with **zero axioms**, while keeping `FugueDoc` stack-safe and fast to 6,000+ nodes. |
 | **Replica IDs** | Arbitrary string `sender` IDs | Positive integers `replica: number` (matching Yjs's numeric `clientID`) | Gives a clean arithmetic total order in Dafny without string-comparison axioms. |
 | **Algorithm variant** | Defines both **Fugue** and **FugueMax** | **Standard Fugue** only | Keeps sibling ordering purely a function of the canonical ID-sorted array. |
 | **Sync, Anchors, Undo** | Paper assumes causal broadcast and focuses on list-order semantics | [`src/doc.ts`](src/doc.ts) adds Dotted Version Vector delta sync (`getSyncState`, `exportDelta`, `applyDelta`), causal pending buffer, tombstone-safe `CursorAnchor`s, local-only collaborative `undo`/`redo`, `subscribe`, and `applyTextDiff` | Needed for real offline-first apps; checked via Quint MBT (1,740 steps) and 3-replica chaos fuzzing rather than Dafny. |
@@ -50,15 +50,17 @@ The paper introduces two closely related algorithms:
 
 ## 5. What `fugue-lemmascript` Adds: Machine-Checked Proofs on Executable Code
 
-The paper's theorems are proved by hand on an abstract mathematical presentation. `fugue-lemmascript` mechanizes the core CRDT properties directly against the runnable TypeScript in Dafny ([`src/fugue.dfy`](src/fugue.dfy) + [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy) — **2,206 VCs, 0 errors, 0 axioms**):
+The paper's theorems are proved by hand on an abstract mathematical presentation. `fugue-lemmascript` mechanizes the core CRDT and public-API properties directly against the runnable TypeScript in Dafny ([`src/fugue.dfy`](src/fugue.dfy) + [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy) — **2,239 VCs, 0 errors, 0 axioms**):
 
 | Property | Mechanized Lemma (`proofs/fugue_laws.dfy`) | Scope |
 |---|---|---|
 | Idempotence | `ApplyOpIdempotent` | Unbounded (all valid trees & ops) |
-| Commutativity | `ApplyOpCommutative` | Unbounded (insert/insert, insert/delete, delete/delete) |
-| Strong Eventual Consistency | `StrongEventualConsistency` | Unbounded (all causally valid permutations of any op multiset) |
+| Commutativity | `ApplyOpCommutative` | Unbounded (compatible insert/insert, insert/delete, delete/delete) |
+| Strong Eventual Consistency | `StrongEventualConsistency` | Unbounded (all causally valid permutations of any `PairwiseCompatible` op multiset) |
 | Traversal Bijection | `TraversalBijection` | Unbounded (every node visited exactly once) |
-| Subtree Contiguity & Forward + Backward Non-Interleaving | `SubtreeContiguity`, `FugueNonInterleaving` | Unbounded (all disjoint subtrees occupy disjoint contiguous intervals) |
-| Visible-Index ↔ CRDT-ID Bijection & Anchor Bounds | `VisibleIndexBijection`, `resolveAnchor`, `binaryFindNode` | Unbounded (`0 <= resolveAnchor <= visibleCount`) |
+| Subtree Contiguity, `planInsert` Run Grouping & Non-Interleaving | `SubtreeContiguity`, `FugueNonInterleaving`, `PlanInsertAfterFreshNode`, `PlanInsertBeforeLeftmostChild` | Unbounded (sequential forward & backward runs stay in one subtree; disjoint subtrees occupy disjoint contiguous intervals) |
+| Visible-Index ↔ CRDT-ID Bijection & Iterative Fast Core | `VisibleIndexBijection`, `binaryFindNode`, `binaryFindInsertPos`, `canApplyOpFast`, `applyOpFast` | Unbounded (stack-safe iterative lookups & integration proved equal to recursive spec) |
+| Anchor Round-Trip & Bounds | `CreateResolveAnchorRoundTrip`, `createAnchor`, `resolveAnchor` | Unbounded (`resolveAnchor(createAnchor(i, bias)) == i` for both biases; `0 <= resolveAnchor <= visibleCount`) |
+| Undo/Redo Stack ID-Remapping | `remapUndoStack`, `RemapStackEliminatesStaleIds` | Unbounded (no stale tombstoned IDs survive re-insertion across undo/redo stacks) |
 
-**Honest boundary:** `planInsert`'s exact local-placement theorem (that inserting at visible index `i` lands between visible elements `i - 1` and `i`) and `src/doc.ts`'s Dotted Version Vector delta completeness are validated by tests and Quint MBT rather than yet proved in Dafny. See [RETROSPECTIVE.md](RETROSPECTIVE.md) for the full verification scorecard.
+**Honest boundary:** `StrongEventualConsistency` assumes unique `(replica, counter)` IDs across concurrent writers (`PairwiseCompatible`). `FugueDoc`'s iterative child-indexed layout cache and Dotted Version Vector `exportDelta` completeness are verified via real-API Quint MBT (1,740 steps), differential tests against `src/fugue.ts`, and 3-replica chaos fuzzing rather than yet proved in Dafny. See [RETROSPECTIVE.md](RETROSPECTIVE.md) for the full verification scorecard.

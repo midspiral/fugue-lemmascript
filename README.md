@@ -3,26 +3,30 @@
 [![Verify](https://github.com/midspiral/fugue-lemmascript/actions/workflows/verify.yml/badge.svg)](https://github.com/midspiral/fugue-lemmascript/actions/workflows/verify.yml)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-2563eb)](https://midspiral.github.io/fugue-lemmascript/)
 
-A zero-dependency, zero-WASM local-first collaborative text CRDT in pure TypeScript implementing **Fugue** (Weidner & Kleppmann, [*The Art of the Fugue*](https://arxiv.org/abs/2305.00583), 2023 — see **[FUGUE.md](FUGUE.md)** for provenance and fidelity to the paper), verified directly on the runnable TypeScript in **Dafny via [LemmaScript](https://github.com/midspiral/LemmaScript)** (**2,206 VCs, 0 errors, 0 axioms**) and paired with a **[Quint](https://quint-lang.org/)** offline/out-of-order sync specification locked to `FugueDoc` via `quint-connect` MBT.
+A zero-dependency, zero-WASM local-first collaborative text CRDT in pure TypeScript implementing **Fugue** (Weidner & Kleppmann, [*The Art of the Fugue*](https://arxiv.org/abs/2305.00583), 2023 — see **[FUGUE.md](FUGUE.md)** for provenance and fidelity to the paper), verified directly on the runnable TypeScript in **Dafny via [LemmaScript](https://github.com/midspiral/LemmaScript)** (**2,239 VCs, 0 errors, 0 axioms**) and paired with a **[Quint](https://quint-lang.org/)** offline/out-of-order sync & undo/redo specification locked directly to `FugueDoc`'s public API via `quint-connect` MBT.
 
 **[Try the live interactive demo →](https://midspiral.github.io/fugue-lemmascript/)** (Offline/Partition Studio + Multi-Tab `BroadcastChannel` editor). New to CRDTs or Fugue? Start with **[TUTORIAL.md](TUTORIAL.md)** (15-minute hands-on guide, zero CRDT/Dafny/Quint background assumed). Also see **[RETROSPECTIVE.md](RETROSPECTIVE.md)** for an honest breakdown of what each verification layer proved, caught, and missed (including the real out-of-order version-vector gap bug caught by our chaos fuzzer).
 
 ## What Is Proved Directly on the TypeScript (Zero Axioms)
 
-[`src/fugue.ts`](src/fugue.ts) + [`src/fugue.dfy`](src/fugue.dfy) + [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy) prove six unbounded CRDT theorems for **all** replica counts, **all** document lengths, and **all** causally valid delivery permutations:
+[`src/fugue.ts`](src/fugue.ts) + [`src/fugue.dfy`](src/fugue.dfy) + [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy) prove nine unbounded CRDT & public-API theorems for **all** replica counts, **all** document lengths, and **all** causally valid delivery permutations:
 
 1. **Idempotence (`ApplyOpIdempotent`):** Re-applying any op is a literal no-op: `applyOp(applyOp(doc, op), op) == applyOp(doc, op)`.
-2. **Commutativity (`ApplyOpCommutative`):** Any two causally ready operations (insert/insert, insert/delete, delete/delete) commute to the **exact same canonical ID-sorted Fugue tree**: `applyOp(applyOp(doc, a), b) == applyOp(applyOp(doc, b), a)`.
-3. **Strong Eventual Consistency (`StrongEventualConsistency`):** Any two causally valid delivery permutations of the same operation multiset converge to the **exact same Fugue tree AND rendered text**.
+2. **Commutativity (`ApplyOpCommutative`):** Any two compatible, causally ready operations (insert/insert, insert/delete, delete/delete) commute to the **exact same canonical ID-sorted Fugue tree**: `applyOp(applyOp(doc, a), b) == applyOp(applyOp(doc, b), a)`.
+3. **Strong Eventual Consistency (`StrongEventualConsistency`):** Assuming unique `(replica, counter)` IDs across concurrent writers (`PairwiseCompatible`), any two causally valid delivery permutations of the same operation multiset converge to the **exact same Fugue tree AND rendered text**.
 4. **In-Order Traversal Bijection (`TraversalBijection`):** `traverseTree(nodes)` visits every node in a valid Fugue tree **exactly once**.
-5. **Subtree Contiguity & Forward + Backward Non-Interleaving (`SubtreeContiguity`, `FugueNonInterleaving`):** Every subtree occupies a single contiguous interval in `traverseTree`, proving that both **forward** concurrent typing *and* **backward** concurrent prepending (the classic case where Yjs/YATA interleaves!) stay cleanly grouped.
-6. **Visible-Index ↔ CRDT-ID Bijection & Tombstone-Safe Anchors (`VisibleIndexBijection`, `resolveAnchor`, `binaryFindNode`):** Exact bijection between visible editor cursor indices and non-deleted CRDT IDs, $O(\log N)$ binary search proved equal to linear lookup, and cursor anchors guaranteed to stay in `[0, visibleCount]` even after remote deletions.
+5. **Subtree Contiguity, `planInsert` Run Grouping & Non-Interleaving (`SubtreeContiguity`, `FugueNonInterleaving`, `PlanInsertAfterFreshNode`, `PlanInsertBeforeLeftmostChild`):** `planInsert` places sequential forward runs and backward prepending runs into a single subtree, and every subtree occupies a single contiguous interval in `traverseTree`—proving concurrent sibling runs never interleave.
+6. **Visible-Index ↔ CRDT-ID Bijection & Iterative Fast Core (`VisibleIndexBijection`, `binaryFindNode`, `binaryFindInsertPos`, `canApplyOpFast`, `applyOpFast`):** Exact bijection between visible cursor indices and non-deleted CRDT IDs, plus stack-safe iterative binary-search integration proved identical to the recursive spec.
+7. **Anchor Round-Trip & Bounds (`CreateResolveAnchorRoundTrip`, `createAnchor`, `resolveAnchor`):** `resolveAnchor(createAnchor(i, bias)) == i` for all offsets `0..visibleCount` and both `"left"` and `"right"` biases (including `index = 0, bias = "left"`), and anchors stay in `[0, visibleCount]` even after remote deletions.
+8. **Undo / Redo Stack ID-Remapping Soundness (`remapUndoStack`, `RemapStackEliminatesStaleIds`):** When undoing a delete or redoing an insert mints fresh CRDT IDs, `remapUndoStack` eliminates all stale tombstoned IDs across both undo and redo stacks (including entry anchors).
 
-## Offline Sync & Real-World Catch (`specs/sync.qnt` + `test/mbt.mjs` + `test/fugue.test.ts`)
+## Offline Sync, Real-API MBT & Bugs Caught (`specs/sync.qnt` + `test/mbt.mjs` + `test/fugue.test.ts`)
 
-- **Quint Protocol Spec ([`specs/sync.qnt`](specs/sync.qnt)):** Models 2 offline peers with out-of-order & duplicate delivery, causal ready-queue buffering, Dotted Version Vector delta sync, and local Undo (2/2 scenarios, 1,000 simulated traces, 0 violations).
-- **`quint-connect` MBT ([`test/mbt.mjs`](test/mbt.mjs)):** Replays **60 traces / 1,740 verified steps** against two real `FugueDoc` instances, checking exact node sets, tombstones, pending buffer counts, and bit-for-bit tree convergence.
-- **Real bug caught during chaos testing:** Our 3-replica chaos fuzzer caught a classic CRDT sync bug in the first draft of `FugueDoc.getSyncState()` — using `max(counter)` per replica caused gaps under out-of-order delivery to be falsely marked as "already synced," stranding dependent ops in `pending`. Fixed by upgrading `SyncState` to a true **Dotted Version Vector** (`vv` contiguous prefix + `dots` above-gap set + `deleted`).
+- **Quint Protocol & Public-API Spec ([`specs/sync.qnt`](specs/sync.qnt)):** Models 2 offline peers executing real `insert` (at any index `0..visLen`, covering both `"left"` and `"right"` Fugue attachments), `delete`, insert/delete `undo`, `redo`, out-of-order & duplicate delivery with causal buffering, and delta sync (2/2 scenarios, 1,000 simulated traces, 0 violations).
+- **`quint-connect` Real-API MBT ([`test/mbt.mjs`](test/mbt.mjs)):** Replays **60 traces / 1,740 verified steps** directly through `FugueDoc`'s real public methods (`insert`, `delete`, `undo`, `redo`, `applyRemoteOps`, `getSyncState`, `exportDelta`, `applyDelta`), checking exact node sets, tombstones, `pendingCount`, `canUndo`/`canRedo`, fast-vs-verified `renderText` parity, and bit-for-bit convergence.
+- **Real bugs caught & fixed:**
+  - *DVV gap bug (caught by 3-replica chaos fuzzing):* Naive `max(counter)` version vectors skipped out-of-order gaps; fixed with a true **Dotted Version Vector** (`vv` + `dots` + `deleted`).
+  - *Multi-step undo/redo after delete (caught by adversarial review):* Re-inserting deleted text minted fresh IDs without updating older stack entries; fixed via Dafny-verified `remapUndoStack` and locked down with real-API MBT + a 150-step randomized undo/redo oracle.
 
 ## Using as a Library (From Source)
 
@@ -103,7 +107,7 @@ and import `"fugue-lemmascript/dist"`.
 ```
 src/fugue.ts          LemmaScript-verified canonical Fugue CRDT tree core
 src/fugue.dfy         Generated Dafny + additions-only acyclicity & tree-preservation proofs
-proofs/fugue_laws.dfy SEC, Idempotence, Commutativity, Traversal Bijection, Non-Interleaving, & Cursor Bijection (2,206 total VCs, 0 axioms)
+proofs/fugue_laws.dfy SEC, Idempotence, Commutativity, Traversal Bijection, Non-Interleaving, `planInsert` Run Contiguity, Anchor Round-Trip & Undo Remap (2,239 total VCs, 0 axioms)
 src/doc.ts            Ergonomic `FugueDoc` (Dotted Version Vector delta sync, causal buffer, cursor anchors, local undo/redo, subscribe, applyTextDiff, JSON persistence)
 src/index.ts          Public library entrypoint (zero runtime dependencies)
 specs/sync.qnt        Quint offline/out-of-order/undo sync spec
@@ -124,7 +128,7 @@ npm run build:lib      # Emit dist/index.js + dist/index.d.ts for plain Node ESM
 npm run example:node   # Run minimal Node.js sync example (examples/node-sync.ts)
 npm --prefix examples/editor install && npm run dev   # Run standalone React/Vite demo
 npm run build:example  # Typecheck + single-file build of examples/editor
-npm run verify:core    # Regenerate src/fugue.dfy.gen & verify all 2,206 Dafny VCs
+npm run verify:core    # Regenerate src/fugue.dfy.gen & verify all 2,239 Dafny VCs
 npm run quint:check    # Quint typecheck + 2 scenarios + 1,000-trace sync simulation
 npm test               # Non-interleaving, 3-replica chaos fuzzer, anchors, undo/redo, delta sync, subscribe/diff
 npm run test:mbt       # Replay 60 Quint traces (1,740 steps) against 2 real FugueDocs
@@ -133,7 +137,8 @@ npm run verify:all     # Everything end-to-end (library build, Dafny, Quint, tes
 
 ## Scope & Limitations
 
-- **Verified core vs. runtime shell:** `src/fugue.ts` (tree invariants, SEC, traversal bijection, non-interleaving, anchors) is deductively proved in Dafny. `src/doc.ts` (Dotted Version Vector delta export, causal pending buffer, local undo/redo stack, JSON persistence) is tested via `quint-connect` MBT (1,740 steps) and 3-replica chaos fuzzing, not formally proved in Dafny.
-- **Standard Fugue vs. FugueMax:** Implements **Standard Fugue** (ID-sorted siblings, preventing both forward and backward sequential interleaving). **FugueMax**'s additional reverse-`rightOrigin` sorting on right siblings (for non-sequential multi-origin backward cases) is not yet included.
-- **Performance profile:** Because `src/fugue.ts` operates on immutable character-level arrays (`FugueNode[]`) to keep the Dafny core clean and axiom-free, per-edit cost is $O(N)$ (1,000-char collaborative edit + sync takes ~1.4s in Node). Scaling to 100k+ char documents at Yjs/Loro speed requires run-length span compaction (RLE) + an indexed tree cache (planned Phase 2, proved equivalent to `src/fugue.ts`).
-- **Plain text only:** Rich-text formatting marks (Peritext) and nested JSON/Map CRDTs are outside v1.
+- **Unique replica ID precondition (`PairwiseCompatible`):** Strong Eventual Consistency requires that no two concurrent writers share the same `replicaId` and mint distinct ops with the same `(replica, counter)`. Every active tab/session must use a distinct `replicaId` (for instance, server-assigned per WebSocket or fresh random IDs per tab — do *not* copy a `replicaId` via `sessionStorage` across duplicated tabs).
+- **Verified core vs. thin runtime shell:** `src/fugue.ts` (tree invariants, SEC, traversal bijection, non-interleaving, `planInsert` run contiguity, `createAnchor`/`resolveAnchor` round-trip, `canApplyOpFast`/`applyOpFast`, `remapUndoStack`) is deductively proved in Dafny (**2,239 VCs, 0 axioms**). `src/doc.ts` delegates integration, anchor creation, and undo-stack remapping directly to `src/fugue.ts` while using an $O(N)$ iterative child-indexed layout cache (differentially tested against `src/fugue.ts` on every MBT step and chaos run) plus Dotted Version Vector delta sync and JSON persistence (tested via real-API `quint-connect` MBT and chaos fuzzing).
+- **Standard Fugue vs. FugueMax:** Implements **Standard Fugue** (ID-sorted siblings, preventing both forward and backward sequential interleaving — matching Collabs and Loro). See [FUGUE.md](FUGUE.md).
+- **Performance profile:** `FugueDoc` uses an $O(N)$ iterative child-indexed traversal (zero JS recursion stack overflow even beyond 6,000+ nodes with tombstones) and batched $O(N + K)$ multi-character inserts (1,000-char collaborative sync takes ~4 ms; 2,000-char paste + 6,000-node render & reload finishes in ~50 ms in Node). Note that the pure recursive reference functions exported directly from `src/fugue.ts` (`traverseTree`, `renderText`, `planInsert`) are $O(N^2)$ and recursive—always use `FugueDoc` (or `canApplyOpFast`/`applyOpFast`) in production. Scaling single documents to 100k+ characters at Yjs/Loro speed still requires run-length span compaction (RLE).
+- **Unicode & plain text:** `FugueDoc.insert`, `delete`, and `applyTextDiff` operate on **Unicode code points** (so concurrent emoji replacements never produce broken UTF-16 surrogates); `utf16ToCodePointOffset` and `codePointToUtf16Offset` are exported for `<textarea>` selection mapping. Rich-text formatting marks (Peritext) and nested JSON/Map CRDTs are outside v1.

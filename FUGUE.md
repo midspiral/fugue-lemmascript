@@ -48,19 +48,40 @@ The paper introduces two closely related algorithms:
 
 ---
 
-## 5. What `fugue-lemmascript` Adds: Machine-Checked Proofs on Executable Code
+## 5. Standard CRDT & Fugue Verification Matrix
 
-The paper's theorems are proved by hand on an abstract mathematical presentation. `fugue-lemmascript` mechanizes the core CRDT and fast-runtime properties directly against the runnable TypeScript in Dafny ([`src/fugue.dfy`](src/fugue.dfy) + [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy) — **2,622 VCs, 0 errors, 0 axioms**):
+The paper's theorems are proved by hand on an abstract mathematical presentation. `fugue-lemmascript` mechanizes core CRDT and fast-runtime properties directly against runnable TypeScript in Dafny ([`src/fugue.dfy`](src/fugue.dfy) + [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy) — **2,622 VCs, 0 errors, 0 axioms**).
 
-| Property | Mechanized Lemma (`proofs/fugue_laws.dfy` / `src/fugue.dfy`) | Scope |
+Below is the complete scorecard against the standard literature benchmarks — the **Strong List Specification** (Attiya et al., PODC 2016), **Fugue Non-Interleaving** (Kleppmann et al., PaPoC 2019; Weidner & Kleppmann, arXiv:2305.00583), and the **runtime/sync boundary** needed by real collaborative editors:
+
+### 5.1 Strong List Specification (Attiya et al., PODC 2016)
+
+| Standard Property | Requirement | Status in `fugue-lemmascript` |
 |---|---|---|
-| Idempotence | `ApplyOpIdempotent` | Unbounded (all valid trees & ops) |
-| Commutativity | `ApplyOpCommutative` | Unbounded (compatible insert/insert, insert/delete, delete/delete) |
-| Strong Eventual Consistency | `StrongEventualConsistency` | Unbounded (all causally valid permutations of any `PairwiseCompatible` op multiset) |
-| Traversal Bijection | `TraversalBijection` | Unbounded (every node visited exactly once) |
-| Subtree Contiguity & Sibling Non-Interleaving | `SubtreeContiguity`, `FugueNonInterleaving`, `PlanInsertAfterFreshNode` | Unbounded (disjoint subtrees occupy disjoint contiguous intervals; next char after a fresh node at `visPos` attaches as its right child) |
-| Verified Iterative Fast Runtime | `buildChildIndex`, `traverseTreeWithIndex`, `visibleOrderFast`, `renderFromOrderFast`, `planInsertFast`, `resolveAnchorFast`, `binaryFindNode`, `binaryFindInsertPos`, `canApplyOpFast`, `applyOpFast`, `findIdIndex` | Unbounded (exact iterative functions run by `FugueDoc` proved bit-for-bit equal to the recursive spec) |
-| Unconditional Anchor Round-Trip & Bounds | `CreateResolveAnchorRoundTrip`, `createAnchor`, `resolveAnchor` | Unbounded (`resolveAnchor(createAnchor(i, bias)) == i` for all valid trees and both biases; `0 <= resolveAnchor <= visibleCount`) |
-| Undo/Redo Stale-ID Hygiene | `remapUndoStack`, `RemapStackEliminatesStaleIds` | Unbounded (no stale tombstoned IDs remain on either stack after re-insertion remapping) |
+| **Strong Eventual Consistency (SEC)** | Replicas applying the same causally valid op multiset in any order converge identically (`Idempotence` + `Commutativity` + permutation invariance) | **Proved (unbounded)** — `ApplyOpIdempotent`, `ApplyOpCommutative`, `StrongEventualConsistency` (assuming `PairwiseCompatible`: unique `(replica, counter)` IDs) |
+| **Traversal & Visible-Index Bijection** | In-order DFS visits every node once; visible offsets biject with non-deleted nodes | **Proved (unbounded)** — `TraversalBijection`, `VisibleIndexBijection` |
+| **Relative Order Preservation (Stability)** | Once elements $a$ and $b$ are integrated with $a$ before $b$, no future insert or delete flips their relative order | **Planned** (not yet proved as a standalone Dafny lemma) |
+| **Local Insert Placement** | `planInsert(nodes, visIdx)` + `integrateInsert` inserts at exact visible index `visIdx`: `renderText(after) == before[..visIdx] + ch + before[visIdx..]` | **Tested / MBT** (only the special case right after a fresh childless node is proved in Dafny via `PlanInsertAfterFreshNode`) |
+| **Local Delete Semantics** | Deleting at `visIdx` removes only `before[visIdx]`, preserves all other chars in order, and is permanent (tombstone monotonicity) | **Partially proved** (tombstone preservation via `integrateDelete` + `VisibleIndexBijection`; explicit `renderText` slice lemma planned) |
 
-**Honest boundary:** `StrongEventualConsistency` assumes unique `(replica, counter)` IDs across concurrent writers (`PairwiseCompatible`). `planInsert`'s exact local-placement theorem (that inserting at `visIdx` always lands at visible index `visIdx`), backward-prepending subtree attachment, multi-char batch splicing (`len > 1`), `Map`-backed remapping for huge batches (`> 128` IDs), and Dotted Version Vector `exportDelta` completeness are verified via real-API Quint MBT (1,740 steps), differential tests, and chaos/oracle tests rather than yet proved in Dafny. See [RETROSPECTIVE.md](RETROSPECTIVE.md) for the full verification scorecard.
+### 5.2 Fugue Non-Interleaving (Weidner & Kleppmann, arXiv:2305.00583)
+
+| Standard Property | Requirement | Status in `fugue-lemmascript` |
+|---|---|---|
+| **Subtree Contiguity & Forward Non-Interleaving** | Disjoint subtrees occupy disjoint contiguous intervals; sequential forward typing stays inside one subtree so concurrent forward typists never interleave | **Proved (unbounded)** — `SubtreeContiguity`, `FugueNonInterleaving`, `PlanInsertAfterFreshNode` |
+| **Backward Prepending Non-Interleaving** | Sequential backward prepending at the same index attaches as left children inside one subtree (separating Fugue from Yjs/YATA) | **Half-proved** — subtree non-interleaving is proved (`FugueNonInterleaving`), while `PlanInsertBeforeFreshNode` (left-child attachment of backward prepends) is tested/MBT and planned for Dafny |
+| **Maximal Non-Interleaving (FugueMax)** | Non-interleaving even for non-sequential backward inserts sharing `leftOrigin` with distinct `rightOrigin`s | **Out of v1 scope** — implements Standard Fugue (ID-sorted siblings) |
+
+### 5.3 Fast Runtime, Editor & Sync Boundary
+
+| Property | Requirement | Status in `fugue-lemmascript` |
+|---|---|---|
+| **Iterative Fast Runtime Refinement** | $O(N \log N)$ child index, explicit-stack DFS, binary search, and fast anchors match the recursive spec bit-for-bit | **Proved (unbounded)** — `buildChildIndex`, `traverseTreeWithIndex`, `visibleOrderFast`, `renderFromOrderFast`, `planInsertFast`, `resolveAnchorFast`, `binaryFindNode`, `binaryFindInsertPos`, `canApplyOpFast`, `applyOpFast`, `findIdIndex` |
+| **Tombstone-Safe Cursor Anchors** | Unconditional `resolveAnchor(createAnchor(i, bias)) == i` for both biases and valid bounds `[0, visibleCount]` | **Proved (unbounded)** — `CreateResolveAnchorRoundTrip`, `createAnchor`, `resolveAnchor` |
+| **Undo/Redo Stale-ID Hygiene** | Re-insertion remapping eliminates all stale tombstoned IDs from undo/redo stacks | **Proved (unbounded)** — `remapUndoStack`, `RemapStackEliminatesStaleIds` (`Map`-backed fast path for batches `> 128` tested) |
+| **Multi-Step Undo/Redo Text Round-Trip** | `undo(edit(s)) == s` and `redo(undo(s)) == s` across arbitrary insert/delete/replace sequences | **Tested / MBT** (planned for Dafny) |
+| **Dotted Version Vector Completeness** | `applyDelta(b, exportDelta(a, syncState(b)))` integrates all nodes & tombstones of `a` | **Tested / Chaos-fuzzed / MBT** (planned for Dafny) |
+| **Untrusted Input Validation & Causal Closure** | Untrusted JSON ops/sync states satisfy `canApplyOpFast` and preserve `isValidTree` | **Planned** (currently implemented per app) |
+| **Op-Level Remapping & Protocol `PairwiseCompatible`** | Pre-welcome edits, cloned tabs, reload-before-ack, silent drops, and rollbacks never reuse `(replica, counter)` or lose/double edits | **Planned** (`SyncClient` / `SyncRoom` + exhaustive TLC/Apalache verification) |
+
+See [RETROSPECTIVE.md](RETROSPECTIVE.md) for proof engineering details and lessons learned.

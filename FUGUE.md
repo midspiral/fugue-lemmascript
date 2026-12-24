@@ -50,7 +50,7 @@ The paper introduces two closely related algorithms:
 
 ## 5. Standard CRDT & Fugue Verification Matrix
 
-The paper's theorems are proved by hand on an abstract mathematical presentation. `fugue-lemmascript` mechanizes core CRDT and fast-runtime properties directly against runnable TypeScript in Dafny ([`src/fugue.dfy`](src/fugue.dfy) + [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy) — **2,622 VCs, 0 errors, 0 axioms**).
+The paper's theorems are proved by hand on an abstract mathematical presentation. `fugue-lemmascript` mechanizes core CRDT and fast-runtime properties directly against runnable TypeScript in Dafny ([`src/fugue.dfy`](src/fugue.dfy) + [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy) — **8,105 VCs, 0 errors, 0 axioms**).
 
 Below is the complete scorecard against the standard literature benchmarks — the **Strong List Specification** (Attiya et al., PODC 2016), **Fugue Non-Interleaving** (Kleppmann et al., PaPoC 2019; Weidner & Kleppmann, arXiv:2305.00583), and the **runtime/sync boundary** needed by real collaborative editors:
 
@@ -60,16 +60,16 @@ Below is the complete scorecard against the standard literature benchmarks — t
 |---|---|---|
 | **Strong Eventual Consistency (SEC)** | Replicas applying the same causally valid op multiset in any order converge identically (`Idempotence` + `Commutativity` + permutation invariance) | **Proved (unbounded)** — `ApplyOpIdempotent`, `ApplyOpCommutative`, `StrongEventualConsistency` (assuming `PairwiseCompatible`: unique `(replica, counter)` IDs) |
 | **Traversal & Visible-Index Bijection** | In-order DFS visits every node once; visible offsets biject with non-deleted nodes | **Proved (unbounded)** — `TraversalBijection`, `VisibleIndexBijection` |
-| **Relative Order Preservation (Stability)** | Once elements $a$ and $b$ are integrated with $a$ before $b$, no future insert or delete flips their relative order | **Planned** (not yet proved as a standalone Dafny lemma) |
-| **Local Insert Placement** | `planInsert(nodes, visIdx)` + `integrateInsert` inserts at exact visible index `visIdx`: `renderText(after) == before[..visIdx] + ch + before[visIdx..]` | **Tested / MBT** (only the special case right after a fresh childless node is proved in Dafny via `PlanInsertAfterFreshNode`) |
-| **Local Delete Semantics** | Deleting at `visIdx` removes only `before[visIdx]`, preserves all other chars in order, and is permanent (tombstone monotonicity) | **Partially proved** (tombstone preservation via `integrateDelete` + `VisibleIndexBijection`; explicit `renderText` slice lemma planned) |
+| **Relative Order Preservation (Stability)** | Once elements $a$ and $b$ are integrated with $a$ before $b$, no future insert or delete flips their relative order | **Proved (unbounded)** — `TraverseAfterInsert`, `InsertPreservesRelativeOrder`, `TraverseAfterDelete` |
+| **Local Insert Placement** | `planInsert(nodes, visIdx)` + `integrateInsert` inserts at exact visible index `visIdx`: `renderText(after) == before[..visIdx] + ch + before[visIdx..]` | **Proved (unbounded)** — `PlanInsertExactPlacement` (proves exact `visibleOrder` splice, `visibleIndexOf == visIdx`, and `renderText` splice for all `0 <= visIdx <= visibleCount(nodes)`) |
+| **Local Delete Semantics** | Deleting at `visIdx` removes only `before[visIdx]`, preserves all other chars in order, and is permanent (tombstone monotonicity) | **Proved (unbounded)** — `RenderAfterDelete` (proves unchanged `traverseTree`, exact `visibleOrder` removal, and `renderText` splice for any valid node ID) |
 
 ### 5.2 Fugue Non-Interleaving (Weidner & Kleppmann, arXiv:2305.00583)
 
 | Standard Property | Requirement | Status in `fugue-lemmascript` |
 |---|---|---|
 | **Subtree Contiguity & Forward Non-Interleaving** | Disjoint subtrees occupy disjoint contiguous intervals; sequential forward typing stays inside one subtree so concurrent forward typists never interleave | **Proved (unbounded)** — `SubtreeContiguity`, `FugueNonInterleaving`, `PlanInsertAfterFreshNode` |
-| **Backward Prepending Non-Interleaving** | Sequential backward prepending at the same index attaches as left children inside one subtree (separating Fugue from Yjs/YATA) | **Half-proved** — subtree non-interleaving is proved (`FugueNonInterleaving`), while `PlanInsertBeforeFreshNode` (left-child attachment of backward prepends) is tested/MBT and planned for Dafny |
+| **Backward Prepending Non-Interleaving** | Sequential backward prepending at the same index attaches as left children inside one subtree (separating Fugue from Yjs/YATA) | **Proved (unbounded)** — `PlanInsertBeforeFreshNode` + `FugueNonInterleaving` (prepending at the same `visPos` after a fresh insert always attaches as its `left` child inside one contiguous subtree) |
 | **Maximal Non-Interleaving (FugueMax)** | Non-interleaving even for non-sequential backward inserts sharing `leftOrigin` with distinct `rightOrigin`s | **Out of v1 scope** — implements Standard Fugue (ID-sorted siblings) |
 
 ### 5.3 Fast Runtime, Editor & Sync Boundary

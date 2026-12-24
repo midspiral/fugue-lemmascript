@@ -114,4 +114,5 @@ jobs:
           npm run build:example
 
       - name: Smoke-test plain Node ESM dist export
-        run: node --input-type=module -e 'import { FugueDoc, SyncClient, SyncRoom, applyTextDiff } from "./dist/index.js"; const d = new FugueDoc(1); applyTextDiff(d, "ok"); if (d.toString() !== "ok") process.exit(1); const r = new SyncRoom({ roomId: "ci" }); const c = new SyncClient(); r.connect("s"); const h = r.handleHello("s", c.createHelloMessage()); if (!h.ok || c.onWelcome(h.welcome).mismatch) process.exit(1);'
+        run: |
+          node --input-type=module -e 'import { FugueDoc, SyncClient, SyncRoom, applyTextDiff } from "./dist/index.js"; const d = new FugueDoc(1); applyTextDiff(d, "ok"); if (d.toString() !== "ok") process.exit(1); const r = new SyncRoom({ roomId: "ci" }); const c = new SyncClient(); r.connect("s"); const h = r.handleHello("s", c.createHelloMessage()); if (!h.ok || c.onWelcome(h.welcome).mismatch) process.exit(1);'

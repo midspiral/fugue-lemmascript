@@ -67,12 +67,6 @@ export interface BatchApplyResult {
   nodes: FugueNode[]
 }
 
-export interface RemapOpsResult {
-  ops: FugueOp[]
-  oldIds: FugueId[]
-  newIds: FugueId[]
-}
-
 export interface DvvEntry {
   replica: number
   prefix: number
@@ -1151,62 +1145,6 @@ export function applyOpBatchChecked(nodes: FugueNode[], ops: FugueOp[]): BatchAp
     i = i + 1
   }
   return { ok: true, nodes: cur }
-}
-
-/**
- * Remap a batch of unsynced local operations onto a fresh server-assigned `newReplicaId`
- * at the CRDT op level (remapping IDs, parents, and delete targets without index shifting).
- * Proved in Dafny to assign strictly increasing counters `1..k` on `newReplicaId`,
- * structurally enforcing Fugue's `PairwiseCompatible` assumption across reconnects!
- */
-export function remapUnsyncedOps(
-  unsynced: FugueOp[],
-  newReplicaId: number,
-): RemapOpsResult {
-  //@ verify
-  //@ requires newReplicaId > 0
-  //@ ensures \result.ops.length === unsynced.length
-  //@ ensures \result.oldIds.length === \result.newIds.length
-  //@ ensures forall(k: number, 0 <= k && k < \result.newIds.length ==> \result.newIds[k].replica === newReplicaId && \result.newIds[k].counter === k + 1)
-  //@ ensures forall(i: number, 0 <= i && i < \result.ops.length ==> (\result.ops[i].tag === "insert" ==> \result.ops[i].id.replica === newReplicaId && \result.ops[i].id.counter > 0))
-  //@ ensures forall(a: number, b: number, 0 <= a && a < b && b < \result.ops.length ==> (\result.ops[a].tag === "insert" && \result.ops[b].tag === "insert" ==> \result.ops[a].id.counter < \result.ops[b].id.counter))
-  const ops: FugueOp[] = []
-  const oldIds: FugueId[] = []
-  const newIds: FugueId[] = []
-  let nextCounter = 0
-  let i = 0
-  while (i < unsynced.length) {
-    //@ invariant 0 <= i && i <= unsynced.length
-    //@ invariant ops.length === i
-    //@ invariant oldIds.length === nextCounter && newIds.length === nextCounter && nextCounter >= 0
-    //@ invariant forall(k: number, 0 <= k && k < nextCounter ==> newIds[k].replica === newReplicaId && newIds[k].counter === k + 1)
-    //@ invariant forall(j: number, 0 <= j && j < i ==> (ops[j].tag === "insert" ==> ops[j].id.replica === newReplicaId && 1 <= ops[j].id.counter && ops[j].id.counter <= nextCounter))
-    //@ invariant forall(a: number, b: number, 0 <= a && a < b && b < i ==> (ops[a].tag === "insert" && ops[b].tag === "insert" ==> ops[a].id.counter < ops[b].id.counter))
-    //@ decreases unsynced.length - i
-    const op = unsynced[i]
-    if (op.tag === "insert") {
-      nextCounter = nextCounter + 1
-      const newId: FugueId = { replica: newReplicaId, counter: nextCounter }
-      const newParent = remapIdFast(op.parent, oldIds, newIds)
-      oldIds.push(op.id)
-      newIds.push(newId)
-      ops.push({
-        tag: "insert",
-        id: newId,
-        parent: newParent,
-        side: op.side,
-        value: op.value,
-      })
-    } else {
-      const newTarget = remapIdFast(op.target, oldIds, newIds)
-      ops.push({
-        tag: "delete",
-        target: newTarget,
-      })
-    }
-    i = i + 1
-  }
-  return { ops, oldIds, newIds }
 }
 
 /** Pure recursive lookup of a replica's contiguous DVV prefix. */

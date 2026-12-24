@@ -2,7 +2,7 @@
  * Negative-Control Mutation Suite for `specs/sync_protocol.qnt`.
  *
  * Proves that NONE of our exhaustive TLC invariants in `ProtocolSafetyInv` are
- * vacuous: injects 8 real protocol bugs into temporary copies of
+ * vacuous: injects 9 real protocol bugs into temporary copies of
  * `specs/sync_protocol.qnt` and verifies that TLC finds a genuine counterexample
  * for EVERY SINGLE MUTANT!
  */
@@ -79,6 +79,14 @@ const MUTANTS = [
       '      // Accumulate (NEVER overwrite!) recovery intents across rejections\n      clientRecoveryIntents\' = clientRecoveryIntents.set(c, clientRecoveryIntents.get(c).union(rolledBack)),',
     replacement:
       '      // MUTANT M8: overwrite recovery text on each rejection instead of accumulating!\n      clientRecoveryIntents\' = clientRecoveryIntents.set(c, rolledBack),',
+  },
+  {
+    name: "M9: Tab reload drops persisted recovery text instead of carrying it across save/load",
+    expectedInvariant: "NoLostRejectionRecoveryInv",
+    target:
+      '      clientRecoveryIntents\' = clientRecoveryIntents.set("b", Set()).set("c", clientRecoveryIntents.get("b")),',
+    replacement:
+      '      // MUTANT M9: drop rejectedRecoveryText on reload instead of persisting in save/load!\n      clientRecoveryIntents\' = clientRecoveryIntents.set("b", Set()).set("c", Set()),',
   },
 ]
 

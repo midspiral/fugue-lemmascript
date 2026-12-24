@@ -33,8 +33,6 @@ datatype ChildIndex = ChildIndex(lefts: seq<seq<int>>, rights: seq<seq<int>>)
 
 datatype BatchApplyResult = BatchApplyResult(ok: bool, nodes: seq<FugueNode>)
 
-datatype RemapOpsResult = RemapOpsResult(ops: seq<FugueOp>, oldIds: seq<FugueId>, newIds: seq<FugueId>)
-
 datatype DvvEntry = DvvEntry(replica: int, prefix: int)
 
 datatype VerifiedSyncState = VerifiedSyncState(entries: seq<DvvEntry>, dots: seq<FugueId>, deleted: seq<FugueId>)
@@ -1814,51 +1812,6 @@ method applyOpBatchChecked(nodes: seq<FugueNode>, ops: seq<FugueOp>) returns (re
   return BatchApplyResult(true, cur);
 }
 
-method remapUnsyncedOps(unsynced: seq<FugueOp>, newReplicaId: int) returns (res: RemapOpsResult)
-  requires (newReplicaId > 0)
-  ensures (|res.ops| == |unsynced|)
-  ensures (|res.oldIds| == |res.newIds|)
-  ensures forall k: int :: ((0 <= k) ==> (k < |res.newIds|) ==> ((res.newIds[k].replica == newReplicaId) && (res.newIds[k].counter == (k + 1))))
-  ensures forall i: int :: ((0 <= i) ==> (i < |res.ops|) ==> res.ops[i].insert? ==> ((res.ops[i].id.replica == newReplicaId) && (res.ops[i].id.counter > 0)))
-  ensures forall a: int, b: int :: ((0 <= a) ==> (a < b) ==> (b < |res.ops|) ==> res.ops[a].insert? ==> res.ops[b].insert? ==> (res.ops[a].id.counter < res.ops[b].id.counter))
-{
-  var ops: seq<FugueOp> := [];
-  var oldIds: seq<FugueId> := [];
-  var newIds: seq<FugueId> := [];
-  var nextCounter := 0;
-  var i := 0;
-  while (i < |unsynced|)
-    invariant (0 <= i)
-    invariant (i <= |unsynced|)
-    invariant (|ops| == i)
-    invariant (|oldIds| == nextCounter)
-    invariant (|newIds| == nextCounter)
-    invariant (nextCounter >= 0)
-    invariant forall k: int :: ((0 <= k) ==> (k < nextCounter) ==> ((newIds[k].replica == newReplicaId) && (newIds[k].counter == (k + 1))))
-    invariant forall j: int :: ((0 <= j) ==> (j < i) ==> ops[j].insert? ==> (((ops[j].id.replica == newReplicaId) && (1 <= ops[j].id.counter)) && (ops[j].id.counter <= nextCounter)))
-    invariant forall a: int, b: int :: ((0 <= a) ==> (a < b) ==> (b < i) ==> ops[a].insert? ==> ops[b].insert? ==> (ops[a].id.counter < ops[b].id.counter))
-    decreases (|unsynced| - i)
-  {
-    var op := unsynced[i];
-    match op {
-      case insert(_, _, _, _) =>
-        nextCounter := (nextCounter + 1);
-        var newId := FugueId(newReplicaId, nextCounter);
-        var i_t24 := remapIdFast(op.parent, oldIds, newIds);
-        var newParent := i_t24;
-        oldIds := (oldIds + [op.id]);
-        newIds := (newIds + [newId]);
-        ops := (ops + [FugueOp.insert(newId, newParent, op.side, op.value)]);
-      case delete(_) =>
-        var i_t25 := remapIdFast(op.target, oldIds, newIds);
-        var newTarget := i_t25;
-        ops := (ops + [FugueOp.delete(newTarget)]);
-    }
-    i := (i + 1);
-  }
-  return RemapOpsResult(ops, oldIds, newIds);
-}
-
 method lookupDvvPrefix(entries: seq<DvvEntry>, replica: int) returns (res: int)
   ensures (res == lookupDvvPrefixFrom(entries, replica, 0))
 {
@@ -1882,16 +1835,16 @@ method isOpKnownInDvvFast(state: VerifiedSyncState, op: FugueOp) returns (res: b
 {
   match op {
     case insert(_, _, _, _) =>
-      var i_t26 := lookupDvvPrefix(state.entries, op.id.replica);
-      var prefix := i_t26;
+      var i_t24 := lookupDvvPrefix(state.entries, op.id.replica);
+      var prefix := i_t24;
       if ((op.id.counter > 0) && (op.id.counter <= prefix)) {
         return true;
       }
-      var i_t27 := findIdIndex(state.dots, op.id);
-      return (i_t27 >= 0);
+      var i_t25 := findIdIndex(state.dots, op.id);
+      return (i_t25 >= 0);
     case delete(_) =>
-      var i_t28 := findIdIndex(state.deleted, op.target);
-      return (i_t28 >= 0);
+      var i_t26 := findIdIndex(state.deleted, op.target);
+      return (i_t26 >= 0);
   }
 }
 
@@ -2234,9 +2187,9 @@ method exportDeltaVerified(opLog: seq<FugueOp>, remoteState: VerifiedSyncState) 
     decreases (|opLog| - i)
   {
     var op := opLog[i];
-    var i_t29 := isOpKnownInDvvFast(remoteState, op);
+    var i_t27 := isOpKnownInDvvFast(remoteState, op);
     ghost var rest := filterDeltaFrom(opLog, remoteState, i + 1);
-    if !(i_t29) {
+    if !(i_t27) {
       assert filterDeltaFrom(opLog, remoteState, i) == [op] + rest;
       out := (out + [op]);
     } else {

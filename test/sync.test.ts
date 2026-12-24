@@ -80,8 +80,8 @@ function mulberry32(seed: number): () => number {
 
 test("Pre-welcome edits keep immutable 52-bit IDs, preserve caret anchor, and keep undo across reconnect", () => {
   const room = new SyncRoom({ roomId: "pre-welcome" })
-  const alice = new SyncClient()
-  const bob = new SyncClient()
+  const alice = new SyncClient({ roomId: "pre-welcome" })
+  const bob = new SyncClient({ roomId: "pre-welcome" })
   assert.notEqual(alice.getReplicaId(), bob.getReplicaId())
 
   // Alice connects first and writes "hello"
@@ -121,7 +121,7 @@ test("Reload-before-ack AND reload with a half-open old socket never lose or dou
   // Case A: Server already committed "!" before reload, client reloaded before ack
   {
     const room = new SyncRoom({ roomId: "reload-a" })
-    const tab1 = new SyncClient()
+    const tab1 = new SyncClient({ roomId: "reload-a" })
     connectClient(room, "t1", tab1)
 
     const edit1 = tab1.insert(0, "hi")
@@ -149,7 +149,7 @@ test("Reload-before-ack AND reload with a half-open old socket never lose or dou
   // Old socket's late packet arrives AFTER reloaded tab connects & sends its draft -> NO doubling!
   {
     const room = new SyncRoom({ roomId: "reload-b" })
-    const tab1 = new SyncClient()
+    const tab1 = new SyncClient({ roomId: "reload-b" })
     connectClient(room, "t1", tab1)
     const latePacket = tab1.insert(0, "hi").opsToSend // still in flight on half-open t1!
 
@@ -181,7 +181,7 @@ test("Reload-before-ack AND reload with a half-open old socket never lose or dou
 
 test("Live cloned tab / two editors sharing draft WITHOUT Web Locks never double offline draft", () => {
   const room = new SyncRoom({ roomId: "clone-note" })
-  const original = new SyncClient()
+  const original = new SyncClient({ roomId: "clone-note" })
   connectClient(room, "orig", original)
   deliverChunks(room, "orig", original, original.insert(0, "hi").chunks)
 
@@ -218,8 +218,8 @@ test("Live cloned tab / two editors sharing draft WITHOUT Web Locks never double
 
 test("Silent drop with in-flight ops never loses edits & offline delete never deletes peer's prepended text", () => {
   const room = new SyncRoom({ roomId: "silent-drop" })
-  const alice = new SyncClient()
-  const bob = new SyncClient()
+  const alice = new SyncClient({ roomId: "silent-drop" })
+  const bob = new SyncClient({ roomId: "silent-drop" })
   connectClient(room, "a", alice)
   connectClient(room, "b", bob)
 
@@ -255,8 +255,8 @@ test("Transactional handleOpsAsync save failure preserves room integrity and rec
   let failNextWrite = true
 
   const room = new SyncRoom({ roomId: "async-save" })
-  const alice = new SyncClient()
-  const bob = new SyncClient()
+  const alice = new SyncClient({ roomId: "async-save" })
+  const bob = new SyncClient({ roomId: "async-save" })
   connectClient(room, "a", alice)
   connectClient(room, "b", bob)
 
@@ -304,7 +304,7 @@ test("Transactional handleOpsAsync save failure preserves room integrity and rec
 test("maxNodes cap, RBAC viewer non-interference, getOwnerId cross-user spoofing guard, and 4,500-char chunked paste", () => {
   // 1. maxNodes cap = 10 (root + 9 chars)
   const smallRoom = new SyncRoom({ roomId: "cap-room", maxNodes: 10 })
-  const client = new SyncClient()
+  const client = new SyncClient({ roomId: "cap-room" })
   connectClient(smallRoom, "c1", client)
   deliverChunks(smallRoom, "c1", client, client.insert(0, "123456789").chunks)
   assert.equal(smallRoom.getNodeCount(), 10)
@@ -337,8 +337,8 @@ test("maxNodes cap, RBAC viewer non-interference, getOwnerId cross-user spoofing
     canWrite: (_sid, meta) => meta?.role === "editor",
     getOwnerId: (_sid, meta) => meta?.userId,
   })
-  const editor = new SyncClient()
-  const viewer = new SyncClient()
+  const editor = new SyncClient({ roomId: "rbac-room" })
+  const viewer = new SyncClient({ roomId: "rbac-room" })
   rbacRoom.connect("e1", { userId: "alice", role: "editor" })
   const he = rbacRoom.handleHello("e1", editor.createHelloMessage())
   assert.equal(he.ok, true)
@@ -412,8 +412,8 @@ test("maxNodes cap, RBAC viewer non-interference, getOwnerId cross-user spoofing
 
   // 4. Large 4,500-char paste chunked into 1,000-op messages passes maxOpsPerMessage=2000 cleanly!
   const bigRoom = new SyncRoom({ roomId: "big-room", maxOpsPerMessage: 2000, maxNodes: 12_000 })
-  const bigClient = new SyncClient()
-  const bigPeer = new SyncClient()
+  const bigClient = new SyncClient({ roomId: "big-room" })
+  const bigPeer = new SyncClient({ roomId: "big-room" })
   connectClient(bigRoom, "a", bigClient)
   connectClient(bigRoom, "b", bigPeer)
 
@@ -433,8 +433,8 @@ test("400-run multi-step SyncClient undo/redo fuzzing across random disconnects 
   const rand = mulberry32(0x900df00d)
   for (let run = 0; run < 400; run++) {
     const room = new SyncRoom({ roomId: `undo-fuzz-${run}` })
-    const client = new SyncClient()
-    const peer = new SyncClient()
+    const client = new SyncClient({ roomId: `undo-fuzz-${run}` })
+    const peer = new SyncClient({ roomId: `undo-fuzz-${run}` })
     let sessionSeq = 0
     let curSession = `c${++sessionSeq}`
     connectClient(room, curSession, client)
@@ -507,7 +507,7 @@ test("PR review regressions: sync & async handleHello during persistBatch, half-
   // 1a. Reconnect during in-flight persistBatch using SYNC handleHello -> STILL zero doubling!
   {
     const room = new SyncRoom({ roomId: "persist-race" })
-    const a = new SyncClient()
+    const a = new SyncClient({ roomId: "persist-race" })
     connectClient(room, "a1", a)
 
     const sent = a.insert(0, "hi").chunks[0]
@@ -547,7 +547,7 @@ test("PR review regressions: sync & async handleHello during persistBatch, half-
   // 1b. Half-open old socket late packet arrives AFTER new hello -> idempotent -> NO doubling!
   {
     const room = new SyncRoom({ roomId: "half-open" })
-    const a = new SyncClient()
+    const a = new SyncClient({ roomId: "half-open" })
     connectClient(room, "a1", a)
     const sent = a.insert(0, "hi").chunks[0]
     a.onDisconnect() // server still holds a1 half-open!
@@ -565,8 +565,8 @@ test("PR review regressions: sync & async handleHello during persistBatch, half-
   {
     const db: FugueOp[][] = []
     let room = new SyncRoom({ roomId: "restart-empty" })
-    const a = new SyncClient()
-    const b = new SyncClient()
+    const a = new SyncClient({ roomId: "restart-empty" })
+    const b = new SyncClient({ roomId: "restart-empty" })
     connectClient(room, "a", a)
 
     const sent = a.insert(0, "alice").chunks[0]
@@ -596,7 +596,7 @@ test("PR review regressions: sync & async handleHello during persistBatch, half-
   // 3. Large 20,000-char server batch, welcome, load, and empty re-welcome performance
   {
     const room = new SyncRoom({ roomId: "perf-20k", maxNodes: 100_000, maxOpsPerMessage: 100_000 })
-    const a = new SyncClient()
+    const a = new SyncClient({ roomId: "perf-20k" })
     connectClient(room, "a", a)
     const ops = a.insert(0, "x".repeat(20_000)).opsToSend
     const tSrv = performance.now()
@@ -604,7 +604,7 @@ test("PR review regressions: sync & async handleHello during persistBatch, half-
     const dtSrv = performance.now() - tSrv
     assert.equal(res.ok, true)
 
-    const b = new SyncClient()
+    const b = new SyncClient({ roomId: "perf-20k" })
     const tW = performance.now()
     connectClient(room, "b", b)
     const dtWelcome = performance.now() - tW
@@ -633,7 +633,7 @@ test("Review Round 3 regressions: roomId/roomEpoch mismatch, post-rejection resy
   {
     const room1 = new SyncRoom({ roomId: "note-1" })
     const room2 = new SyncRoom({ roomId: "note-2" })
-    const client = new SyncClient()
+    const client = new SyncClient({ roomId: "note-1" })
     connectClient(room1, "s1", client)
     deliverChunks(room1, "s1", client, client.insert(0, "SECRET NOTE 1").chunks)
     assert.equal(room1.getText(), "SECRET NOTE 1")
@@ -662,7 +662,7 @@ test("Review Round 3 regressions: roomId/roomEpoch mismatch, post-rejection resy
   // 1b. roomEpoch mismatch prevents old offline client from undoing a server purge/restore!
   {
     const roomV1 = new SyncRoom({ roomId: "note-1", roomEpoch: "epoch-1" })
-    const client = new SyncClient()
+    const client = new SyncClient({ roomId: "note-1", roomEpoch: "epoch-1" })
     connectClient(roomV1, "s1", client)
     deliverChunks(roomV1, "s1", client, client.insert(0, "purged data").chunks)
     client.onDisconnect()
@@ -687,7 +687,7 @@ test("Review Round 3 regressions: roomId/roomEpoch mismatch, post-rejection resy
   //    Client MUST resync via `resyncHello` (and `onAck` missing-op detection) -> converges to "bc"!
   {
     const room = new SyncRoom({ roomId: "cap-note", maxNodes: 4 }) // ROOT + 3 chars
-    const client = new SyncClient()
+    const client = new SyncClient({ roomId: "cap-note" })
     connectClient(room, "c1", client)
     deliverChunks(room, "c1", client, client.insert(0, "abc").chunks)
     assert.equal(room.getText(), "abc")
@@ -741,7 +741,7 @@ test("Review Round 3 regressions: roomId/roomEpoch mismatch, post-rejection resy
   // 3. "Unknown session" closes socket instead of rolling back client edits!
   {
     const room = new SyncRoom({ roomId: "wake-note" })
-    const c = new SyncClient()
+    const c = new SyncClient({ roomId: "wake-note" })
     const ops = c.insert(0, "keep me").ops
     const syncRes = room.handleOps("unregistered", ops)
     assert.equal(syncRes.ok, false)
@@ -797,7 +797,7 @@ test("Review Round 4 regressions: required roomId, multi-chunk rejection recover
   //    all 2,500 chars stay in `getRejectedRecoveryText()` AND post-rejection local edits survive!
   {
     const room = new SyncRoom({ roomId: "full-note", maxNodes: 5 }) // root + 4 chars
-    const client = new SyncClient()
+    const client = new SyncClient({ roomId: "full-note" })
     connectClient(room, "c1", client)
     deliverChunks(room, "c1", client, client.insert(0, "abcd").chunks)
     assert.equal(room.getText(), "abcd")
@@ -864,7 +864,7 @@ test("Review Round 4 regressions: required roomId, multi-chunk rejection recover
       roomId: "viewer-note",
       canWrite: (_sid, meta) => meta?.role === "editor",
     })
-    const viewer = new SyncClient()
+    const viewer = new SyncClient({ roomId: "viewer-note" })
     room.connect("v1", { role: "viewer" })
     const h0 = room.handleHello("v1", viewer.createHelloMessage())
     assert.equal(h0.ok, true)
@@ -891,7 +891,7 @@ test("Review Round 4 regressions: required roomId, multi-chunk rejection recover
   // 4. Clean `room_epoch_mismatch` recovery via `resetForRoom(roomId, roomEpoch)` (no lockout!)
   {
     const roomV1 = new SyncRoom({ roomId: "purge-note", roomEpoch: "e1" })
-    const client = new SyncClient()
+    const client = new SyncClient({ roomId: "purge-note", roomEpoch: "e1" })
     connectClient(roomV1, "s1", client)
     deliverChunks(roomV1, "s1", client, client.insert(0, "old").chunks)
 
@@ -903,7 +903,7 @@ test("Review Round 4 regressions: required roomId, multi-chunk rejection recover
 
     // Server purges room, bumps epoch to "e2", and another user writes "fresh"
     const roomV2 = new SyncRoom({ roomId: "purge-note", roomEpoch: "e2" })
-    const peer = new SyncClient()
+    const peer = new SyncClient({ roomId: "purge-note", roomEpoch: "e2" })
     connectClient(roomV2, "p1", peer)
     deliverChunks(roomV2, "p1", peer, peer.insert(0, "fresh").chunks)
 
@@ -968,7 +968,11 @@ test("Adversarial randomized stateful fuzzer: 200 runs x 40 steps across chunked
     let roomA = makeRoomA([])
     const roomB = new SyncRoom<{ idx: number }>({ roomId: "room-B", roomEpoch: "b-1" })
 
-    const clients: SyncClient[] = [new SyncClient(), new SyncClient(), new SyncClient()]
+    const clients: SyncClient[] = [
+      new SyncClient({ roomId: "room-A" }),
+      new SyncClient({ roomId: "room-A" }),
+      new SyncClient({ roomId: "room-A" }),
+    ]
     const sids: Array<string | null> = [null, null, null]
     const wireChunks: FugueOp[][][] = [[], [], []]
     const wireRejects: Array<Array<{ type: "rejected"; reason: string; fullOps: FugueOp[] }>> = [
@@ -1126,7 +1130,7 @@ test("Adversarial randomized stateful fuzzer: 200 runs x 40 steps across chunked
         sids[dst] = null
         wireChunks[dst] = []
         wireRejects[dst] = []
-        expectedRecovery[dst] = ""
+        expectedRecovery[dst] = expectedRecovery[i]
       } else if (r < 0.97) {
         // Server restart from persisted op batches
         roomA = makeRoomA(persistedBatches)
@@ -1224,5 +1228,194 @@ test("Adversarial randomized stateful fuzzer: 200 runs x 40 steps across chunked
       assert.equal(clients[j].getRejectedRecoveryText(), expectedRecovery[j])
     }
     assert.equal(roomB.getText(), "")
+  }
+})
+
+test("Review Round 5 regressions: onRemoteOps requires connected, SyncClient requires roomId, document-order visible recovery text, and save/load persists recovery text", () => {
+  // 1. onRemoteOps returns { applied: 0 } unless connected (tested against an EMPTY second note
+  //    whose ops attach directly to ROOT, so an unguarded client would merge & leak them!)
+  {
+    const room1 = new SyncRoom({ roomId: "note-1" })
+    const room2 = new SyncRoom({ roomId: "note-2" }) // intentionally EMPTY so ops attach to ROOT!
+
+    const alice = new SyncClient({ roomId: "note-1" })
+    connectClient(room1, "a1", alice)
+    deliverChunks(room1, "a1", alice, alice.insert(0, "note1").chunks)
+    assert.equal(room1.getText(), "note1")
+
+    const peerInEmptyRoom2 = new SyncClient({ roomId: "note-2" })
+    connectClient(room2, "p2", peerInEmptyRoom2)
+    const rootAttachedOps = peerInEmptyRoom2.insert(0, "SECRET2").opsToSend
+    assert.equal(rootAttachedOps[0].tag, "insert")
+    if (rootAttachedOps[0].tag === "insert") {
+      assert.deepEqual(rootAttachedOps[0].parent, { replica: 0, counter: 0 })
+    }
+    assert.equal(room2.handleOps("p2", rootAttachedOps).ok, true)
+
+    // 1a. Broadcast arriving BEFORE welcome is ignored (never merged or buffered)
+    const freshNote1Client = new SyncClient({ roomId: "note-1" })
+    assert.equal(freshNote1Client.isConnected(), false)
+    assert.deepEqual(freshNote1Client.onRemoteOps(rootAttachedOps), { applied: 0 })
+    assert.equal(freshNote1Client.getText(), "")
+    assert.equal(freshNote1Client.getDoc().pendingCount, 0)
+
+    // 1b. Broadcast arriving AFTER room_id_mismatch is ignored and never uploaded back to note-1
+    alice.onDisconnect()
+    room1.disconnect("a1")
+    room2.connect("wrong")
+    const hWrong = room2.handleHello("wrong", alice.createHelloMessage())
+    assert.equal(hWrong.ok, true)
+    if (hWrong.ok) {
+      const wWrong = alice.onWelcome(hWrong.welcome)
+      assert.equal(wWrong.mismatch?.reason, "room_id_mismatch")
+      assert.equal(alice.isConnected(), false)
+    }
+    assert.deepEqual(alice.onRemoteOps(rootAttachedOps), { applied: 0 })
+    assert.equal(alice.getText(), "note1")
+
+    // Reconnecting to note-1 uploads ZERO ops from note-2!
+    const wBack = connectClient(room1, "a2", alice)
+    assert.equal(wBack.mismatch, null)
+    assert.equal(wBack.opsToSend.length, 0)
+    assert.equal(room1.getText(), "note1")
+  }
+
+  // 2. SyncClient requires non-empty roomId in constructor and load(); offline draft cannot
+  //    be uploaded to whichever note it reaches first!
+  {
+    assert.throws(() => new SyncClient({ roomId: "" }))
+    assert.throws(() => new SyncClient({} as unknown as { roomId: string }))
+    assert.throws(() =>
+      SyncClient.load(JSON.stringify({ version: 5, committedOps: [], unsyncedOps: [] })),
+    )
+    assert.throws(() =>
+      SyncClient.load(JSON.stringify({ version: 5, roomId: "", committedOps: [], unsyncedOps: [] })),
+    )
+    assert.throws(() =>
+      SyncClient.load(
+        JSON.stringify({ version: 5, roomId: "note-1", committedOps: [], unsyncedOps: [] }),
+        { roomId: "" },
+      ),
+    )
+
+    // Snapshot without roomId succeeds ONLY when options.roomId provides a non-empty roomId
+    const loadedFromOpt = SyncClient.load(
+      JSON.stringify({ version: 5, committedOps: [], unsyncedOps: [] }),
+      { roomId: "note-1" },
+    )
+    assert.equal(loadedFromOpt.getRoomId(), "note-1")
+
+    // Offline draft on a never-connected client for note-1 refuses welcome from note-2
+    const offline = new SyncClient({ roomId: "note-1" })
+    offline.insert(0, "offline secret")
+    const wrongRoom = new SyncRoom({ roomId: "note-2" })
+    wrongRoom.connect("s")
+    const h = wrongRoom.handleHello("s", offline.createHelloMessage())
+    assert.equal(h.ok, true)
+    if (h.ok) {
+      const w = offline.onWelcome(h.welcome)
+      assert.equal(w.mismatch?.reason, "room_id_mismatch")
+      assert.equal(w.mismatch?.expectedRoomId, "note-1")
+      assert.equal(w.mismatch?.actualRoomId, "note-2")
+      assert.equal(w.opsToSend.length, 0)
+      assert.equal(wrongRoom.getText(), "")
+    }
+  }
+
+  // 3. Recovery text uses visible unacked characters in document order (excluding deleted chars)
+  //    for BOTH onRejected and resetForRoom!
+  {
+    // 3a. onRejected
+    const room = new SyncRoom({ roomId: "order-note", maxNodes: 6 }) // root + "hello"
+    const client = new SyncClient({ roomId: "order-note" })
+    connectClient(room, "c1", client)
+    deliverChunks(room, "c1", client, client.insert(0, "hello").chunks)
+
+    client.onDisconnect()
+    room.disconnect("c1")
+    client.insert(5, "abc") // "helloabc"
+    client.delete(6, 1) // delete 'b' -> "helloac"
+    client.insert(0, "X") // "Xhelloac"
+    client.insert(0, "!") // "!Xhelloac"
+    client.delete(0, 1) // delete '!' -> "Xhelloac"
+    assert.equal(client.getText(), "Xhelloac")
+
+    const w = connectClient(room, "c2", client)
+    const srv = room.handleOps("c2", w.chunks[0])
+    assert.equal(srv.ok, false)
+    if (!srv.ok && srv.rejected) {
+      const rb = client.onRejected(srv.rejected)
+      assert.equal(rb.ignored, false)
+      assert.equal(rb.rejectedText, "Xac")
+      assert.equal(client.getRejectedRecoveryText(), "Xac")
+    }
+
+    // 3b. resetForRoom (epoch mismatch)
+    const roomV1 = new SyncRoom({ roomId: "epoch-order", roomEpoch: "e1" })
+    const ec = new SyncClient({ roomId: "epoch-order", roomEpoch: "e1" })
+    connectClient(roomV1, "e1", ec)
+    deliverChunks(roomV1, "e1", ec, ec.insert(0, "old").chunks)
+
+    ec.onDisconnect()
+    roomV1.disconnect("e1")
+    ec.insert(3, "123") // "old123"
+    ec.delete(4, 1) // delete '2' -> "old13"
+    ec.insert(0, "Z") // "Zold13"
+    assert.equal(ec.getText(), "Zold13")
+
+    const reset = ec.resetForRoom("epoch-order", "e2")
+    assert.equal(reset.discardedText, "Z13")
+    assert.equal(ec.getRejectedRecoveryText(), "Z13")
+  }
+
+  // 4. save() / load() persists rejectedRecoveryText across reloads (and rejects non-string values)
+  {
+    const room = new SyncRoom<{ role: "viewer" | "editor" }>({
+      roomId: "persist-recovery",
+      canWrite: (_sid, meta) => meta?.role === "editor",
+    })
+    const viewer = new SyncClient({ roomId: "persist-recovery" })
+    room.connect("v1", { role: "viewer" })
+    const h0 = room.handleHello("v1", viewer.createHelloMessage())
+    assert.equal(h0.ok, true)
+    if (h0.ok) viewer.onWelcome(h0.welcome)
+
+    const sent1 = viewer.insert(0, "unsaved draft").opsToSend
+    const r1 = room.handleOps("v1", sent1)
+    assert.equal(r1.ok, false)
+    if (!r1.ok && r1.rejected) viewer.onRejected(r1.rejected)
+    assert.equal(viewer.getRejectedRecoveryText(), "unsaved draft")
+
+    // Reload across save() -> load() preserves rejectedRecoveryText!
+    const reloaded = SyncClient.load(viewer.save())
+    assert.equal(reloaded.getRoomId(), "persist-recovery")
+    assert.equal(reloaded.getRejectedRecoveryText(), "unsaved draft")
+
+    // Subsequent rejection appends to the restored recovery text
+    room.connect("v2", { role: "viewer" })
+    const h2 = room.handleHello("v2", reloaded.createHelloMessage())
+    if (h2.ok) reloaded.onWelcome(h2.welcome)
+    const sent2 = reloaded.insert(0, " + more").opsToSend
+    const r2 = room.handleOps("v2", sent2)
+    assert.equal(r2.ok, false)
+    if (!r2.ok && r2.rejected) reloaded.onRejected(r2.rejected)
+    assert.equal(reloaded.getRejectedRecoveryText(), "unsaved draft + more")
+
+    // Clearing recovery text persists as empty on next save/load
+    reloaded.clearRejectedRecoveryText()
+    assert.equal(SyncClient.load(reloaded.save()).getRejectedRecoveryText(), "")
+
+    // Corrupt non-string rejectedRecoveryText is rejected
+    assert.throws(() =>
+      SyncClient.load(
+        JSON.stringify({
+          version: 5,
+          roomId: "persist-recovery",
+          rejectedRecoveryText: 123,
+          committedOps: [],
+          unsyncedOps: [],
+        }),
+      ),
+    )
   }
 })

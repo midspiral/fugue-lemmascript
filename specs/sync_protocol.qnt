@@ -19,7 +19,7 @@
 //
 // Verified THREE ways:
 //   - Exhaustively over 100% of reachable states via TLC (`npm run quint:verify`)
-//   - Mutation-tested (`npm run test:mutate`) proving TLC catches 8/8 real protocol bugs
+//   - Mutation-tested (`npm run test:mutate`) proving TLC catches 9/9 real protocol bugs
 //   - Replayed losslessly against real `SyncClient` + `SyncRoom` over 400 MBT traces (`npm run test:sync-mbt`)
 
 module sync_protocol {
@@ -618,8 +618,8 @@ module sync_protocol {
       clientCounter' = clientCounter.set("c", 0),
       clientOps' = clientOps.set("c", clientOps.get("b")),
       clientUnacked' = clientUnacked.set("c", clientUnacked.get("b")),
-      clientRecoveryIntents' = clientRecoveryIntents.set("c", Set()),
-      clientRolledBackIntents' = clientRolledBackIntents.set("c", Set()),
+      clientRecoveryIntents' = clientRecoveryIntents.set("c", clientRecoveryIntents.get("b")),
+      clientRolledBackIntents' = clientRolledBackIntents.set("c", clientRolledBackIntents.get("b")),
       inFlightToServer' = inFlightToServer.set("c", Set()),
       inFlightAck' = inFlightAck.set("c", Set()),
       inFlightBroadcast' = inFlightBroadcast.set("c", Set()),
@@ -656,8 +656,8 @@ module sync_protocol {
       clientCounter' = clientCounter.set("c", 0),
       clientOps' = clientOps.set("c", clientOps.get("b")),
       clientUnacked' = clientUnacked.set("b", Set()).set("c", clientUnacked.get("b")),
-      clientRecoveryIntents' = clientRecoveryIntents.set("b", Set()).set("c", Set()),
-      clientRolledBackIntents' = clientRolledBackIntents.set("b", Set()).set("c", Set()),
+      clientRecoveryIntents' = clientRecoveryIntents.set("b", Set()).set("c", clientRecoveryIntents.get("b")),
+      clientRolledBackIntents' = clientRolledBackIntents.set("b", Set()).set("c", clientRolledBackIntents.get("b")),
       inFlightToServer' = inFlightToServer.set("b", Set()).set("c", Set()),
       inFlightAck' = inFlightAck.set("b", Set()).set("c", Set()),
       inFlightBroadcast' = inFlightBroadcast.set("b", Set()).set("c", Set()),

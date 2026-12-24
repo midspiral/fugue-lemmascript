@@ -165,8 +165,8 @@ function createProtocolDriver() {
           canWrite: (_sid, meta) => Boolean(writeAllowed[meta]),
         })
         clients = {
-          a: new SyncClient([], [], { replicaId: 2 }),
-          b: new SyncClient([], [], { replicaId: 3 }),
+          a: new SyncClient({ roomId: "mbt-room", replicaId: 2 }),
+          b: new SyncClient({ roomId: "mbt-room", replicaId: 3 }),
           c: null,
         }
         wireToServer = { a: [], b: [], c: [] }

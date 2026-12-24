@@ -3,7 +3,7 @@
  * authoritative room state machine (`SyncRoom`) for `fugue-lemmascript`.
  *
  * Delegates convergence, deduplication, and delta sync directly to the Dafny-verified
- * Fugue CRDT core (`src/fugue.ts`, 15,345 VCs, 0 errors, 0 axioms):
+ * Fugue CRDT core (`src/fugue.ts`, 15,292 VCs, 0 errors, 0 axioms):
  *   - Immutable 52-bit CSPRNG `replicaId` per client instance (never server-assigned,
  *     never restored from storage for new edits, never remapped):
  *       * `ApplyOpIdempotent` makes duplicate resends, half-open socket packets,
@@ -99,7 +99,7 @@ export type SyncRejectedMessage = Extract<SyncServerMessage, { type: "rejected" 
 
 export interface RoomMismatchInfo {
   reason: "room_id_mismatch" | "room_epoch_mismatch"
-  expectedRoomId: string | null
+  expectedRoomId: string
   actualRoomId: string
   expectedRoomEpoch: string | null
   actualRoomEpoch: string | null
@@ -136,10 +136,28 @@ export interface ResetForRoomResult {
   resyncHello: Extract<SyncClientMessage, { type: "hello" }>
 }
 
+export interface SyncClientOptions {
+  /** Required non-empty logical room/note identifier. */
+  roomId: string
+  /** Optional server-persisted room generation/epoch (set from room creation for purge/restore protection). */
+  roomEpoch?: string | null
+  /** Optional initial committed operations. */
+  committedOps?: FugueOp[]
+  /** Optional initial unacked local operations. */
+  unsyncedOps?: FugueOp[]
+  /** Optional initial accumulated rejection recovery text. */
+  rejectedRecoveryText?: string
+  /** Optional explicit replica ID (defaults to a fresh 52-bit CSPRNG safe integer). */
+  replicaId?: number
+  /** Optional unique client instance ID. */
+  instanceId?: string
+}
+
 interface SerializedSyncClient {
   version: 5
-  roomId?: string | null
+  roomId: string
   roomEpoch?: string | null
+  rejectedRecoveryText?: string
   committedOps: FugueOp[]
   unsyncedOps: FugueOp[]
 }
@@ -270,7 +288,7 @@ export class SyncClient {
   private doc: FugueDoc
   private readonly replicaId: number
   private readonly instanceId: string
-  private roomId: string | null
+  private roomId: string
   private roomEpoch: string | null
   private roomMismatch: RoomMismatchInfo | null = null
   private unackedOps: FugueOp[] = []
@@ -281,23 +299,20 @@ export class SyncClient {
   private awaitingResync = false
   private rejected = false
   private lastRejectReason: string | null = null
-  private rejectedRecoveryText = ""
+  private rejectedRecoveryText: string
   private listeners = new Set<(client: SyncClient) => void>()
 
-  constructor(
-    committedOps: FugueOp[] = [],
-    unsyncedOps: FugueOp[] = [],
-    options: {
-      replicaId?: number
-      instanceId?: string
-      roomId?: string | null
-      roomEpoch?: string | null
-    } = {},
-  ) {
+  constructor(options: SyncClientOptions) {
+    if (!options || typeof options.roomId !== "string" || options.roomId.length === 0) {
+      throw new Error("SyncClient requires a non-empty roomId")
+    }
+    const committedOps = options.committedOps ?? []
+    const unsyncedOps = options.unsyncedOps ?? []
     this.replicaId = options.replicaId ?? generateReplicaId()
     this.instanceId = options.instanceId ?? makeInstanceId()
-    this.roomId = options.roomId ?? null
+    this.roomId = options.roomId
     this.roomEpoch = options.roomEpoch ?? null
+    this.rejectedRecoveryText = options.rejectedRecoveryText ?? ""
     this.doc = new FugueDoc(this.replicaId)
     if (committedOps.length > 0 && unsyncedOps.length > 0) {
       this.doc.applyRemoteOps([...committedOps, ...unsyncedOps])
@@ -342,7 +357,7 @@ export class SyncClient {
     return this.instanceId
   }
 
-  getRoomId(): string | null {
+  getRoomId(): string {
     return this.roomId
   }
 
@@ -594,7 +609,7 @@ export class SyncClient {
     const incomingRoomId = msg.roomId
     const incomingRoomEpoch = msg.roomEpoch ?? null
 
-    if (this.roomId !== null && incomingRoomId !== this.roomId) {
+    if (incomingRoomId !== this.roomId) {
       const mismatch: RoomMismatchInfo = {
         reason: "room_id_mismatch",
         expectedRoomId: this.roomId,
@@ -649,9 +664,13 @@ export class SyncClient {
     }
   }
 
-  /** Apply broadcast remote operations from `SyncRoom`. */
+  /**
+   * Apply broadcast remote operations from `SyncRoom`.
+   * Ignored unless `this.connected === true` so unverified broadcasts arriving before
+   * `welcome` or after a room/epoch mismatch are never merged into the wrong note.
+   */
   onRemoteOps(ops: FugueOp[]): { applied: number } {
-    if (ops.length === 0) return { applied: 0 }
+    if (!this.connected || ops.length === 0) return { applied: 0 }
     const res = this.doc.applyRemoteOps(ops)
     let removedUnacked = false
     if (this.unackedKeys.size > 0) {
@@ -738,6 +757,29 @@ export class SyncClient {
   }
 
   /**
+   * Extract visible unacked characters in canonical document order immediately
+   * before rollback or reset (excluding characters the user inserted and later deleted).
+   */
+  private extractVisibleUnackedText(): string {
+    if (this.unackedOps.length === 0) return ""
+    const unackedInsertIds = new Set<string>()
+    for (const op of this.unackedOps) {
+      if (op.tag === "insert") {
+        unackedInsertIds.add(idKey(op.id))
+      }
+    }
+    if (unackedInsertIds.size === 0) return ""
+    const visible = this.doc.getVisibleNodes()
+    const chars: string[] = []
+    for (const node of visible) {
+      if (unackedInsertIds.has(idKey(node.id))) {
+        chars.push(node.value)
+      }
+    }
+    return chars.join("")
+  }
+
+  /**
    * Roll back strictly to canonical server state on permanent policy rejection
    * (`canWrite === false` or `maxNodes` cap), preserving the monotonic counter floor
    * on `this.replicaId` so subsequent edits never reuse `(replica, counter)` IDs.
@@ -747,7 +789,8 @@ export class SyncClient {
    *     resync completes (preventing silent divergence from later server commits).
    *   - Ignores redundant `rejected` frames arriving while `awaitingResync === true` so
    *     chunk #2/#3 rejections never overwrite recovery text or wipe new local edits.
-   *   - Appends `rejectedText` to `rejectedRecoveryText` until `clearRejectedRecoveryText()`.
+   *   - Extracts visible unacked characters in document order before rollback and appends
+   *     them to `rejectedRecoveryText` until `clearRejectedRecoveryText()`.
    */
   onRejected(msg: SyncRejectedMessage): RejectedRollbackResult {
     const previousText = this.doc.toString()
@@ -765,10 +808,7 @@ export class SyncClient {
     }
 
     const rejectedOps = this.unackedOps.slice()
-    const rejectedText = rejectedOps
-      .filter((op): op is Extract<FugueOp, { tag: "insert" }> => op.tag === "insert")
-      .map((op) => op.value)
-      .join("")
+    const rejectedText = this.extractVisibleUnackedText()
 
     const prevCounter = this.doc.getCounter()
     this.doc = new FugueDoc(this.replicaId)
@@ -805,19 +845,16 @@ export class SyncClient {
 
   /**
    * Recover cleanly from a `room_epoch_mismatch` (server purge/restore) or explicit room reset:
-   * extracts any unacked local insert ops as recovery text, resets the local tree to empty
-   * while preserving the monotonic counter floor on `this.replicaId`, rebinds `(roomId, roomEpoch)`,
-   * and returns a fresh `resyncHello` ready to handshake with the new epoch.
+   * extracts any visible unacked characters in document order as recovery text, resets the local
+   * tree to empty while preserving the monotonic counter floor on `this.replicaId`, rebinds
+   * `(roomId, roomEpoch)`, and returns a fresh `resyncHello` ready to handshake with the new epoch.
    */
   resetForRoom(roomId: string, roomEpoch: string | null = null): ResetForRoomResult {
     if (typeof roomId !== "string" || roomId.length === 0) {
       throw new Error("resetForRoom requires a non-empty roomId")
     }
     const discardedOps = this.unackedOps.slice()
-    const discardedText = discardedOps
-      .filter((op): op is Extract<FugueOp, { tag: "insert" }> => op.tag === "insert")
-      .map((op) => op.value)
-      .join("")
+    const discardedText = this.extractVisibleUnackedText()
 
     const prevCounter = this.doc.getCounter()
     this.doc = new FugueDoc(this.replicaId)
@@ -851,15 +888,16 @@ export class SyncClient {
   }
 
   /**
-   * Serialize committed + unacked ops plus room identity/epoch (NEVER `replicaId`, so
-   * reloading or cloning storage always mints a fresh 52-bit `replicaId` for any future
-   * edits while keeping existing ops' immutable IDs intact).
+   * Serialize committed + unacked ops, room identity/epoch, and accumulated rejection
+   * recovery text (NEVER `replicaId`, so reloading or cloning storage always mints a
+   * fresh 52-bit `replicaId` for any future edits while keeping existing ops' immutable IDs intact).
    */
   save(): string {
     const payload: SerializedSyncClient = {
       version: 5,
       roomId: this.roomId,
       roomEpoch: this.roomEpoch,
+      rejectedRecoveryText: this.rejectedRecoveryText,
       committedOps: this.getCommittedOpLog(),
       unsyncedOps: this.unackedOps,
     }
@@ -868,7 +906,7 @@ export class SyncClient {
 
   static load(
     raw: string,
-    options: { replicaId?: number; roomId?: string | null; roomEpoch?: string | null } = {},
+    options: { replicaId?: number; roomId?: string; roomEpoch?: string | null } = {},
   ): SyncClient {
     const parsed = JSON.parse(raw) as Partial<SerializedSyncClient>
     if (
@@ -877,6 +915,12 @@ export class SyncClient {
       !Array.isArray(parsed.unsyncedOps)
     ) {
       throw new Error("Invalid serialized SyncClient snapshot (expected version 5)")
+    }
+    if (
+      parsed.rejectedRecoveryText !== undefined &&
+      typeof parsed.rejectedRecoveryText !== "string"
+    ) {
+      throw new Error("Invalid serialized SyncClient snapshot")
     }
     const committed = parseFugueOps(parsed.committedOps, {
       maxOps: 200_000,
@@ -892,19 +936,25 @@ export class SyncClient {
     const roomId =
       options.roomId !== undefined
         ? options.roomId
-        : typeof parsed.roomId === "string" && parsed.roomId.length > 0
+        : typeof parsed.roomId === "string"
           ? parsed.roomId
-          : null
+          : ""
+    if (typeof roomId !== "string" || roomId.length === 0) {
+      throw new Error("SyncClient.load requires a non-empty roomId in snapshot or options")
+    }
     const roomEpoch =
       options.roomEpoch !== undefined
         ? options.roomEpoch
         : typeof parsed.roomEpoch === "string" && parsed.roomEpoch.length > 0
           ? parsed.roomEpoch
           : null
-    return new SyncClient(committed, unsynced, {
-      replicaId: options.replicaId,
+    return new SyncClient({
       roomId,
       roomEpoch,
+      committedOps: committed,
+      unsyncedOps: unsynced,
+      rejectedRecoveryText: parsed.rejectedRecoveryText ?? "",
+      replicaId: options.replicaId,
     })
   }
 }

@@ -26,8 +26,8 @@
 //      InsertPreservesRelativeOrder
 //  12. PlanInsertExactPlacement   — `planInsert(nodes, visIdx)` places new node at exact `visIdx`
 //  13. PlanInsertBeforeFreshNode  — backward prepending attaches as left child inside one subtree
-//  14. BatchEqualsCausalTrace &   — `applyOpBatchChecked` & `remapUnsyncedOps` directly
-//      RemapOpsPairwiseCompatible   discharge `CausalTrace` & `PairwiseCompatible`
+//  14. BatchEqualsCausalTrace &   — `applyOpBatchChecked` directly discharges
+//      ApplyOpBatchCheckedExact     atomic causal-batch validation (`CausalTrace`)
 //  15. DvvExactMembership &       — `computeVerifiedSyncState` & `exportDeltaVerified`
 //      ExportDeltaSoundAndComplete  are exact (sound, complete, order-preserving)
 //  16. UndoSingleInsertRestoresText, — single-insert, single-delete, and consecutive
@@ -3691,50 +3691,6 @@ method {:isolate_assertions} ApplyOpBatchCheckedExact(
   res := applyOpBatchChecked(nodes, ops);
   BatchEqualsCausalTrace(nodes, ops, 0);
   assert ops[0..] == ops;
-}
-
-/**
- * Theorem 14 (Structural Enforcement of PairwiseCompatible):
- * Remapping any two unsynced op batches onto distinct server-assigned replica IDs
- * (`rep1 != rep2`) produces batches whose combined sequence satisfies `PairwiseCompatible`
- * — structurally discharging the key assumption of `StrongEventualConsistency`!
- */
-method {:isolate_assertions} RemapOpsPairwiseCompatible(
-  u1: seq<FugueOp>, rep1: int, u2: seq<FugueOp>, rep2: int
-) returns (r1: RemapOpsResult, r2: RemapOpsResult)
-  requires rep1 > 0 && rep2 > 0 && rep1 != rep2
-  ensures PairwiseCompatible(r1.ops)
-  ensures PairwiseCompatible(r2.ops)
-  ensures PairwiseCompatible(r1.ops + r2.ops)
-{
-  r1 := remapUnsyncedOps(u1, rep1);
-  r2 := remapUnsyncedOps(u2, rep2);
-  var combined := r1.ops + r2.ops;
-  forall i, j | 0 <= i < |combined| && 0 <= j < |combined|
-    ensures OpsCompatible(combined[i], combined[j])
-  {
-    if combined[i].insert? && combined[j].insert? && idEq(combined[i].id, combined[j].id) {
-      if i < |r1.ops| && j < |r1.ops| {
-        if i < j {
-          assert r1.ops[i].id.counter < r1.ops[j].id.counter;
-        } else if j < i {
-          assert r1.ops[j].id.counter < r1.ops[i].id.counter;
-        }
-      } else if i >= |r1.ops| && j >= |r1.ops| {
-        var ii := i - |r1.ops|;
-        var jj := j - |r1.ops|;
-        if ii < jj {
-          assert r2.ops[ii].id.counter < r2.ops[jj].id.counter;
-        } else if jj < ii {
-          assert r2.ops[jj].id.counter < r2.ops[ii].id.counter;
-        }
-      } else if i < |r1.ops| && j >= |r1.ops| {
-        assert combined[i].id.replica == rep1 && combined[j].id.replica == rep2;
-      } else {
-        assert combined[i].id.replica == rep2 && combined[j].id.replica == rep1;
-      }
-    }
-  }
 }
 
 // ── 11b. Theorem 15: Exact DVV Membership & Complete Delta Sync ─────────────

@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   dafny:
-    name: Dafny Proofs (15,345 VCs, Z3 4.16.0)
+    name: Dafny Proofs (15,292 VCs, Z3 4.16.0)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -56,7 +56,7 @@ jobs:
         working-directory: .tooling/LemmaScript
         run: npm ci && npm run build
 
-      - name: Verify all 15,345 Dafny VCs
+      - name: Verify all 15,292 Dafny VCs
         env:
           LEMMASCRIPT_ROOT: ${{ github.workspace }}/.tooling/LemmaScript
           DAFNY_SOLVER_PATH: ${{ github.workspace }}/.tooling/z3/z3-4.16.0-x64-glibc-2.39/bin/z3
@@ -115,4 +115,4 @@ jobs:
 
       - name: Smoke-test plain Node ESM dist export
         run: |
-          node --input-type=module -e 'import { FugueDoc, SyncClient, SyncRoom, applyTextDiff } from "./dist/index.js"; const d = new FugueDoc(1); applyTextDiff(d, "ok"); if (d.toString() !== "ok") process.exit(1); const r = new SyncRoom({ roomId: "ci" }); const c = new SyncClient(); r.connect("s"); const h = r.handleHello("s", c.createHelloMessage()); if (!h.ok || c.onWelcome(h.welcome).mismatch) process.exit(1);'
+          node --input-type=module -e 'import { FugueDoc, SyncClient, SyncRoom, applyTextDiff } from "./dist/index.js"; const d = new FugueDoc(1); applyTextDiff(d, "ok"); if (d.toString() !== "ok") process.exit(1); const r = new SyncRoom({ roomId: "ci" }); const c = new SyncClient({ roomId: "ci" }); r.connect("s"); const h = r.handleHello("s", c.createHelloMessage()); if (!h.ok || c.onWelcome(h.welcome).mismatch) process.exit(1);'

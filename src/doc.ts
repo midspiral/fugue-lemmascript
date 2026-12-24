@@ -1,6 +1,6 @@
 /**
  * `FugueDoc` — Ergonomic Local-First Collaborative Text Document
- * backed by the Dafny-verified Fugue CRDT core (`src/fugue.ts`, 15,345 VCs, 0 errors, 0 axioms).
+ * backed by the Dafny-verified Fugue CRDT core (`src/fugue.ts`, 15,292 VCs, 0 errors, 0 axioms).
  *
  * Core CRDT operations execute Dafny-verified executable TypeScript directly from
  * `src/fugue.ts`:
@@ -306,6 +306,12 @@ export class FugueDoc {
   /** Returns a shallow copy of the canonical ID-sorted Fugue tree. */
   getTree(): FugueNode[] {
     return this.nodes.slice()
+  }
+
+  /** Returns all visible (non-deleted) Fugue nodes in canonical document order. */
+  getVisibleNodes(): FugueNode[] {
+    const layout = this.ensureLayout()
+    return layout.vis.map((i) => this.nodes[i])
   }
 
   /** Returns the full operation log in causal application order (for sync/inspection). */

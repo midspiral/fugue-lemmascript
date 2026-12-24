@@ -43,7 +43,6 @@ import {
   parseVerifiedSyncState,
   planInsert,
   planInsertFast,
-  remapUnsyncedOps,
   renderFromOrderFast,
   renderText,
   resolveAnchor as coreResolveAnchor,
@@ -664,7 +663,7 @@ test("Invalid left-child-of-ROOT remote op is rejected so anchor round-trip hold
   assert.equal(doc.resolveAnchor(doc.createAnchor(0, "left")), 0)
 })
 
-test("Dafny-verified Part 8: applyOpBatchChecked, remapUnsyncedOps, and exact DVV delta sync", () => {
+test("Dafny-verified Part 8: applyOpBatchChecked and exact DVV delta sync", () => {
   // 1. applyOpBatchChecked accepts causal batches and atomically rejects orphan/conflicting batches
   const server = new FugueDoc(1)
   const client = new FugueDoc(2)
@@ -693,24 +692,7 @@ test("Dafny-verified Part 8: applyOpBatchChecked, remapUnsyncedOps, and exact DV
   assert.equal(server.applyBatchChecked(conflictBatch).ok, false)
   assert.equal(server.toString(), "hello")
 
-  // 2. remapUnsyncedOps remaps IDs, internal parents, and delete targets cleanly
-  const provisional = new FugueDoc(999)
-  const pIns = provisional.insert(0, "abc")
-  const pDel = provisional.delete(1, 1) // deletes 'b' ({999, 2})
-  const remapped = remapUnsyncedOps([...pIns, ...pDel], 7)
-  assert.equal(remapped.ops.length, 4)
-  assert.equal(remapped.oldIds.length, 3)
-  assert.deepEqual(remapped.newIds, [
-    { replica: 7, counter: 1 },
-    { replica: 7, counter: 2 },
-    { replica: 7, counter: 3 },
-  ])
-  // Verify remapped batch applies atomically on a fresh doc and renders "ac"
-  const checkDoc = new FugueDoc(1)
-  assert.equal(checkDoc.applyBatchChecked(remapped.ops).ok, true)
-  assert.equal(checkDoc.toString(), "ac")
-
-  // 3. computeVerifiedSyncState & exportDeltaVerified match wire getSyncState/exportDelta with out-of-order dots
+  // 2. computeVerifiedSyncState & exportDeltaVerified match wire getSyncState/exportDelta with out-of-order dots
   const a = new FugueDoc(1)
   const b = new FugueDoc(2)
   const aOps = a.insert(0, "abcdef")

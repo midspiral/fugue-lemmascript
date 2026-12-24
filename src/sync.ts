@@ -41,6 +41,17 @@ import {
 /** Default chunk size for outbound op messages (prevents frame / batch-size rejections). */
 export const DEFAULT_OPS_CHUNK_SIZE = 1_000
 
+function getWebCrypto():
+  | { getRandomValues(arr: ArrayBufferView): ArrayBufferView }
+  | undefined {
+  const c = (
+    globalThis as { crypto?: { getRandomValues?: (arr: ArrayBufferView) => ArrayBufferView } }
+  ).crypto
+  return c && typeof c.getRandomValues === "function"
+    ? (c as { getRandomValues(arr: ArrayBufferView): ArrayBufferView })
+    : undefined
+}
+
 /**
  * Generate a fresh 52-bit CSPRNG positive safe integer replica ID (`1 .. 2^52 - 1`).
  * Collision probability for 10,000 editing sessions on one document is ~1.1e-8 (32x
@@ -48,12 +59,10 @@ export const DEFAULT_OPS_CHUNK_SIZE = 1_000
  * satisfying Dafny's `replica > 0` precondition.
  */
 export function generateReplicaId(): number {
-  if (
-    typeof globalThis.crypto !== "undefined" &&
-    typeof globalThis.crypto.getRandomValues === "function"
-  ) {
+  const webCrypto = getWebCrypto()
+  if (webCrypto) {
     const buf = new Uint32Array(2)
-    globalThis.crypto.getRandomValues(buf)
+    webCrypto.getRandomValues(buf)
     const high = buf[0] & 0x000f_ffff // 20 bits
     const val = high * 0x1_0000_0000 + buf[1] // 20 + 32 = 52 bits (< 2^53 - 1)
     return val > 0 ? val : 1
@@ -62,12 +71,10 @@ export function generateReplicaId(): number {
 }
 
 function makeInstanceId(): string {
-  if (
-    typeof globalThis.crypto !== "undefined" &&
-    typeof globalThis.crypto.getRandomValues === "function"
-  ) {
+  const webCrypto = getWebCrypto()
+  if (webCrypto) {
     const bytes = new Uint8Array(8)
-    globalThis.crypto.getRandomValues(bytes)
+    webCrypto.getRandomValues(bytes)
     return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")
   }
   return `${Date.now().toString(16)}${Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, "0")}`

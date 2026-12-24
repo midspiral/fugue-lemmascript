@@ -2,6 +2,11 @@
 
 All notable changes to `fugue-lemmascript` are documented in this file.
 
+## [0.2.1] — 2026-12-24
+
+### Fixed
+- Guard `globalThis.crypto` access via a narrow structural type in `src/sync.ts` so importing `fugue-lemmascript` directly from TypeScript source compiles cleanly under `"lib": ["ES2022"]` + `@cloudflare/workers-types` without requiring `DOM` or `@types/node` globals.
+
 ## [0.2.0] — 2026-12-24
 
 ### Added

@@ -1,6 +1,6 @@
 {
   "name": "fugue-lemmascript",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "A formally verified, zero-dependency local-first Fugue text CRDT in TypeScript (LemmaScript + Dafny + Quint).",
   "license": "MIT",
   "type": "module",

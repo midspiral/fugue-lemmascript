@@ -872,3 +872,82 @@ test("Undo/redo regression: consecutive Delete x2 + Ctrl+Z x2 & 600-run multi-st
     }
   }
 })
+
+test("Differential check: FugueDoc batch fast paths (> 32 ops) match Dafny-verified applyOpFast & applyOpBatchChecked", () => {
+  const rand = mulberry32(0xba7c4f00)
+  const srcA = new FugueDoc(1)
+  const srcB = new FugueDoc(2)
+
+  // Generate a 160-op mixed causal workload (inserts + deletes across two replicas)
+  const opsA: FugueOp[] = []
+  const opsB: FugueOp[] = []
+  const base = srcA.insert(0, "seed-")
+  opsA.push(...base)
+  srcB.applyRemoteOps(base)
+
+  for (let i = 0; i < 60; i++) {
+    opsA.push(...srcA.insert(Math.floor(rand() * (srcA.length + 1)), String.fromCharCode(97 + (i % 26))))
+    opsB.push(...srcB.insert(Math.floor(rand() * (srcB.length + 1)), String.fromCharCode(65 + (i % 26))))
+    if (i % 4 === 3 && srcA.length > 0) {
+      opsA.push(...srcA.delete(Math.floor(rand() * srcA.length), 1))
+    }
+    if (i % 5 === 4 && srcB.length > 0) {
+      opsB.push(...srcB.delete(Math.floor(rand() * srcB.length), 1))
+    }
+  }
+
+  // 1. Causal batch (`> 32` ops) via `applyBatchChecked` matches Dafny-verified `applyOpBatchChecked` bit-for-bit
+  const docChecked = new FugueDoc(3)
+  const causalBatch = [...opsA, ...opsB]
+  assert.ok(causalBatch.length > 100)
+  const refChecked = applyOpBatchChecked(docChecked.getTree(), causalBatch)
+  const fastChecked = docChecked.applyBatchChecked(causalBatch)
+  assert.equal(fastChecked.ok, refChecked.ok)
+  assert.equal(fastChecked.ok, true)
+  assert.deepEqual(docChecked.getTree(), refChecked.nodes)
+  assert.equal(docChecked.toString(), renderText(refChecked.nodes))
+
+  // 2. Duplicate re-application (> 32 ops) is an idempotent no-op
+  const dupChecked = docChecked.applyBatchChecked(causalBatch)
+  assert.equal(dupChecked.ok, true)
+  assert.equal(dupChecked.applied.length, 0)
+  assert.deepEqual(docChecked.getTree(), refChecked.nodes)
+
+  // 3. Atomic rejection on large batch (> 32 ops) with one orphan op at the tail
+  const docAtomic = new FugueDoc(4)
+  const beforeTree = docAtomic.getTree()
+  const badOrphanBatch: FugueOp[] = [
+    ...opsA,
+    { tag: "insert", id: { replica: 9, counter: 1 }, parent: { replica: 99, counter: 99 }, side: "right", value: "!" },
+  ]
+  const refOrphan = applyOpBatchChecked(beforeTree, badOrphanBatch)
+  const fastOrphan = docAtomic.applyBatchChecked(badOrphanBatch)
+  assert.equal(fastOrphan.ok, false)
+  assert.equal(refOrphan.ok, false)
+  assert.deepEqual(docAtomic.getTree(), beforeTree)
+
+  // 4. Atomic rejection on large batch (> 32 ops) with one conflicting duplicate ID
+  const conflictBatch: FugueOp[] = [
+    ...opsB,
+    { tag: "insert", id: { replica: 1, counter: 1 }, parent: { replica: 0, counter: 0 }, side: "right", value: "!" },
+  ]
+  const refConflict = applyOpBatchChecked(docChecked.getTree(), conflictBatch)
+  const fastConflict = docChecked.applyBatchChecked(conflictBatch)
+  assert.equal(fastConflict.ok, false)
+  assert.equal(refConflict.ok, false)
+  assert.deepEqual(docChecked.getTree(), refChecked.nodes)
+
+  // 5. Out-of-order + duplicated `applyRemoteOps` (> 32 ops) matches step-by-step `applyOpFast` fixpoint
+  const scrambled = shuffle([...causalBatch, ...causalBatch.slice(0, 40)], rand)
+  const docFast = new FugueDoc(5)
+  const docSlow = new FugueDoc(6)
+  docFast.applyRemoteOps(scrambled)
+  for (const op of scrambled) {
+    docSlow.applyRemoteOps([op]) // size 1 -> uses Dafny-verified applyOpFast path directly
+  }
+  assert.equal(docFast.pendingCount, 0)
+  assert.equal(docSlow.pendingCount, 0)
+  assert.deepEqual(docFast.getTree(), docSlow.getTree())
+  assert.deepEqual(docFast.getTree(), refChecked.nodes)
+  assert.equal(docFast.toString(), docSlow.toString())
+})

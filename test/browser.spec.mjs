@@ -78,8 +78,13 @@ async function bundleReactHarness() {
       const params = new URLSearchParams(window.location.search)
       const room = params.get("room") || "default"
       const storageKey = params.get("storageKey") || undefined
+      const inlineUrl = params.get("inlineUrl") === "1"
+      const [renderTick, setRenderTick] = React.useState(0)
       const wsUrl = (window.location.protocol === "https:" ? "wss://" : "ws://") + window.location.host + "/ws/" + room
-      const editor = useFugueTextarea({ url: wsUrl, storageKey })
+      const editor = useFugueTextarea({
+        url: inlineUrl ? () => wsUrl : wsUrl,
+        storageKey,
+      })
 
       // Expose tiny test control handles on window for offline/online simulation
       window.__fugue = {
@@ -88,13 +93,14 @@ async function bundleReactHarness() {
         getStatus: () => editor.status,
         getText: () => editor.client.getText(),
         hasUnsyncedOps: () => editor.client.hasUnsyncedOps(),
+        forceRerender: () => setRenderTick((t) => t + 1),
         undo: editor.undo,
         redo: editor.redo,
       }
 
       return React.createElement(
         "div",
-        null,
+        { "data-tick": renderTick },
         React.createElement("div", { id: "status" }, editor.status),
         React.createElement("textarea", {
           id: "editor",
@@ -105,7 +111,11 @@ async function bundleReactHarness() {
       )
     }
 
-    createRoot(document.getElementById("root")).render(React.createElement(Harness))
+    const strict = new URLSearchParams(window.location.search).get("strict") === "1"
+    const app = strict
+      ? React.createElement(React.StrictMode, null, React.createElement(Harness))
+      : React.createElement(Harness)
+    createRoot(document.getElementById("root")).render(app)
   `
 
   const res = await build({
@@ -135,6 +145,7 @@ function createTestServer(bundleJs) {
       state = {
         room: new SyncRoom({ maxNodes: 50_000, maxOpsPerMessage: 2_000 }),
         sockets: new Map(),
+        connectCount: 0,
         suppressNextAck: false,
         failNextSave: false,
       }
@@ -163,6 +174,7 @@ function createTestServer(bundleJs) {
     wss.handleUpgrade(req, socket, head, (ws) => {
       const state = getRoomState(roomName)
       const sid = `s${++sessionSeq}`
+      state.connectCount += 1
       state.room.connect(sid)
       state.sockets.set(sid, ws)
 
@@ -175,8 +187,8 @@ function createTestServer(bundleJs) {
         }
         if (!parsed) return
         if (parsed.type === "hello") {
-          const h = state.room.handleHello(sid, parsed.syncState)
-          if (h.ok) ws.send(JSON.stringify(h.welcome))
+          const h = await state.room.handleHelloAsync(sid, parsed)
+          if (h.ok && ws.readyState === 1) ws.send(JSON.stringify(h.welcome))
           return
         }
         if (parsed.type === "ops") {
@@ -565,7 +577,92 @@ try {
     console.log('ok   [Chromium] Test 6: Vanilla /browser (`bindTextarea` + `WebSocketSyncDriver`, zero React) -> "vanilla works!"')
   }
 
-  console.log("\nok   all 6 real-Chromium Playwright browser integration tests passed!")
+  // ── Test 7: React <StrictMode> offline draft reload x10 in real Chromium (Bug #4!) ──
+  {
+    const roomName = "strict-mode-draft"
+    const storageKey = "fugue-test-strict"
+    const ctx = await browser.newContext()
+    const page = await ctx.newPage()
+
+    for (let i = 0; i < 10; i++) {
+      const draft = `strict-draft-${i}`
+      await page.goto(`${baseUrl}/?room=${roomName}-${i}&storageKey=${storageKey}-${i}&strict=1`)
+      await waitForConnected(page)
+      await page.evaluate(() => window.__fugue.goOffline())
+      await page.locator("#editor").focus()
+      await page.keyboard.type(draft)
+      await waitForValue(page, draft)
+
+      // Reload under React <StrictMode> (double mount+cleanup+mount!)
+      await page.reload()
+      await waitForConnected(page)
+      await waitForValue(page, draft, 5000)
+      assert.equal(srv.getRoomState(`${roomName}-${i}`).room.getText(), draft)
+    }
+    await ctx.close()
+    console.log("ok   [Chromium] Test 7: React <StrictMode> offline draft reload (10/10 runs) -> 0 drafts dropped!")
+  }
+
+  // ── Test 8: Inline `url={() => ...}` in React <StrictMode> -> zero reconnect loop! ──
+  {
+    const roomName = "inline-url-stability"
+    const roomState = srv.getRoomState(roomName)
+    const ctx = await browser.newContext()
+    const page = await ctx.newPage()
+
+    await page.goto(`${baseUrl}/?room=${roomName}&inlineUrl=1&strict=1`)
+    await waitForConnected(page)
+    const connectsAfterMount = roomState.connectCount
+    // Trigger 10 parent re-renders passing a brand-new `() => wsUrl` closure each time
+    for (let i = 0; i < 10; i++) {
+      await page.evaluate(() => window.__fugue.forceRerender())
+      await new Promise((r) => setTimeout(r, 30))
+    }
+    await new Promise((r) => setTimeout(r, 300))
+    assert.equal(
+      roomState.connectCount,
+      connectsAfterMount,
+      `Inline url={() => ...} triggered reconnect loop (${connectsAfterMount} -> ${roomState.connectCount})`,
+    )
+    await ctx.close()
+    console.log(`ok   [Chromium] Test 8: Inline url={() => ...} under <StrictMode> -> 0 spurious reconnects!`)
+  }
+
+  // ── Test 9: Two ordinary Chromium tabs on shared localStorage never erase Tab A's offline draft (Bug #3!) ──
+  {
+    const roomName = "two-tabs-shared-ls"
+    const storageKey = "fugue-test-two-tabs"
+    const ctx = await browser.newContext()
+    const tabA = await ctx.newPage()
+
+    await tabA.goto(`${baseUrl}/?room=${roomName}&storageKey=${storageKey}&strict=1`)
+    await waitForConnected(tabA)
+    await tabA.evaluate(() => window.__fugue.goOffline())
+    await tabA.locator("#editor").focus()
+    await tabA.keyboard.type("offline draft from A")
+    await waitForValue(tabA, "offline draft from A")
+
+    // Tab B opens the same note while Tab A is offline and still open
+    const tabB = await ctx.newPage()
+    await tabB.goto(`${baseUrl}/?room=${roomName}&storageKey=${storageKey}&strict=1`)
+    await waitForConnected(tabB)
+    await waitForValue(tabB, "")
+
+    // Both tabs close without Tab A ever syncing!
+    await tabA.close()
+    await tabB.close()
+
+    // Tab C later opens the note -> MUST recover Tab A's per-tab offline draft!
+    const tabC = await ctx.newPage()
+    await tabC.goto(`${baseUrl}/?room=${roomName}&storageKey=${storageKey}&strict=1`)
+    await waitForConnected(tabC)
+    await waitForValue(tabC, "offline draft from A", 5000)
+    assert.equal(srv.getRoomState(roomName).room.getText(), "offline draft from A")
+    await ctx.close()
+    console.log('ok   [Chromium] Test 9: Two tabs sharing localStorage -> Tab A offline draft preserved on reopen!')
+  }
+
+  console.log("\nok   all 9 real-Chromium Playwright browser integration tests passed!")
 } finally {
   await browser.close()
   await srv.stop()

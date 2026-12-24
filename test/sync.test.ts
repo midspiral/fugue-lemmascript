@@ -30,7 +30,7 @@ function connectClient(room: SyncRoom, sessionId: string, client: SyncClient) {
   room.connect(sessionId)
   const hello = client.createHelloMessage()
   assert.notEqual(parseClientMessage(hello), null)
-  const hRes = room.handleHello(sessionId, hello.syncState)
+  const hRes = room.handleHello(sessionId, hello)
   if (!hRes.ok) throw new Error(hRes.reason)
   assert.notEqual(parseServerMessage(hRes.welcome), null)
   return client.onWelcome(hRes.welcome)
@@ -254,10 +254,14 @@ test("Transactional handleOpsAsync save failure preserves room integrity and rec
   assert.equal(room.getText(), "first second")
   assert.equal(bob.getText(), "first second")
 
-  // Rehydrate brand-new SyncRoom from persisted batch rows after restart -> nextReplicaId strictly monotonic!
+  // Rehydrate brand-new SyncRoom from persisted batch rows after restart -> fresh disjoint epoch!
   const restarted = SyncRoom.fromOpBatches(persistedBatches)
   assert.equal(restarted.getText(), "first second")
-  assert.ok(restarted.getNextReplicaId() > (alice.getAssignedReplicaId() ?? 0))
+  assert.notEqual(restarted.getNextReplicaId(), alice.getAssignedReplicaId())
+  assert.notEqual(
+    Math.floor(restarted.getNextReplicaId() / 1_048_576),
+    Math.floor((alice.getAssignedReplicaId() ?? 0) / 1_048_576),
+  )
 })
 
 test("maxNodes cap returns copyable rejectedText while still allowing deletes, plus RBAC & chunked 4,500-char paste", () => {
@@ -414,5 +418,157 @@ test("400-run multi-step SyncClient undo/redo fuzzing across random disconnects 
     assert.equal(room.getText(), history[hPos])
     assert.equal(peer.getText(), history[hPos])
     assert.equal(FugueDoc.treesEqual(client.getDoc(), peer.getDoc()), true)
+  }
+})
+
+test("PR review regressions: reconnect during persistBatch, half-open late packet, room restart, and dropUnsyncedOps after welcome", async () => {
+  // 1a. Reconnect while first connection's persistBatch is still running -> handleHelloAsync waits -> NO doubling!
+  {
+    const room = new SyncRoom()
+    const a = new SyncClient()
+    room.connect("a1")
+    const h1 = await room.handleHelloAsync("a1", a.createHelloMessage())
+    if (!h1.ok) throw new Error(h1.reason)
+    a.onWelcome(h1.welcome)
+
+    const sent = a.insert(0, "hi").chunks[0]
+    let finishPersist!: () => void
+    const p = room.handleOpsAsync(
+      "a1",
+      sent,
+      () =>
+        new Promise<void>((r) => {
+          finishPersist = r
+        }),
+    )
+    await new Promise((r) => setTimeout(r, 0))
+
+    // Network drops during DB write; client reconnects while persistBatch is still in-flight
+    a.onDisconnect()
+    room.disconnect("a1")
+    room.connect("a2")
+    const h2Promise = room.handleHelloAsync("a2", a.createHelloMessage())
+
+    finishPersist()
+    const r1 = await p
+    assert.equal(r1.ok, true)
+    const h2 = await h2Promise
+    if (!h2.ok) throw new Error(h2.reason)
+
+    const w2 = a.onWelcome(h2.welcome)
+    assert.equal(w2.chunks.length, 0)
+    assert.equal(room.getText(), "hi")
+    assert.equal(a.getText(), "hi")
+  }
+
+  // 1b. Half-open old socket late packet arrives AFTER new hello -> fenced by previousReplicaId -> NO doubling!
+  {
+    const room = new SyncRoom()
+    const a = new SyncClient()
+    connectClient(room, "a1", a)
+    const sent = a.insert(0, "hi").chunks[0]
+    a.onDisconnect() // server still holds a1 half-open!
+
+    const w = connectClient(room, "a2", a)
+    const late = room.handleOps("a1", sent)
+    assert.equal(late.ok, false)
+    const fresh = room.handleOps("a2", w.chunks[0])
+    assert.equal(fresh.ok, true)
+    assert.equal(room.getText(), "hi")
+  }
+
+  // 2. Room restart with zero persisted ops -> random room epoch prevents replicaId reuse -> NO lost text!
+  {
+    const db: FugueOp[][] = []
+    let room = new SyncRoom()
+    const a = new SyncClient()
+    const b = new SyncClient()
+    const ra = room.connect("a").replicaId
+    const ha = room.handleHello("a", a.createHelloMessage())
+    assert.equal(ha.ok, true)
+    if (ha.ok) a.onWelcome(ha.welcome)
+
+    const sent = a.insert(0, "alice").chunks[0]
+    const failed = await room.handleOpsAsync("a", sent, () => {
+      throw new Error("db down")
+    })
+    assert.equal(failed.ok, false)
+    a.onDisconnect()
+
+    // Restart from empty db (without explicit initialReplicaId)
+    room = SyncRoom.fromOpBatches(db)
+    const rb = room.connect("b").replicaId
+    assert.notEqual(ra, rb)
+    const hb = room.handleHello("b", b.createHelloMessage())
+    assert.equal(hb.ok, true)
+    if (hb.ok) b.onWelcome(hb.welcome)
+    const sb = b.insert(0, "bob!!").chunks[0]
+    const rr = room.handleOps("b", sb)
+    assert.equal(rr.ok, true)
+    if (rr.ok) b.onAck(rr.ack.keys)
+
+    const w = connectClient(room, "a2", a)
+    deliverChunks(room, "a2", a, w.chunks, [{ id: "b", client: b }])
+    assert.equal(room.getText(), a.getText())
+    assert.equal(room.getText(), b.getText())
+    assert.ok(room.getText() === "bob!!alice" || room.getText() === "alicebob!!")
+    assert.equal(a.hasUnsyncedOps(), false)
+    assert.equal(a.getCommittedDoc().pendingCount, 0)
+  }
+
+  // 2b. Deterministic persisted nextReplicaId via connectAsync + fromOpBatches({ initialReplicaId })
+  {
+    let persistedNext = 2
+    let room = new SyncRoom({ initialReplicaId: persistedNext })
+    const { replicaId: r1 } = await room.connectAsync("a", (n) => {
+      persistedNext = n
+    })
+    assert.equal(r1, 2)
+    assert.equal(persistedNext, 3)
+    room = SyncRoom.fromOpBatches([], { initialReplicaId: persistedNext })
+    const { replicaId: r2 } = await room.connectAsync("b", (n) => {
+      persistedNext = n
+    })
+    assert.equal(r2, 3)
+    assert.equal(persistedNext, 4)
+  }
+
+  // 4. Calling dropUnsyncedOps() after welcome preserves counter floor -> next edit never collides!
+  {
+    const room = new SyncRoom()
+    const a = new SyncClient()
+    connectClient(room, "a", a)
+    const s1 = a.insert(0, "x").chunks[0]
+    a.dropUnsyncedOps()
+    const s2 = a.insert(0, "y").chunks[0]
+    assert.equal(s1[0].tag, "insert")
+    assert.equal(s2[0].tag, "insert")
+    if (s1[0].tag === "insert" && s2[0].tag === "insert") {
+      assert.equal(s2[0].id.counter, s1[0].id.counter + 1)
+    }
+    assert.equal(room.handleOps("a", s1).ok, true)
+    assert.equal(room.handleOps("a", s2).ok, true)
+  }
+
+  // 5. Large 10,000-char load & empty re-welcome performance + exact tree parity
+  {
+    const room = new SyncRoom({ maxNodes: 50_000, maxOpsPerMessage: 50_000 })
+    const a = new SyncClient()
+    connectClient(room, "a", a)
+    const ops = a.insert(0, "x".repeat(10_000)).opsToSend
+    const res = room.handleOps("a", ops)
+    assert.equal(res.ok, true)
+    const b = new SyncClient()
+    const t0 = performance.now()
+    connectClient(room, "b", b)
+    const dtWelcome = performance.now() - t0
+    const raw = b.save()
+    const t1 = performance.now()
+    const c = SyncClient.load(raw)
+    const dtLoad = performance.now() - t1
+    assert.equal(c.getText().length, 10_000)
+    assert.equal(FugueDoc.treesEqual(b.getDoc(), c.getDoc()), true)
+    assert.ok(dtWelcome < 500, `10k welcome took ${dtWelcome.toFixed(1)}ms`)
+    assert.ok(dtLoad < 500, `10k load took ${dtLoad.toFixed(1)}ms`)
   }
 })

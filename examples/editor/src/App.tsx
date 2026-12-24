@@ -269,7 +269,7 @@ export default function App() {
       <header className="hero">
         <div>
           <div className="eyebrow">
-            LemmaScript · Dafny (11,865 VCs, 0 axioms) · Quint MBT (1,740 steps)
+            LemmaScript · Dafny (17,215 VCs, 0 axioms) · TLC (5.2M states) · Quint MBT
           </div>
           <h1>fugue-lemmascript</h1>
           <p className="subtitle">

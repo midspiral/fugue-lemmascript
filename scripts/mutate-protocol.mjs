@@ -2,8 +2,8 @@
  * Negative-Control Mutation Suite for `specs/sync_protocol.qnt`.
  *
  * Proves that NONE of our exhaustive TLC invariants in `ProtocolSafetyInv` are
- * vacuous: injects 5 real historical protocol bugs from Chorus & Cocount into
- * temporary copies of `specs/sync_protocol.qnt` and verifies that TLC finds a
+ * vacuous: injects 8 real historical protocol bugs from Chorus, Cocount, and PR review
+ * into temporary copies of `specs/sync_protocol.qnt` and verifies that TLC finds a
  * genuine counterexample for EVERY SINGLE MUTANT!
  */
 
@@ -22,7 +22,7 @@ const MUTANTS = [
     expectedInvariant: "UniqueActiveReplicasInv / PairwiseCompatibleInv",
     target: '      // NEVER restore replicaId from storage!\n      clientReplica\' = clientReplica.set("c", 0),',
     replacement:
-      '      // MUTANT M1: restore original tab replicaId from sessionStorage!\n      clientReplica\' = clientReplica.set("c", clientReplica.get("b")),',
+      '      // MUTANT M1: restore original tab replicaId from storage!\n      clientReplica\' = clientReplica.set("c", clientReplica.get("b")),',
   },
   {
     name: "M2: Connected edits skip unsyncedOps -> lost on silent drop (Chorus Bug #2)",
@@ -55,6 +55,28 @@ const MUTANTS = [
       '        clientConnected\' = clientConnected.set(c, false),\n        clientReplica\' = clientReplica.set(c, 0),\n        clientCounter\' = clientCounter.set(c, 0),',
     replacement:
       '        // MUTANT M5: stay connected with same replicaId & counter 0 after rejection!\n        clientConnected\' = clientConnected,\n        clientReplica\' = clientReplica,\n        clientCounter\' = clientCounter.set(c, 0),',
+  },
+  {
+    name: "M6a: handleHello skips write queue while persistBatch is in-flight (Review Bug #1a)",
+    expectedInvariant: "NoDoubledIntentsOnServerInv",
+    target: '    // Queued behind any active `persistBatch` write!\n    persistingOps.length() == 0,',
+    replacement: '    // MUTANT M6a: hello does NOT wait for active persistBatch!\n    true,',
+  },
+  {
+    name: "M6b: handleHello does not fence previousReplicaId on half-open socket (Review Bug #1b)",
+    expectedInvariant: "NoDoubledIntentsOnServerInv",
+    target:
+      '      // Fence `prevRep` so half-open old socket packets can NEVER be accepted after welcome!\n      activeServerReplicas\' = activeServerReplicas.exclude(Set(prevRep)).union(Set(rid)),',
+    replacement:
+      '      // MUTANT M6b: leave previous socket replica active in server!\n      activeServerReplicas\' = activeServerReplicas.union(Set(rid)),',
+  },
+  {
+    name: "M7: Room restart resets nextReplicaId from persisted ops only (Review Bug #2)",
+    expectedInvariant: "PairwiseCompatibleInv / NoLostLiveEditsInv",
+    target:
+      '      // Persisted `nextReplicaId` (or fresh room epoch) NEVER recycles previously issued IDs!\n      nextReplicaId\' = nextReplicaId,',
+    replacement:
+      '      // MUTANT M7: fromOpBatches resets nextReplicaId to maxSeenInServerOps + 1!\n      nextReplicaId\' = maxReplicaIn(serverOps) + 1,',
   },
 ]
 
@@ -89,7 +111,6 @@ try {
       )
     } catch (err) {
       output = `${err.stdout ?? ""}\n${err.stderr ?? ""}`
-      // Must be a genuine invariant violation (not a parse/type error!)
       if (
         output.includes("Invariant") &&
         (output.includes("violated") || output.includes("violation"))

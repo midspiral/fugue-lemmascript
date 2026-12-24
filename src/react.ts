@@ -117,6 +117,13 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
   const onRejectedRef = useRef(onRejected)
   onRejectedRef.current = onRejected
 
+  const urlRef = useRef(url)
+  urlRef.current = url
+  const createSocketRef = useRef(createSocket)
+  createSocketRef.current = createSocket
+  // Stable effect key so passing an inline `url={() => ...}` never triggers reconnect loops!
+  const urlKey = typeof url === "string" ? url : url ? "__fn__" : null
+
   const persistenceRef = useRef<StorageSyncPersistence | null>(null)
   const clientRef = useRef<SyncClient | null>(null)
   const initKeyRef = useRef<string | undefined>(undefined)
@@ -126,7 +133,23 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
     const storageObj = storageKey ? resolveStorage(storageOpt) : null
     const persistence = storageKey ? new StorageSyncPersistence(storageObj, storageKey) : null
     persistenceRef.current = persistence
-    clientRef.current = persistence?.load() ?? new SyncClient()
+    let preferredTabId: string | undefined
+    if (storageKey && typeof window !== "undefined") {
+      try {
+        preferredTabId = window.sessionStorage.getItem(`${storageKey}:tabId`) ?? undefined
+      } catch {
+        preferredTabId = undefined
+      }
+    }
+    const loaded = persistence?.load({ preferredTabId }) ?? new SyncClient()
+    if (storageKey && typeof window !== "undefined") {
+      try {
+        window.sessionStorage.setItem(`${storageKey}:tabId`, loaded.getOwnerTabId())
+      } catch {
+        // ignore sessionStorage errors
+      }
+    }
+    clientRef.current = loaded
   }
 
   const client = clientRef.current
@@ -253,10 +276,19 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
           return
         }
         if (lockRes.isDuplicateLiveTab) {
-          // Live original tab owns these unsynced ops -> drop duplicate draft & mint fresh tab ID!
+          // Another live browser tab holds this ownerTabId's Web Lock!
+          // Drop duplicate unsynced ops locally and switch to a brand-new per-tab ownerTabId
+          // WITHOUT touching or erasing the original tab's per-tab draft key!
           curClient.dropUnsyncedOps()
           const freshTabId = new SyncClient().getOwnerTabId()
           curClient.setOwnerTabId(freshTabId)
+          if (typeof window !== "undefined") {
+            try {
+              window.sessionStorage.setItem(`${storageKey}:tabId`, freshTabId)
+            } catch {
+              // ignore
+            }
+          }
           persistence?.save(curClient)
           setDisplayValue(curClient.getText())
           setMetaTick((t) => t + 1)
@@ -271,15 +303,20 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
         }
       }
 
-      if (cancelled || !url) {
-        if (!url) setStatus("offline")
+      if (cancelled || !urlKey) {
+        if (!urlKey) setStatus("offline")
         return
       }
 
       const driver = new WebSocketSyncDriver(curClient, {
-        url,
+        url: () => {
+          const cur = urlRef.current
+          return typeof cur === "function" ? cur() : (cur ?? "")
+        },
         chunkSize,
-        createSocket,
+        createSocket: createSocketRef.current
+          ? (u) => createSocketRef.current!(u)
+          : undefined,
         persistence,
         onStatusChange: (next) => setStatus(next),
         onWelcomeMessage: (msg) => {
@@ -326,7 +363,7 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
       driverRef.current = null
       releaseLock()
     }
-  }, [url, storageKey, lockPrefix, chunkSize, createSocket, applyWelcomeNow, applyRemoteOpsNow])
+  }, [urlKey, storageKey, lockPrefix, chunkSize, applyWelcomeNow, applyRemoteOpsNow])
 
   const onChange = useCallback(
     (e: ChangeEvent<HTMLTextAreaElement>) => {

@@ -17,14 +17,14 @@ We built `fugue-lemmascript` specifically to avoid the "textbook toy" trap:
 The single biggest leverage decision was storing the verified tree in [`src/fugue.ts`](src/fugue.ts) as a **canonical `idLess`-sorted `FugueNode[]`** with numeric `(replica, counter)` IDs (matching Yjs's numeric `clientID`):
 
 - **Why it paid off in Dafny:** Because every node occupies a unique canonical slot determined solely by `(replica, counter)`, **Idempotence** (`ApplyOpIdempotent`), **Commutativity** (`ApplyOpCommutative`), and **Strong Eventual Consistency** (`StrongEventualConsistency`) reduce to **literal sequence equality** (`applyOp(applyOp(doc, a), b) == applyOp(applyOp(doc, b), a)`) rather than painful set/permutation equivalence up to tree isomorphism. And because `collectSideChildren` scans the already-sorted array in index order, sibling traversal is deterministically ID-sorted without a separate sort pass.
-- **The honest performance trade-off:** Keeping `src/fugue.ts` as an immutable character-level array (`FugueNode[]`) gave us **11,865 Dafny VCs, 0 errors, 0 axioms**, with our initial recursive reference traversal taking ~1.5s for a 1,000-character sync (and blowing the JS stack at ~4,000 nodes). Adding Dafny-verified iterative child-indexed traversal (`buildChildIndex` + `traverseTreeWithIndex`, proved bit-for-bit equal to `traverseTree`) brought 1,000-character collaborative sync down to **~3.5 ms** and made 20,000+ character documents stack-safe. Real Yjs/Loro throughput on 100k-character monolithic documents still requires run-length span compaction (RLE) as a Phase 2 refinement proved equivalent to `src/fugue.ts`.
+- **The honest performance trade-off:** Keeping `src/fugue.ts` as an immutable character-level array (`FugueNode[]`) gave us **17,215 Dafny VCs, 0 errors, 0 axioms** (every VC verified under a 15M resource-unit cap), with our initial recursive reference traversal taking ~1.5s for a 1,000-character sync (and blowing the JS stack at ~4,000 nodes). Adding Dafny-verified iterative child-indexed traversal (`buildChildIndex` + `traverseTreeWithIndex`, proved bit-for-bit equal to `traverseTree`) plus Map-indexed batch fast paths (`> 32` ops, differentially verified) brought 1,000-character collaborative sync down to **~3 ms** and 20,000-character room loads / reconnects to **9–24 ms** (stack-safe to 40,000+ nodes). Real Yjs/Loro throughput on 100k-character monolithic documents still requires run-length span compaction (RLE) as a Phase 2 refinement proved equivalent to `src/fugue.ts`.
 
 ---
 
 ## 3. What Each Verification Layer Actually Caught (and Missed)
 
 ### Layer 1 — LemmaScript → Dafny ([`src/fugue.ts`](src/fugue.ts), [`src/fugue.dfy`](src/fugue.dfy), [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy))
-**Verified:** **11,865 VCs, 0 errors, 0 warnings, 0 axioms** (~120s).
+**Verified:** **17,215 VCs, 0 errors, 0 warnings, 0 axioms** (every VC < 15M RU; ~4 min wall-clock).
 
 - **What it genuinely guaranteed (unbounded across all replicas & document sizes):**
   1. **Tree validity & acyclicity preservation** across `integrateInsert` and `integrateDelete` (guaranteeing DFS traversal terminates).
@@ -72,8 +72,10 @@ Every single unit test passed under in-order sync! Then the 3-replica chaos fuzz
 | Verified iterative runtime (`buildChildIndex`, `traverseTreeWithIndex`, `visibleOrderFast`, `renderFromOrderFast`, `planInsertFast`, `resolveAnchorFast`, `canApplyOpFast`, `applyOpFast`, `findIdIndex`) | **Proved equal to recursive spec (unbounded)** | `src/fugue.ts`, `src/fugue.dfy` |
 | Unconditional `createAnchor` ↔ `resolveAnchor` round-trip (both biases) | **Proved (unbounded)** | `src/fugue.ts`, `proofs/fugue_laws.dfy` |
 | Undo/Redo stale-ID elimination (`remapUndoStack`) | **Proved (unbounded) + Real-API MBT + 20k-char test** | `src/fugue.ts`, `proofs/fugue_laws.dfy`, `test/mbt.mjs` |
-| Strong List Specification (`InsertPreservesRelativeOrder`, `PlanInsertExactPlacement`, `RenderAfterDelete`) & Backward-Prepending (`PlanInsertBeforeFreshNode`) | **Proved (unbounded)** | `proofs/fugue_laws.dfy` |
-| Dotted Version Vector `exportDelta` & multi-char batch splicing (`len > 1`) | **Tested + Real-API MBT (1,740 steps)** | `src/doc.ts`, `test/fugue.test.ts`, `test/mbt.mjs` |
+| Complete Strong List Specification (`ReplicasAgreeOnListOrder`, `TraceContents`, `InsertPreservesRelativeOrder`, `PlanInsertExactPlacement`, `RenderAfterDelete`) & Backward-Prepending (`PlanInsertBeforeFreshNode`) | **Proved (unbounded)** | `proofs/fugue_laws.dfy` |
+| End-to-End DVV Delta Convergence (`DvvExactMembership`, `ExportDeltaSoundAndComplete`, `ExportDeltaConverges`) | **Proved (unbounded)** | `src/fugue.dfy`, `proofs/fugue_laws.dfy` |
+| Sync protocol (`SyncClient` ↔ `SyncRoom`, queued `handleHelloAsync`, `previousReplicaId` fencing, room restarts) | **Exhaustive TLC (5,225,550 states, 8/8 mutants) + 400-trace MBT (8,154 steps)** | `specs/sync_protocol.qnt`, `scripts/mutate-protocol.mjs`, `test/sync_mbt.mjs` |
+| Browser & React editor (`<StrictMode>`, per-tab `StorageSyncPersistence` v4, IME, Web Locks, 1011 backoff) | **9 real headless Chromium Playwright tests** | `src/browser.ts`, `src/react.ts`, `test/browser.spec.mjs` |
 | FugueMax reverse-`rightOrigin` right-sibling sort | **Out of v1 scope** | — |
 | RLE span compaction + indexed tree cache (100k+ chars) | **Planned Phase 2** | — |
 

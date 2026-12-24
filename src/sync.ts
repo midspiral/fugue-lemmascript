@@ -2,7 +2,7 @@
  * Transport-agnostic collaborative sync controller (`SyncClient`) and
  * authoritative room state machine (`SyncRoom`) for `fugue-lemmascript`.
  *
- * Built directly on the Dafny-verified core (`src/fugue.ts`, 11,865 VCs, 0 axioms):
+ * Built directly on the Dafny-verified core (`src/fugue.ts`, 17,215 VCs, 0 errors, 0 axioms):
  *   - `applyOpBatchChecked` (atomic causal batch validation, zero orphan buffering)
  *   - `remapUnsyncedOps` (op-level remapping onto fresh server-assigned replica IDs,
  *     structurally enforcing Fugue's `PairwiseCompatible` assumption)
@@ -16,10 +16,12 @@
 import {
   applyOpBatchChecked,
   binaryFindNode,
+  idEq,
   isOpKnownInDvvFast,
   remapUnsyncedOps,
   type CursorAnchor,
   type FugueId,
+  type FugueNode,
   type FugueOp,
   type VerifiedSyncState,
 } from "./fugue.js"
@@ -37,8 +39,28 @@ export const PROVISIONAL_REPLICA_ID = 999_999_999
 /** Default chunk size for outbound op messages (prevents frame / batch-size rejections). */
 export const DEFAULT_OPS_CHUNK_SIZE = 1_000
 
+const EPOCH_STRIDE = 1_048_576 // 2^20 connections per room boot (< 2^52 with 32-bit random epoch)
+
+function randomEpoch(exclude?: ReadonlySet<number>): number {
+  const buf = new Uint32Array(1)
+  for (let tries = 0; tries < 64; tries++) {
+    let e: number
+    if (
+      typeof globalThis.crypto !== "undefined" &&
+      typeof globalThis.crypto.getRandomValues === "function"
+    ) {
+      globalThis.crypto.getRandomValues(buf)
+      e = buf[0] || 1
+    } else {
+      e = Math.floor(Math.random() * 0xffff_fffe) + 1
+    }
+    if (!exclude || !exclude.has(e)) return e
+  }
+  return (Date.now() % 0xffff_fffe) + 1
+}
+
 export type SyncClientMessage =
-  | { type: "hello"; syncState: SyncState }
+  | { type: "hello"; syncState: SyncState; previousReplicaId?: number }
   | { type: "ops"; ops: FugueOp[] }
 
 export type SyncServerMessage =
@@ -116,7 +138,22 @@ export function parseClientMessage(
   if (raw.type === "hello") {
     const syncState = parseSyncState(raw.syncState)
     if (!syncState) return null
-    return { type: "hello", syncState }
+    let previousReplicaId: number | undefined
+    if (raw.previousReplicaId !== undefined) {
+      if (
+        typeof raw.previousReplicaId !== "number" ||
+        !Number.isInteger(raw.previousReplicaId) ||
+        raw.previousReplicaId <= 0 ||
+        raw.previousReplicaId > Number.MAX_SAFE_INTEGER ||
+        raw.previousReplicaId === PROVISIONAL_REPLICA_ID
+      ) {
+        return null
+      }
+      previousReplicaId = raw.previousReplicaId
+    }
+    return previousReplicaId !== undefined
+      ? { type: "hello", syncState, previousReplicaId }
+      : { type: "hello", syncState }
   }
   if (raw.type === "ops") {
     const ops = parseFugueOps(raw.ops, {
@@ -281,6 +318,7 @@ export class SyncClient {
   private committedDoc: FugueDoc
   private ownerTabId: string
   private assignedReplicaId: number | null = null
+  private lastAssignedReplicaId: number | null = null
   private unsyncedOps: FugueOp[] = []
   private undoStack: ClientUndoEntry[] = []
   private redoStack: ClientUndoEntry[] = []
@@ -299,10 +337,7 @@ export class SyncClient {
     if (committedOps.length > 0) {
       this.committedDoc.applyRemoteOps(committedOps)
     }
-    this.doc = new FugueDoc(PROVISIONAL_REPLICA_ID)
-    if (committedOps.length > 0) {
-      this.doc.applyRemoteOps(committedOps)
-    }
+    this.doc = FugueDoc.cloneWithReplica(this.committedDoc, PROVISIONAL_REPLICA_ID)
     if (unsyncedOps.length > 0) {
       this.doc.applyRemoteOps(unsyncedOps)
       this.unsyncedOps = unsyncedOps.slice()
@@ -402,24 +437,38 @@ export class SyncClient {
     return this.committedDoc.getSyncState()
   }
 
-  /** Build the outbound `hello` handshake message for a fresh transport connection. */
+  /**
+   * Build the outbound `hello` handshake message for a fresh transport connection.
+   * Includes `previousReplicaId` on reconnect so `SyncRoom` can immediately fence
+   * any half-open old socket and prevent late packets from doubling text.
+   */
   createHelloMessage(): Extract<SyncClientMessage, { type: "hello" }> {
-    return { type: "hello", syncState: this.getSyncStateForHandshake() }
+    const msg: Extract<SyncClientMessage, { type: "hello" }> = {
+      type: "hello",
+      syncState: this.getSyncStateForHandshake(),
+    }
+    if (this.lastAssignedReplicaId !== null) {
+      msg.previousReplicaId = this.lastAssignedReplicaId
+    }
+    return msg
   }
 
   /**
-   * Drop restored unacknowledged ops (used when a live duplicated tab detects via
-   * Web Locks that the original tab still owns and will sync those unsynced ops).
+   * Drop restored or local unacknowledged ops (used when a live duplicated tab detects
+   * via Web Locks that the original tab still owns those unsynced ops).
+   * Preserves the monotonic counter floor when already welded to an `assignedReplicaId`
+   * so calling `dropUnsyncedOps()` after `welcome` NEVER reuses a `(replica, counter)` ID!
    */
   dropUnsyncedOps(): void {
     if (this.unsyncedOps.length === 0) return
+    const prevCounter = this.doc.getCounter()
     this.unsyncedOps = []
     this.undoStack = []
     this.redoStack = []
-    const committedLog = this.committedDoc.getOpLog()
-    this.doc = new FugueDoc(this.assignedReplicaId ?? PROVISIONAL_REPLICA_ID)
-    if (committedLog.length > 0) {
-      this.doc.applyRemoteOps(committedLog)
+    const replicaId = this.assignedReplicaId ?? PROVISIONAL_REPLICA_ID
+    this.doc = FugueDoc.cloneWithReplica(this.committedDoc, replicaId)
+    if (this.assignedReplicaId !== null) {
+      this.doc.setMinCounter(prevCounter)
     }
     this.notify()
   }
@@ -719,11 +768,8 @@ export class SyncClient {
       this.committedDoc.applyDelta(msg.delta)
     }
 
-    const committedLog = this.committedDoc.getOpLog()
-    const fresh = new FugueDoc(msg.replicaId)
-    if (committedLog.length > 0) {
-      fresh.applyRemoteOps(committedLog)
-    }
+    // Fast O(N) tree clone avoids O(N^2) op-log replay on 20k-char reconnects!
+    const fresh = FugueDoc.cloneWithReplica(this.committedDoc, msg.replicaId)
 
     const { ops: remapped, idMap } = remapUnsyncedWithMap(stillUnsynced, msg.replicaId)
     if (remapped.length > 0) {
@@ -732,6 +778,7 @@ export class SyncClient {
 
     this.doc = fresh
     this.assignedReplicaId = msg.replicaId
+    this.lastAssignedReplicaId = msg.replicaId
     this.unsyncedOps = remapped
     this.undoStack = remapUndoEntries(this.undoStack, idMap)
     this.redoStack = remapUndoEntries(this.redoStack, idMap)
@@ -781,14 +828,14 @@ export class SyncClient {
     this.undoStack = []
     this.redoStack = []
     this.assignedReplicaId = null
+    this.lastAssignedReplicaId = null
     this.connected = false
 
     this.committedDoc = new FugueDoc(1)
-    this.doc = new FugueDoc(PROVISIONAL_REPLICA_ID)
     if (msg.fullOps.length > 0) {
       this.committedDoc.applyRemoteOps(msg.fullOps)
-      this.doc.applyRemoteOps(msg.fullOps)
     }
+    this.doc = FugueDoc.cloneWithReplica(this.committedDoc, PROVISIONAL_REPLICA_ID)
 
     this.notify()
     return {
@@ -855,7 +902,13 @@ export class SyncClient {
 }
 
 export interface SyncRoomOptions<TMeta = unknown> {
-  /** First replica ID to issue on `connect()` (default: 2; strictly monotonic). */
+  /**
+   * Optional explicit starting replica ID (e.g. loaded from a persisted counter in
+   * Durable Objects / Postgres, or `2` for deterministic tests/MBT).
+   * When omitted, `SyncRoom` automatically allocates from a fresh cryptographically
+   * random 32-bit room epoch (`epoch * 2^20 + seq`) so room restarts NEVER recycle
+   * previously issued replica IDs even if no ops were persisted before the restart!
+   */
   initialReplicaId?: number
   /** Maximum total Fugue tree nodes including tombstones (default: 50_000). Deletes remain allowed at cap. */
   maxNodes?: number
@@ -865,6 +918,11 @@ export interface SyncRoomOptions<TMeta = unknown> {
   canWrite?: (sessionId: string, meta: TMeta | undefined) => boolean
   /** Allow legacy UTF-16 lone surrogate ops (default: false for live wire traffic). */
   allowLegacySurrogate?: boolean
+}
+
+export interface HandleHelloOptions {
+  /** Client's previous `replicaId` on reconnect; fenced immediately to reject half-open old sockets. */
+  previousReplicaId?: number
 }
 
 export type HandleHelloResult =
@@ -909,16 +967,29 @@ export type HandleOpsAsyncResult =
 export class SyncRoom<TMeta = unknown> {
   private doc: FugueDoc
   private nextReplicaId: number
+  private readonly epochMode: boolean
+  private usedEpochs = new Set<number>()
+  private epochRemaining = EPOCH_STRIDE - 1
   private readonly maxNodes: number
   private readonly maxOpsPerMessage: number
   private readonly canWrite?: (sessionId: string, meta: TMeta | undefined) => boolean
   private readonly allowLegacySurrogate: boolean
   private sessions = new Map<string, { replicaId: number; meta: TMeta | undefined }>()
+  private revokedReplicas = new Set<number>()
   private writeQueue: Promise<unknown> = Promise.resolve()
 
   constructor(options: SyncRoomOptions<TMeta> = {}) {
     this.doc = new FugueDoc(1)
-    this.nextReplicaId = Math.max(2, options.initialReplicaId ?? 2)
+    if (options.initialReplicaId !== undefined) {
+      this.epochMode = false
+      this.nextReplicaId = Math.max(2, options.initialReplicaId)
+    } else {
+      this.epochMode = true
+      const epoch = randomEpoch()
+      this.usedEpochs.add(epoch)
+      this.nextReplicaId = epoch * EPOCH_STRIDE + 1
+      this.epochRemaining = EPOCH_STRIDE - 1
+    }
     this.maxNodes = options.maxNodes ?? 50_000
     this.maxOpsPerMessage = options.maxOpsPerMessage ?? 2_000
     this.canWrite = options.canWrite
@@ -927,7 +998,11 @@ export class SyncRoom<TMeta = unknown> {
 
   /**
    * Rehydrate a `SyncRoom` from persisted op batches (e.g., SQLite / Postgres rows).
-   * Automatically advances `nextReplicaId` strictly past every replica ID seen in history.
+   *   - If `options.initialReplicaId` is provided (from a persisted `nextReplicaId` counter),
+   *     advances `nextReplicaId` strictly past every replica ID seen in history.
+   *   - If `options.initialReplicaId` is omitted, automatically picks a brand-new random
+   *     32-bit room epoch disjoint from all epochs in `batches` so restarts NEVER recycle
+   *     a previously issued replica ID (even when no ops were persisted before restart!).
    */
   static fromOpBatches<TMeta = unknown>(
     batches: Iterable<readonly FugueOp[]>,
@@ -935,21 +1010,31 @@ export class SyncRoom<TMeta = unknown> {
   ): SyncRoom<TMeta> {
     const room = new SyncRoom<TMeta>(options)
     let maxReplica = Math.max(1, (options.initialReplicaId ?? 2) - 1)
+    const seenEpochs = new Set<number>()
     const allOps: FugueOp[] = []
     for (const batch of batches) {
       for (const op of batch) {
         allOps.push(op)
-        if (op.tag === "insert" && op.id.replica > maxReplica) {
-          maxReplica = op.id.replica
+        if (op.tag === "insert") {
+          if (op.id.replica > maxReplica) maxReplica = op.id.replica
+          const ep = Math.floor(op.id.replica / EPOCH_STRIDE)
+          if (ep > 0) seenEpochs.add(ep)
         }
       }
     }
     if (allOps.length > 0) {
       room.doc.applyRemoteOps(allOps)
     }
-    room.nextReplicaId = Math.max(room.nextReplicaId, maxReplica + 1)
-    if (room.nextReplicaId === PROVISIONAL_REPLICA_ID) {
-      room.nextReplicaId += 1
+    if (options.initialReplicaId !== undefined) {
+      room.nextReplicaId = Math.max(room.nextReplicaId, maxReplica + 1)
+      if (room.nextReplicaId === PROVISIONAL_REPLICA_ID) {
+        room.nextReplicaId += 1
+      }
+    } else {
+      const freshEpoch = randomEpoch(seenEpochs)
+      room.usedEpochs = new Set([...seenEpochs, freshEpoch])
+      room.nextReplicaId = freshEpoch * EPOCH_STRIDE + 1
+      room.epochRemaining = EPOCH_STRIDE - 1
     }
     return room
   }
@@ -982,14 +1067,43 @@ export class SyncRoom<TMeta = unknown> {
     return Array.from(this.sessions.keys())
   }
 
-  /** Register a newly connected session and allocate a strictly fresh `replicaId`. */
-  connect(sessionId: string, meta?: TMeta): { replicaId: number } {
+  private allocateReplicaId(): number {
+    if (this.epochMode && this.epochRemaining <= 0) {
+      const nextEpoch = randomEpoch(this.usedEpochs)
+      this.usedEpochs.add(nextEpoch)
+      this.nextReplicaId = nextEpoch * EPOCH_STRIDE + 1
+      this.epochRemaining = EPOCH_STRIDE - 1
+    }
     let replicaId = this.nextReplicaId
     this.nextReplicaId += 1
+    if (this.epochMode) this.epochRemaining -= 1
     if (replicaId === PROVISIONAL_REPLICA_ID) {
       replicaId = this.nextReplicaId
       this.nextReplicaId += 1
+      if (this.epochMode) this.epochRemaining -= 1
     }
+    return replicaId
+  }
+
+  /** Register a newly connected session and allocate a strictly fresh `replicaId`. */
+  connect(sessionId: string, meta?: TMeta): { replicaId: number } {
+    const replicaId = this.allocateReplicaId()
+    this.sessions.set(sessionId, { replicaId, meta })
+    return { replicaId }
+  }
+
+  /**
+   * Transactional async `connect`: persists the updated `nextReplicaId` to durable
+   * storage BEFORE issuing `replicaId` to the client (for deterministic persisted
+   * counters in Durable Objects, SQLite, or Postgres).
+   */
+  async connectAsync(
+    sessionId: string,
+    persistNextReplicaId: (nextReplicaId: number) => Promise<void> | void,
+    meta?: TMeta,
+  ): Promise<{ replicaId: number }> {
+    const replicaId = this.allocateReplicaId()
+    await persistNextReplicaId(this.nextReplicaId)
     this.sessions.set(sessionId, { replicaId, meta })
     return { replicaId }
   }
@@ -1004,13 +1118,64 @@ export class SyncRoom<TMeta = unknown> {
 
   /** Disconnect a session (its `replicaId` is NEVER recycled). */
   disconnect(sessionId: string): void {
-    this.sessions.delete(sessionId)
+    const existing = this.sessions.get(sessionId)
+    if (existing) {
+      this.revokedReplicas.add(existing.replicaId)
+      this.sessions.delete(sessionId)
+    }
   }
 
-  /** Process an incoming `hello` handshake from `sessionId`. */
-  handleHello(sessionId: string, rawSyncState: unknown): HandleHelloResult {
+  /**
+   * Immediately fence a previous replica ID (disconnecting any half-open old socket
+   * holding it and rejecting all future or queued ops from that replica).
+   */
+  fenceReplica(replicaId: number): void {
+    if (!Number.isInteger(replicaId) || replicaId <= 0) return
+    this.revokedReplicas.add(replicaId)
+    for (const [sid, s] of this.sessions) {
+      if (s.replicaId === replicaId) {
+        this.sessions.delete(sid)
+      }
+    }
+  }
+
+  private extractHelloArgs(
+    rawSyncStateOrHello: unknown,
+    opts?: HandleHelloOptions,
+  ): { rawSyncState: unknown; previousReplicaId?: number } {
+    if (
+      isPlainRecord(rawSyncStateOrHello) &&
+      rawSyncStateOrHello.type === "hello" &&
+      "syncState" in rawSyncStateOrHello
+    ) {
+      const prev =
+        opts?.previousReplicaId ??
+        (typeof rawSyncStateOrHello.previousReplicaId === "number"
+          ? rawSyncStateOrHello.previousReplicaId
+          : undefined)
+      return { rawSyncState: rawSyncStateOrHello.syncState, previousReplicaId: prev }
+    }
+    return { rawSyncState: rawSyncStateOrHello, previousReplicaId: opts?.previousReplicaId }
+  }
+
+  /**
+   * Synchronously process an incoming `hello` handshake from `sessionId`.
+   * Accepts either `syncState` or a full `{ type: "hello", syncState, previousReplicaId }`
+   * message, and fences `previousReplicaId` immediately so half-open old sockets cannot
+   * double text. Servers using `handleOpsAsync` should use `handleHelloAsync` so `welcome`
+   * waits behind any in-flight `persistBatch` write.
+   */
+  handleHello(
+    sessionId: string,
+    rawSyncStateOrHello: unknown,
+    opts?: HandleHelloOptions,
+  ): HandleHelloResult {
+    const { rawSyncState, previousReplicaId } = this.extractHelloArgs(rawSyncStateOrHello, opts)
     const session = this.sessions.get(sessionId)
     if (!session) return { ok: false, reason: "unknown session" }
+    if (previousReplicaId !== undefined && previousReplicaId !== session.replicaId) {
+      this.fenceReplica(previousReplicaId)
+    }
     const syncState = parseSyncState(rawSyncState)
     if (!syncState) return { ok: false, reason: "invalid syncState" }
     const delta = this.doc.exportDelta(syncState)
@@ -1024,6 +1189,35 @@ export class SyncRoom<TMeta = unknown> {
         serverSyncState,
       },
     }
+  }
+
+  /**
+   * Queue-serialized async `hello` handshake for servers using `handleOpsAsync`.
+   *   1. Immediately fences `previousReplicaId` (shutting out any half-open old socket
+   *      and aborting not-yet-started queued writes from it).
+   *   2. Waits on `this.writeQueue` for any already-running `persistBatch` to finish
+   *      committing (or failing) BEFORE computing `welcome.delta` & `serverSyncState`,
+   *      so a reconnecting client NEVER misses an in-flight commit and doubles text!
+   */
+  handleHelloAsync(
+    sessionId: string,
+    rawSyncStateOrHello: unknown,
+    opts?: HandleHelloOptions,
+  ): Promise<HandleHelloResult> {
+    const { rawSyncState, previousReplicaId } = this.extractHelloArgs(rawSyncStateOrHello, opts)
+    const session = this.sessions.get(sessionId)
+    if (session && previousReplicaId !== undefined && previousReplicaId !== session.replicaId) {
+      this.fenceReplica(previousReplicaId)
+    }
+    const run = async (): Promise<HandleHelloResult> => {
+      return this.handleHello(sessionId, rawSyncState, { previousReplicaId })
+    }
+    const resultPromise = this.writeQueue.then(run, run)
+    this.writeQueue = resultPromise.then(
+      () => undefined,
+      () => undefined,
+    )
+    return resultPromise
   }
 
   private validateOpsForSession(
@@ -1042,7 +1236,9 @@ export class SyncRoom<TMeta = unknown> {
     })
 
     const session = this.sessions.get(sessionId)
-    if (!session) return reject("unknown session")
+    if (!session || this.revokedReplicas.has(session.replicaId)) {
+      return reject("unknown or fenced session")
+    }
     if (this.canWrite && !this.canWrite(sessionId, session.meta)) {
       return reject("write permission denied")
     }
@@ -1121,39 +1317,149 @@ export class SyncRoom<TMeta = unknown> {
       const validated = this.validateOpsForSession(sessionId, rawOps)
       if (!validated.ok) return validated
 
-      // Validate causally on the pure canonical tree via Dafny-verified `applyOpBatchChecked`
-      // WITHOUT mutating `this.doc` until `persistBatch` succeeds!
+      // Validate causally on the pure canonical tree WITHOUT mutating `this.doc`
+      // until `persistBatch` succeeds (fast O((N+M) log(N+M)) path for large batches).
       const treeBefore = this.doc.getTree()
-      const batchRes = applyOpBatchChecked(treeBefore, validated.ops)
-      if (!batchRes.ok) {
-        return {
-          ok: false,
-          rejected: {
-            type: "rejected",
-            reason: "non-causal or conflicting ops",
-            fullOps: this.doc.getOpLog(),
-          },
-        }
-      }
-
-      // Determine exact newly integrated ops (excluding already-present idempotent duplicates)
-      const newlyApplied: FugueOp[] = []
-      const seenKeys = new Set<string>()
-      const newlyInserted = new Set<string>()
-      for (const op of validated.ops) {
-        const k = fugueOpKey(op)
-        if (seenKeys.has(k)) continue
-        seenKeys.add(k)
-        if (op.tag === "insert") {
-          if (binaryFindNode(treeBefore, op.id) < 0) {
-            newlyInserted.add(idKey(op.id))
-            newlyApplied.push(op)
+      let newlyApplied: FugueOp[]
+      if (validated.ops.length <= 32) {
+        const batchRes = applyOpBatchChecked(treeBefore, validated.ops)
+        if (!batchRes.ok) {
+          return {
+            ok: false,
+            rejected: {
+              type: "rejected",
+              reason: "non-causal or conflicting ops",
+              fullOps: this.doc.getOpLog(),
+            },
           }
-        } else {
-          const tKey = idKey(op.target)
-          const idx = binaryFindNode(treeBefore, op.target)
-          if (newlyInserted.has(tKey) || (idx >= 0 && !treeBefore[idx].deleted)) {
-            newlyApplied.push(op)
+        }
+        newlyApplied = []
+        const seenKeys = new Set<string>()
+        const newlyInserted = new Set<string>()
+        for (const op of validated.ops) {
+          const k = fugueOpKey(op)
+          if (seenKeys.has(k)) continue
+          seenKeys.add(k)
+          if (op.tag === "insert") {
+            if (binaryFindNode(treeBefore, op.id) < 0) {
+              newlyInserted.add(idKey(op.id))
+              newlyApplied.push(op)
+            }
+          } else {
+            const tKey = idKey(op.target)
+            const idx = binaryFindNode(treeBefore, op.target)
+            if (newlyInserted.has(tKey) || (idx >= 0 && !treeBefore[idx].deleted)) {
+              newlyApplied.push(op)
+            }
+          }
+        }
+      } else {
+        const byId = new Map<string, FugueNode>()
+        for (let i = 0; i < treeBefore.length; i++) {
+          byId.set(idKey(treeBefore[i].id), treeBefore[i])
+        }
+        newlyApplied = []
+        const seenKeys = new Set<string>()
+        for (const op of validated.ops) {
+          if (op.tag === "insert") {
+            if (op.id.replica <= 0 || op.id.counter <= 0) {
+              return {
+                ok: false,
+                rejected: {
+                  type: "rejected",
+                  reason: "non-causal or conflicting ops",
+                  fullOps: this.doc.getOpLog(),
+                },
+              }
+            }
+            if (op.parent.replica === 0 && op.parent.counter === 0 && op.side === "left") {
+              return {
+                ok: false,
+                rejected: {
+                  type: "rejected",
+                  reason: "non-causal or conflicting ops",
+                  fullOps: this.doc.getOpLog(),
+                },
+              }
+            }
+            if (!byId.has(idKey(op.parent))) {
+              return {
+                ok: false,
+                rejected: {
+                  type: "rejected",
+                  reason: "non-causal or conflicting ops",
+                  fullOps: this.doc.getOpLog(),
+                },
+              }
+            }
+            const kId = idKey(op.id)
+            const existing = byId.get(kId)
+            if (existing) {
+              if (
+                !idEq(existing.parent, op.parent) ||
+                existing.side !== op.side ||
+                existing.value !== op.value
+              ) {
+                return {
+                  ok: false,
+                  rejected: {
+                    type: "rejected",
+                    reason: "non-causal or conflicting ops",
+                    fullOps: this.doc.getOpLog(),
+                  },
+                }
+              }
+            } else {
+              byId.set(kId, {
+                id: op.id,
+                parent: op.parent,
+                side: op.side,
+                value: op.value,
+                deleted: false,
+              })
+              const k = fugueOpKey(op)
+              if (!seenKeys.has(k)) {
+                seenKeys.add(k)
+                newlyApplied.push(op)
+              }
+            }
+          } else {
+            if (op.target.replica <= 0 || op.target.counter <= 0) {
+              return {
+                ok: false,
+                rejected: {
+                  type: "rejected",
+                  reason: "non-causal or conflicting ops",
+                  fullOps: this.doc.getOpLog(),
+                },
+              }
+            }
+            const kId = idKey(op.target)
+            const existing = byId.get(kId)
+            if (!existing) {
+              return {
+                ok: false,
+                rejected: {
+                  type: "rejected",
+                  reason: "non-causal or conflicting ops",
+                  fullOps: this.doc.getOpLog(),
+                },
+              }
+            }
+            if (!existing.deleted) {
+              byId.set(kId, {
+                id: existing.id,
+                parent: existing.parent,
+                side: existing.side,
+                value: existing.value,
+                deleted: true,
+              })
+              const k = fugueOpKey(op)
+              if (!seenKeys.has(k)) {
+                seenKeys.add(k)
+                newlyApplied.push(op)
+              }
+            }
           }
         }
       }

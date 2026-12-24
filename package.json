@@ -20,6 +20,7 @@
     "src/fugue.ts",
     "src/doc.ts",
     "src/validate.ts",
+    "src/sync.ts",
     "dist",
     "LICENSE",
     "README.md"
@@ -33,9 +34,12 @@
     "example:node": "tsx examples/node-sync.ts",
     "verify:core": "node scripts/verify.mjs dafny",
     "quint:check": "node scripts/verify.mjs quint-run",
-    "test": "tsx --test test/fugue.test.ts",
+    "quint:verify": "node scripts/verify.mjs quint-verify",
+    "test": "tsx --test test/fugue.test.ts test/sync.test.ts",
     "test:mbt": "node test/mbt.mjs",
-    "verify:all": "npm run build && npm run verify:core && npm run quint:check && npm test && npm run test:mbt && npm run example:node && npm run build:example"
+    "test:sync-mbt": "node test/sync_mbt.mjs",
+    "test:mutate": "node scripts/mutate-protocol.mjs",
+    "verify:all": "npm run build && npm run verify:core && npm run quint:check && npm run quint:verify && npm run test:mutate && npm test && npm run test:mbt && npm run test:sync-mbt && npm run example:node && npm run build:example"
   },
   "devDependencies": {
     "@informalsystems/quint": "latest",

@@ -34,7 +34,11 @@ export function resolveLsqCli() {
 
 export function envWithLocalBins(extra = {}) {
   const localBin = resolve("node_modules/.bin")
+  const brewJavaBin = "/opt/homebrew/opt/openjdk/bin"
+  const prefixes = []
+  if (existsSync(localBin)) prefixes.push(localBin)
+  if (existsSync(brewJavaBin)) prefixes.push(brewJavaBin)
   const curPath = process.env.PATH || ""
-  const nextPath = existsSync(localBin) ? `${localBin}${delimiter}${curPath}` : curPath
+  const nextPath = prefixes.length > 0 ? `${prefixes.join(delimiter)}${delimiter}${curPath}` : curPath
   return { ...process.env, PATH: nextPath, LEMMASCRIPT: resolveLsRoot(), ...extra }
 }

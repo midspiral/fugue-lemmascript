@@ -22,13 +22,12 @@ A zero-dependency, zero-WASM local-first collaborative text CRDT in pure TypeScr
 9. **Undo / Redo Stale-ID Hygiene & Exact Text Restoration (`remapUndoStack`, `RemapStackEliminatesStaleIds`, `UndoSingleInsertRestoresText`, `UndoSingleDeleteRestoresText`, `UndoTwoConsecutiveDeletesRestoresExactOrder`):** Proves stale-ID elimination on remapping AND exact text restoration for single insert undo, single delete undo, and consecutive double-delete undo (proving left-neighbor `"right"` anchors never scramble `"hi there"` → `"ih there"`).
 10. **Causal Batch Validation, Op-Level Remapping & Exact DVV Sync (`applyOpBatchChecked`, `ApplyOpBatchCheckedExact`, `remapUnsyncedOps`, `RemapOpsPairwiseCompatible`, `computeVerifiedSyncState`, `exportDeltaVerified`, `DvvExactMembership`, `ExportDeltaSoundAndComplete`):** Proves atomic causal-batch validation (rejecting orphan/conflicting batches without mutating the tree), op-level remapping onto distinct server-assigned replica IDs structurally discharging `PairwiseCompatible`, and exact sound-and-complete Dotted Version Vector delta sync.
 
-## Offline Sync, Real-API MBT & Bugs Caught (`specs/sync.qnt` + `test/mbt.mjs` + `test/fugue.test.ts`)
+## Offline Sync, Exhaustive TLC, Mutation Testing & Lossless MBT
 
-- **Quint Protocol & Public-API Spec ([`specs/sync.qnt`](specs/sync.qnt)):** Models 2 offline peers executing real `insert` (at any index `0..visLen`, covering both `"left"` and `"right"` Fugue attachments), `delete`, insert/delete `undo`, `redo`, out-of-order & duplicate delivery with causal buffering, and delta sync (2/2 scenarios, 1,000 simulated traces, 0 violations).
-- **`quint-connect` Real-API MBT ([`test/mbt.mjs`](test/mbt.mjs)):** Replays **60 traces / 1,740 verified steps** directly through `FugueDoc`'s real public methods (`insert`, `delete`, `undo`, `redo`, `applyRemoteOps`, `getSyncState`, `exportDelta`, `applyDelta`), checking exact node sets, tombstones, `pendingCount`, `canUndo`/`canRedo`, fast-vs-verified `renderText` parity, and bit-for-bit convergence.
-- **Real bugs caught & fixed:**
-  - *DVV gap bug (caught by 3-replica chaos fuzzing):* Naive `max(counter)` version vectors skipped out-of-order gaps; fixed with a true **Dotted Version Vector** (`vv` + `dots` + `deleted`).
-  - *Multi-step undo/redo after delete (caught by adversarial review):* Re-inserting deleted text minted fresh IDs without updating older stack entries; fixed via Dafny-verified `remapUndoStack` and locked down with real-API MBT + a 150-step randomized undo/redo oracle.
+- **Exhaustive TLC Protocol Model Checking ([`specs/sync_protocol.qnt`](specs/sync_protocol.qnt) + [`src/sync.ts`](src/sync.ts)):** Models the full `SyncClient` ↔ `SyncRoom` lifecycle (pre-welcome edits, live tab duplication with Web Locks `dropUnsyncedOps()`, reload-before-ack deduplication, silent drops with in-flight ops, write-access revocation/rejection + fresh reconnect) and exhaustively checks 7 non-vacuous invariants (`UniqueActiveReplicasInv`, `PairwiseCompatibleInv`, `NoLostCommittedOpsInv`, `NoDoubledIntentsOnServerInv`, `NoDoubledIntentsOnClientInv`, `NoLostLiveEditsInv`, `SyncedClientMatchesServerInv`) across **960,868 distinct reachable states (4.69M states generated, 0 states left on queue, 0 violations)** via `lemmascript-quint verify --verifier=tlc`.
+- **Negative-Control Mutation Testing ([`scripts/mutate-protocol.mjs`](scripts/mutate-protocol.mjs)):** Injects 5 real historical protocol bugs (restoring `replicaId` on clone, skipping `unsyncedOps` while connected, omitting reload-before-ack dedup, cloning without Web Lock drop, reusing `replicaId` after rejection) into `specs/sync_protocol.qnt` and proves TLC catches **5/5** mutants (non-vacuous invariants).
+- **Lossless 400-Trace Sync Protocol MBT ([`test/sync_mbt.mjs`](test/sync_mbt.mjs)):** Replays **400 traces / 7,504 verified steps** against real `SyncClient` + `SyncRoom` instances, asserting exact character multisets (zero doubled chars), exact string equality, `FugueDoc.treesEqual`, and `PairwiseCompatible` on every step.
+- **`FugueDoc` Quint Spec & Real-API MBT ([`specs/sync.qnt`](specs/sync.qnt) + [`test/mbt.mjs`](test/mbt.mjs)):** Simulates 1,000 traces and replays **60 traces / 1,740 verified steps** directly through `FugueDoc`'s public methods (`insert`, `delete`, `undo`, `redo`, `applyRemoteOps`, `getSyncState`, `exportDelta`, `applyDelta`).
 
 ## Using as a Library (From Source)
 
@@ -112,10 +111,15 @@ src/fugue.dfy         Generated Dafny + additions-only acyclicity & tree-preserv
 proofs/fugue_laws.dfy SEC, Strong List Spec, Non-Interleaving, Anchors, Exact DVV, Op-Remapping & Undo Restoration (11,865 total VCs, 0 axioms)
 src/doc.ts            Ergonomic `FugueDoc` (Dotted Version Vector delta sync, causal buffer, cursor anchors, single-press local undo/redo, subscribe, applyTextDiff, JSON persistence)
 src/validate.ts       Strict untrusted JSON validators (`parseFugueOp`, `parseSyncState`, `isSingleCodePoint`) and `chunkOps`
+src/sync.ts           Transport-agnostic `SyncClient` & `SyncRoom` (monotonic replica IDs, reload-before-ack dedup, transactional `handleOpsAsync`, reconnect-surviving undo/redo)
 src/index.ts          Public library entrypoint (zero runtime dependencies)
-specs/sync.qnt        Quint offline/out-of-order/undo sync spec
+specs/sync.qnt        Quint `FugueDoc` offline/out-of-order/undo sync spec
+specs/sync_protocol.qnt Exhaustive TLC protocol spec for `SyncClient` <-> `SyncRoom` (960,868 distinct states, 7 invariants)
+scripts/mutate-protocol.mjs Negative-control mutation suite proving TLC catches 5/5 real protocol bugs
 test/mbt.mjs          `quint-connect` MBT replaying 60 traces (1,740 steps) against real `FugueDoc`s
-test/fugue.test.ts    Forward & backward non-interleaving, 3-replica chaos fuzzing, anchors, undo/redo, delta sync, subscribe/diff
+test/sync_mbt.mjs     Lossless `quint-connect` MBT replaying 400 traces (7,504 steps) against real `SyncClient` + `SyncRoom`
+test/fugue.test.ts    Non-interleaving, 3-replica chaos fuzzer, anchors, undo/redo (600-run fuzz), DVV, validators
+test/sync.test.ts     `SyncClient` / `SyncRoom` scenarios (pre-welcome, reload-before-ack, cloned tab, silent drop, save failure, chunked paste, 400-run reconnect undo fuzz)
 examples/editor/      Standalone React + Vite example app consuming `"fugue-lemmascript": "file:../.."` (Offline/Partition Studio + Multi-Tab `BroadcastChannel` editor)
 examples/node-sync.ts Minimal Node.js offline sync, undo, and persistence example
 FUGUE.md              Provenance, arXiv citation, and exact fidelity comparison against the Fugue paper & FugueMax
@@ -133,9 +137,12 @@ npm --prefix examples/editor install && npm run dev   # Run standalone React/Vit
 npm run build:example  # Typecheck + single-file build of examples/editor
 npm run verify:core    # Regenerate src/fugue.dfy.gen & verify all 11,865 Dafny VCs
 npm run quint:check    # Quint typecheck + 2 scenarios + 1,000-trace sync simulation
-npm test               # Non-interleaving, 3-replica chaos fuzzer, anchors, undo/redo, delta sync, subscribe/diff
+npm run quint:verify   # Exhaustive TLC model checking of specs/sync_protocol.qnt (960,868 states)
+npm run test:mutate    # Negative-control mutation test proving TLC catches 5/5 protocol bugs
+npm test               # Core CRDT + SyncClient/SyncRoom unit, chaos & undo fuzz test suites
 npm run test:mbt       # Replay 60 Quint traces (1,740 steps) against 2 real FugueDocs
-npm run verify:all     # Everything end-to-end (library build, Dafny, Quint, tests, MBT, Node & editor examples)
+npm run test:sync-mbt  # Lossless 400-trace (7,504-step) MBT driving real SyncClient <-> SyncRoom
+npm run verify:all     # Everything end-to-end (build, Dafny, Quint, TLC, mutation, tests, MBT, examples)
 ```
 
 ## Scope & Limitations

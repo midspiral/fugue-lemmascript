@@ -59,7 +59,7 @@ Then run `npm install` in your app. See [`examples/editor/`](examples/editor/) f
 
 ### 2. Import directly in TypeScript (Vite, `tsx`, Bun, esbuild, Next.js)
 
-No build step is needed—the default export (`"."`) points directly to [`src/index.ts`](src/index.ts):
+No build step is needed—the default export (`"."`) points directly to [`src/index.ts`](src/index.ts), with optional subpath exports `"fugue-lemmascript/browser"` (zero framework deps) and `"fugue-lemmascript/react"` (optional `react`/`react-dom` peer deps):
 
 ```ts
 import { FugueDoc, applyTextDiff } from "fugue-lemmascript"
@@ -82,7 +82,16 @@ alice.toString() // "[helloworld]" (or "[worldhello]") — zero interleaving!
 bob.toString()   // identical!
 ```
 
-Wiring a controlled `<textarea>` or reactive UI takes just `applyTextDiff` and `subscribe`:
+Wiring a controlled `<textarea>` in React takes two lines via `"fugue-lemmascript/react"` (with `flushSync`, IME composition buffering, Web Locks cloned-tab dedup, reload-before-ack dedup, chunked pastes, `Cmd/Ctrl+Z`, and copyable rejected draft recovery built in):
+
+```tsx
+import { useFugueTextarea } from "fugue-lemmascript/react"
+
+const editor = useFugueTextarea({ url: wsUrl, storageKey: `note:${id}` })
+return <textarea {...editor.textareaProps} />
+```
+
+For framework-free apps (Svelte, Vue, Solid, or vanilla DOM), use `"fugue-lemmascript/browser"` (`WebSocketSyncDriver`, `claimTabLock`, `StorageSyncPersistence`, `bindTextarea`), and for low-level local documents use `applyTextDiff` and `subscribe`:
 
 ```ts
 const unsub = doc.subscribe((d) => render(d.toString()))
@@ -112,7 +121,9 @@ proofs/fugue_laws.dfy SEC, Strong List Spec, Non-Interleaving, Anchors, Exact DV
 src/doc.ts            Ergonomic `FugueDoc` (Dotted Version Vector delta sync, causal buffer, cursor anchors, single-press local undo/redo, subscribe, applyTextDiff, JSON persistence)
 src/validate.ts       Strict untrusted JSON validators (`parseFugueOp`, `parseSyncState`, `isSingleCodePoint`) and `chunkOps`
 src/sync.ts           Transport-agnostic `SyncClient` & `SyncRoom` (monotonic replica IDs, reload-before-ack dedup, transactional `handleOpsAsync`, reconnect-surviving undo/redo)
-src/index.ts          Public library entrypoint (zero runtime dependencies)
+src/browser.ts        Optional `"fugue-lemmascript/browser"` subpath (zero framework deps: `WebSocketSyncDriver`, `claimTabLock`, `StorageSyncPersistence`, `bindTextarea`)
+src/react.ts          Optional `"fugue-lemmascript/react"` subpath (`useFugueTextarea` with `flushSync`, IME buffering, Web Locks, caret anchors)
+src/index.ts          Public core entrypoint (zero runtime dependencies)
 specs/sync.qnt        Quint `FugueDoc` offline/out-of-order/undo sync spec
 specs/sync_protocol.qnt Exhaustive TLC protocol spec for `SyncClient` <-> `SyncRoom` (960,868 distinct states, 7 invariants)
 scripts/mutate-protocol.mjs Negative-control mutation suite proving TLC catches 5/5 real protocol bugs
@@ -120,6 +131,8 @@ test/mbt.mjs          `quint-connect` MBT replaying 60 traces (1,740 steps) agai
 test/sync_mbt.mjs     Lossless `quint-connect` MBT replaying 400 traces (7,504 steps) against real `SyncClient` + `SyncRoom`
 test/fugue.test.ts    Non-interleaving, 3-replica chaos fuzzer, anchors, undo/redo (600-run fuzz), DVV, validators
 test/sync.test.ts     `SyncClient` / `SyncRoom` scenarios (pre-welcome, reload-before-ack, cloned tab, silent drop, save failure, chunked paste, 400-run reconnect undo fuzz)
+test/browser.test.ts  `StorageSyncPersistence` latched quota warning & `WebSocketSyncDriver` chunking/reconnect tests
+test/browser.spec.mjs Real headless Chromium (Playwright) tests (2 concurrent typists, IME mid-remote-edit, Web Locks cloned tab, reload-before-ack, 1011 recovery + Delete x2/Undo x2, vanilla `/browser`)
 examples/editor/      Standalone React + Vite example app consuming `"fugue-lemmascript": "file:../.."` (Offline/Partition Studio + Multi-Tab `BroadcastChannel` editor)
 examples/node-sync.ts Minimal Node.js offline sync, undo, and persistence example
 FUGUE.md              Provenance, arXiv citation, and exact fidelity comparison against the Fugue paper & FugueMax
@@ -142,7 +155,8 @@ npm run test:mutate    # Negative-control mutation test proving TLC catches 5/5 
 npm test               # Core CRDT + SyncClient/SyncRoom unit, chaos & undo fuzz test suites
 npm run test:mbt       # Replay 60 Quint traces (1,740 steps) against 2 real FugueDocs
 npm run test:sync-mbt  # Lossless 400-trace (7,504-step) MBT driving real SyncClient <-> SyncRoom
-npm run verify:all     # Everything end-to-end (build, Dafny, Quint, TLC, mutation, tests, MBT, examples)
+npm run test:browser   # 6 real headless Chromium (Playwright) tests covering /react and /browser
+npm run verify:all     # Everything end-to-end (build, Dafny, Quint, TLC, mutation, tests, MBT, Playwright, examples)
 ```
 
 ## Scope & Limitations

@@ -1,0 +1,572 @@
+/**
+ * Real Headless Chromium (Playwright) Browser Integration Suite for
+ * `fugue-lemmascript/react` (`useFugueTextarea`) + `fugue-lemmascript/browser`
+ * + `SyncRoom` over a live WebSocket server.
+ *
+ * Tests the exact browser-only bugs that unit tests & protocol models cannot see:
+ *   1. Two real Chromium tabs typing rapidly at the same time (proves `flushSync`
+ *      prevents concurrent typing loss & caret drift)
+ *   2. IME composition (`compositionstart` -> remote edit arrives -> `compositionend`)
+ *      proves IME buffering prevents `ni你好` corruption
+ *   3. Live cloned tab sharing `localStorage` & Web Locks (`claimTabLock` ->
+ *      `dropUnsyncedOps`) proves offline drafts are NEVER doubled
+ *   4. Reload-before-ack in real Chromium proves `"hi!"` NEVER becomes `"hi!!"`
+ *   5. Server `1011` save-failure close recovery + consecutive `Delete` x2 +
+ *      `Cmd/Ctrl+Z` x2 in real Chromium proves `"hi there"` NEVER becomes `"ih there"`
+ */
+
+import assert from "node:assert/strict"
+import { existsSync, readdirSync } from "node:fs"
+import http from "node:http"
+import { homedir } from "node:os"
+import { join, resolve } from "node:path"
+import { build } from "esbuild"
+import { chromium } from "playwright-core"
+import { WebSocketServer } from "ws"
+import { SyncRoom, parseClientMessage } from "../dist/index.js"
+
+function findChromiumExecutable() {
+  if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) {
+    return process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+  }
+  try {
+    const def = chromium.executablePath()
+    if (def && existsSync(def)) return def
+  } catch {
+    // fallback below
+  }
+
+  const cacheRoots = [
+    join(homedir(), "Library/Caches/ms-playwright"),
+    join(homedir(), ".cache/ms-playwright"),
+  ]
+  for (const root of cacheRoots) {
+    if (!existsSync(root)) continue
+    for (const entry of readdirSync(root).sort().reverse()) {
+      if (entry.startsWith("chromium_headless_shell-")) {
+        const mac = join(root, entry, "chrome-headless-shell-mac-arm64/chrome-headless-shell")
+        if (existsSync(mac)) return mac
+        const linux = join(root, entry, "chrome-linux/headless_shell")
+        if (existsSync(linux)) return linux
+      }
+      if (entry.startsWith("chromium-")) {
+        const mac = join(
+          root,
+          entry,
+          "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        )
+        if (existsSync(mac)) return mac
+        const linux = join(root, entry, "chrome-linux/chrome")
+        if (existsSync(linux)) return linux
+      }
+    }
+  }
+
+  const macChrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  if (existsSync(macChrome)) return macChrome
+
+  return undefined
+}
+
+async function bundleReactHarness() {
+  const entrySource = `
+    import React from "react"
+    import { createRoot } from "react-dom/client"
+    import { useFugueTextarea } from "./src/react.ts"
+
+    function Harness() {
+      const params = new URLSearchParams(window.location.search)
+      const room = params.get("room") || "default"
+      const storageKey = params.get("storageKey") || undefined
+      const wsUrl = (window.location.protocol === "https:" ? "wss://" : "ws://") + window.location.host + "/ws/" + room
+      const editor = useFugueTextarea({ url: wsUrl, storageKey })
+
+      // Expose tiny test control handles on window for offline/online simulation
+      window.__fugue = {
+        goOffline: editor.goOffline,
+        goOnline: editor.goOnline,
+        getStatus: () => editor.status,
+        getText: () => editor.client.getText(),
+        hasUnsyncedOps: () => editor.client.hasUnsyncedOps(),
+        undo: editor.undo,
+        redo: editor.redo,
+      }
+
+      return React.createElement(
+        "div",
+        null,
+        React.createElement("div", { id: "status" }, editor.status),
+        React.createElement("textarea", {
+          id: "editor",
+          rows: 10,
+          cols: 60,
+          ...editor.textareaProps,
+        }),
+      )
+    }
+
+    createRoot(document.getElementById("root")).render(React.createElement(Harness))
+  `
+
+  const res = await build({
+    stdin: {
+      contents: entrySource,
+      resolveDir: resolve("."),
+      loader: "tsx",
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "browser",
+    define: {
+      "process.env.NODE_ENV": JSON.stringify("production"),
+    },
+  })
+  return res.outputFiles[0].text
+}
+
+function createTestServer(bundleJs) {
+  const rooms = new Map()
+  let sessionSeq = 0
+
+  function getRoomState(name) {
+    let state = rooms.get(name)
+    if (!state) {
+      state = {
+        room: new SyncRoom({ maxNodes: 50_000, maxOpsPerMessage: 2_000 }),
+        sockets: new Map(),
+        suppressNextAck: false,
+        failNextSave: false,
+      }
+      rooms.set(name, state)
+    }
+    return state
+  }
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url || "/", "http://127.0.0.1")
+    if (url.pathname === "/bundle.js") {
+      res.writeHead(200, { "content-type": "application/javascript; charset=utf-8" })
+      res.end(bundleJs)
+      return
+    }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+    res.end(
+      `<!doctype html><html><body><div id="root"></div><script type="module" src="/bundle.js"></script></body></html>`,
+    )
+  })
+
+  const wss = new WebSocketServer({ noServer: true })
+  server.on("upgrade", (req, socket, head) => {
+    const url = new URL(req.url || "/", "http://127.0.0.1")
+    const roomName = url.pathname.replace(/^\/ws\//, "") || "default"
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const state = getRoomState(roomName)
+      const sid = `s${++sessionSeq}`
+      state.room.connect(sid)
+      state.sockets.set(sid, ws)
+
+      ws.on("message", async (raw) => {
+        let parsed
+        try {
+          parsed = parseClientMessage(JSON.parse(raw.toString()))
+        } catch {
+          return
+        }
+        if (!parsed) return
+        if (parsed.type === "hello") {
+          const h = state.room.handleHello(sid, parsed.syncState)
+          if (h.ok) ws.send(JSON.stringify(h.welcome))
+          return
+        }
+        if (parsed.type === "ops") {
+          const res = await state.room.handleOpsAsync(sid, parsed.ops, async () => {
+            if (state.failNextSave) {
+              state.failNextSave = false
+              throw new Error("simulated SQLite write failure")
+            }
+          })
+          if (res.ok) {
+            if (state.suppressNextAck) {
+              state.suppressNextAck = false
+            } else if (ws.readyState === 1) {
+              ws.send(JSON.stringify(res.ack))
+            }
+            if (res.broadcast) {
+              const payload = JSON.stringify(res.broadcast)
+              for (const [otherId, otherWs] of state.sockets) {
+                if (otherId !== sid && otherWs.readyState === 1) {
+                  otherWs.send(payload)
+                }
+              }
+            }
+          } else if (res.shouldCloseSocket) {
+            ws.close(1011, "save failed")
+          } else if (res.rejected && ws.readyState === 1) {
+            state.room.disconnect(sid)
+            ws.send(JSON.stringify(res.rejected))
+          }
+        }
+      })
+
+      ws.on("close", () => {
+        state.sockets.delete(sid)
+        state.room.disconnect(sid)
+      })
+    })
+  })
+
+  return {
+    getRoomState,
+    async start() {
+      await new Promise((r) => server.listen(0, "127.0.0.1", r))
+      const addr = server.address()
+      return `http://127.0.0.1:${addr.port}`
+    },
+    async stop() {
+      for (const state of rooms.values()) {
+        for (const ws of state.sockets.values()) {
+          try {
+            ws.close()
+          } catch {
+            // ignore
+          }
+        }
+      }
+      wss.close()
+      await new Promise((r) => server.close(r))
+    },
+  }
+}
+
+async function waitForConnected(page) {
+  await page.waitForFunction(() => window.__fugue && window.__fugue.getStatus() === "connected", {
+    timeout: 5000,
+  })
+}
+
+async function waitForValue(page, expected, timeout = 5000) {
+  await page.waitForFunction(
+    (exp) => document.getElementById("editor")?.value === exp,
+    expected,
+    { timeout },
+  )
+}
+
+const executablePath = findChromiumExecutable()
+const bundleJs = await bundleReactHarness()
+const srv = createTestServer(bundleJs)
+const baseUrl = await srv.start()
+const browser = await chromium.launch({ headless: true, executablePath })
+
+try {
+  // ── Test 1: Two concurrent typists in real Chromium (production React + flushSync) ──
+  {
+    const roomName = "concurrent-typists"
+    const roomState = srv.getRoomState(roomName)
+    // Seed 1,000-char base doc directly via SyncRoom
+    roomState.room.connect("seed")
+    const seedOps = []
+    let prev = { replica: 0, counter: 0 }
+    for (let i = 1; i <= 1000; i++) {
+      const id = { replica: roomState.room.getSessionReplicaId("seed"), counter: i }
+      seedOps.push({ tag: "insert", id, parent: prev, side: "right", value: "." })
+      prev = id
+    }
+    assert.equal(roomState.room.handleOps("seed", seedOps).ok, true)
+    roomState.room.disconnect("seed")
+
+    const ctx1 = await browser.newContext()
+    const ctx2 = await browser.newContext()
+    const p1 = await ctx1.newPage()
+    const p2 = await ctx2.newPage()
+
+    await p1.goto(`${baseUrl}/?room=${roomName}`)
+    await p2.goto(`${baseUrl}/?room=${roomName}`)
+    await Promise.all([waitForConnected(p1), waitForConnected(p2)])
+    await Promise.all([waitForValue(p1, ".".repeat(1000)), waitForValue(p2, ".".repeat(1000))])
+
+    // Focus both textareas: Page 1 at offset 0, Page 2 at end (1000)
+    await p1.locator("#editor").click()
+    await p1.evaluate(() => {
+      const el = document.getElementById("editor")
+      el.setSelectionRange(0, 0)
+    })
+    await p2.locator("#editor").click()
+    await p2.evaluate(() => {
+      const el = document.getElementById("editor")
+      el.setSelectionRange(el.value.length, el.value.length)
+    })
+
+    // Type 120 characters concurrently on BOTH pages at ~10ms/key!
+    const text1 = "a".repeat(120)
+    const text2 = "b".repeat(120)
+    await Promise.all([
+      p1.keyboard.type(text1, { delay: 10 }),
+      p2.keyboard.type(text2, { delay: 10 }),
+    ])
+
+    // Wait for both pages to converge with server
+    const expected = `${text1}${".".repeat(1000)}${text2}`
+    await Promise.all([waitForValue(p1, expected, 8000), waitForValue(p2, expected, 8000)])
+    assert.equal(roomState.room.getText(), expected)
+    assert.equal(roomState.room.getText().length, 1240)
+    await ctx1.close()
+    await ctx2.close()
+    console.log("ok   [Chromium] Test 1: 2 concurrent typists (1,000 base + 240 rapid keys) -> 0 chars lost!")
+  }
+
+  // ── Test 2: IME composition while remote peer edits mid-composition ──
+  {
+    const roomName = "ime-composition"
+    const roomState = srv.getRoomState(roomName)
+    const ctx1 = await browser.newContext()
+    const ctx2 = await browser.newContext()
+    const p1 = await ctx1.newPage()
+    const p2 = await ctx2.newPage()
+
+    await p1.goto(`${baseUrl}/?room=${roomName}`)
+    await p2.goto(`${baseUrl}/?room=${roomName}`)
+    await Promise.all([waitForConnected(p1), waitForConnected(p2)])
+
+    await p1.locator("#editor").focus()
+    // Start IME composition with intermediate pinyin "ni"
+    await p1.evaluate(() => {
+      const el = document.getElementById("editor")
+      el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "" }))
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set
+      setter.call(el, "ni")
+      el.setSelectionRange(2, 2)
+      el.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+
+    // While Page 1 is STILL mid-composition, Page 2 types "REMOTE " and syncs to server!
+    await p2.locator("#editor").focus()
+    await p2.keyboard.type("REMOTE ", { delay: 5 })
+    await waitForValue(p2, "REMOTE ")
+    await new Promise((r) => setTimeout(r, 80))
+
+    // Verify Page 1's IME composition DOM was NOT clobbered mid-composition!
+    const midVal = await p1.locator("#editor").inputValue()
+    assert.equal(midVal, "ni", `Expected untouched IME buffer "ni", got ${JSON.stringify(midVal)}`)
+
+    // Finish IME composition with finalized "你好"
+    await p1.evaluate(() => {
+      const el = document.getElementById("editor")
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set
+      setter.call(el, "你好")
+      el.setSelectionRange(2, 2)
+      el.dispatchEvent(new Event("input", { bubbles: true }))
+      el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "你好" }))
+    })
+
+    await p1.waitForFunction(
+      () => {
+        const v = document.getElementById("editor")?.value
+        return v === "REMOTE 你好" || v === "你好REMOTE "
+      },
+      undefined,
+      { timeout: 5000 },
+    )
+    const final1 = await p1.locator("#editor").inputValue()
+    await waitForValue(p2, final1)
+    assert.equal(roomState.room.getText(), final1)
+    assert.equal(final1.includes("ni"), false, `IME left stale pinyin: ${JSON.stringify(final1)}`)
+    await ctx1.close()
+    await ctx2.close()
+    console.log(`ok   [Chromium] Test 2: IME composition mid-remote-edit -> ${JSON.stringify(final1)} (no "ni你好"!)`)
+  }
+
+  // ── Test 3: Real live cloned tab with Web Locks -> zero doubled offline draft ──
+  {
+    const roomName = "cloned-tab"
+    const storageKey = "fugue-test-clone"
+    const roomState = srv.getRoomState(roomName)
+    const ctx = await browser.newContext()
+    const tab1 = await ctx.newPage()
+
+    await tab1.goto(`${baseUrl}/?room=${roomName}&storageKey=${storageKey}`)
+    await waitForConnected(tab1)
+    await tab1.locator("#editor").focus()
+    await tab1.keyboard.type("hi")
+    await tab1.waitForFunction(() => !window.__fugue.hasUnsyncedOps(), { timeout: 5000 })
+    assert.equal(roomState.room.getText(), "hi")
+
+    // Tab 1 goes offline and types " there" (saved to shared localStorage!)
+    await tab1.evaluate(() => window.__fugue.goOffline())
+    await tab1.keyboard.type(" there")
+    assert.equal(await tab1.locator("#editor").inputValue(), "hi there")
+
+    // Duplicate tab in the SAME BrowserContext while Tab 1 stays OPEN holding its Web Lock!
+    const tab2 = await ctx.newPage()
+    await tab2.goto(`${baseUrl}/?room=${roomName}&storageKey=${storageKey}`)
+    await waitForConnected(tab2)
+    // Tab 2 dropped duplicate unsynced draft -> currently sees committed "hi"
+    await waitForValue(tab2, "hi")
+
+    // Tab 1 comes back online and syncs " there" ONCE!
+    await tab1.evaluate(() => window.__fugue.goOnline())
+    await Promise.all([waitForConnected(tab1), waitForValue(tab1, "hi there"), waitForValue(tab2, "hi there")])
+    assert.equal(roomState.room.getText(), "hi there")
+    await ctx.close()
+    console.log('ok   [Chromium] Test 3: Live cloned tab with Web Locks -> "hi there" (never doubled!)')
+  }
+
+  // ── Test 4: Reload-before-ack in real Chromium -> "hi!" never becomes "hi!!" ──
+  {
+    const roomName = "reload-before-ack"
+    const storageKey = "fugue-test-reload"
+    const roomState = srv.getRoomState(roomName)
+    const ctx = await browser.newContext()
+    const page = await ctx.newPage()
+
+    await page.goto(`${baseUrl}/?room=${roomName}&storageKey=${storageKey}`)
+    await waitForConnected(page)
+    await page.locator("#editor").focus()
+    await page.keyboard.type("hi")
+    await page.waitForFunction(() => !window.__fugue.hasUnsyncedOps(), { timeout: 5000 })
+
+    // Suppress ack for the next edit so server commits "!" while client has NOT received ack yet
+    roomState.suppressNextAck = true
+    await page.keyboard.type("!")
+    // Wait until server committed "!" while client still thinks it is unsynced!
+    const deadline = Date.now() + 5000
+    while (roomState.room.getText() !== "hi!" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    assert.equal(roomState.room.getText(), "hi!")
+    assert.equal(await page.evaluate(() => window.__fugue.hasUnsyncedOps()), true)
+
+    // Immediately reload tab BEFORE ack ever arrives!
+    await page.reload()
+    await waitForConnected(page)
+    await page.waitForFunction(() => !window.__fugue.hasUnsyncedOps(), { timeout: 5000 })
+    assert.equal(await page.locator("#editor").inputValue(), "hi!")
+    assert.equal(roomState.room.getText(), "hi!")
+    await ctx.close()
+    console.log('ok   [Chromium] Test 4: Reload-before-ack -> "hi!" (never doubled!)')
+  }
+
+  // ── Test 5: Server 1011 save-failure recovery + Delete x2 & Undo x2 in real Chromium ──
+  {
+    const roomName = "save-fail-and-undo"
+    const roomState = srv.getRoomState(roomName)
+    const ctx1 = await browser.newContext()
+    const ctx2 = await browser.newContext()
+    const p1 = await ctx1.newPage()
+    const p2 = await ctx2.newPage()
+
+    await p1.goto(`${baseUrl}/?room=${roomName}`)
+    await p2.goto(`${baseUrl}/?room=${roomName}`)
+    await Promise.all([waitForConnected(p1), waitForConnected(p2)])
+
+    // Trigger one server write failure -> 1011 close -> auto-reconnect & resend!
+    roomState.failNextSave = true
+    await p1.locator("#editor").focus()
+    await p1.keyboard.type("hi there", { delay: 15 })
+    await Promise.all([waitForValue(p1, "hi there", 6000), waitForValue(p2, "hi there", 6000)])
+    assert.equal(roomState.room.getText(), "hi there")
+
+    // Consecutive Delete x2 at offset 0 -> Undo x2 MUST restore "hi there" (never "ih there")!
+    await p1.evaluate(() => {
+      const el = document.getElementById("editor")
+      el.focus()
+      el.setSelectionRange(0, 0)
+    })
+    await p1.keyboard.press("Delete")
+    await waitForValue(p1, "i there")
+    await p1.keyboard.press("Delete")
+    await waitForValue(p1, " there")
+    await waitForValue(p2, " there")
+
+    const undoKey = process.platform === "darwin" ? "Meta+z" : "Control+z"
+    await p1.keyboard.press(undoKey)
+    await waitForValue(p1, "i there")
+    await p1.keyboard.press(undoKey)
+    await waitForValue(p1, "hi there")
+    await waitForValue(p2, "hi there")
+    assert.equal(roomState.room.getText(), "hi there")
+    await ctx1.close()
+    await ctx2.close()
+    console.log('ok   [Chromium] Test 5: 1011 save-failure recovery + Delete x2 / Undo x2 -> "hi there"!')
+  }
+
+  // ── Test 6: Vanilla `fugue-lemmascript/browser` (`bindTextarea` + `WebSocketSyncDriver`, zero React) ──
+  {
+    const vanillaBundle = await build({
+      stdin: {
+        contents: `
+          import { SyncClient } from "./src/sync.ts"
+          import { WebSocketSyncDriver, bindTextarea } from "./src/browser.ts"
+          const params = new URLSearchParams(window.location.search)
+          const room = params.get("room") || "vanilla"
+          const wsUrl = (window.location.protocol === "https:" ? "wss://" : "ws://") + window.location.host + "/ws/" + room
+          const textarea = document.createElement("textarea")
+          textarea.id = "editor"
+          document.getElementById("root").appendChild(textarea)
+          const client = new SyncClient()
+          let driver
+          const binding = bindTextarea(textarea, client, {
+            onLocalChunks: (chunks) => driver.sendChunks(chunks),
+          })
+          driver = new WebSocketSyncDriver(client, {
+            url: wsUrl,
+            onWelcomeMessage: (msg) => binding.applyWelcome(msg),
+            onRemoteOpsMessage: (ops) => binding.applyRemoteOps(ops),
+          })
+          window.__fugue = { getStatus: () => driver.getStatus() }
+          driver.connect()
+        `,
+        resolveDir: resolve("."),
+        loader: "ts",
+      },
+      bundle: true,
+      write: false,
+      format: "esm",
+      platform: "browser",
+    })
+
+    const roomName = "vanilla-browser"
+    const roomState = srv.getRoomState(roomName)
+    const ctx1 = await browser.newContext()
+    const ctx2 = await browser.newContext()
+    const p1 = await ctx1.newPage()
+    const p2 = await ctx2.newPage()
+
+    // Intercept /bundle.js on these pages to serve the zero-React vanilla bundle
+    const serveVanilla = async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/javascript; charset=utf-8",
+        body: vanillaBundle.outputFiles[0].text,
+      })
+    }
+    await p1.route("**/bundle.js", serveVanilla)
+    await p2.route("**/bundle.js", serveVanilla)
+
+    await p1.goto(`${baseUrl}/?room=${roomName}`)
+    await p2.goto(`${baseUrl}/?room=${roomName}`)
+    await Promise.all([waitForConnected(p1), waitForConnected(p2)])
+
+    await p1.locator("#editor").focus()
+    await p1.keyboard.type("vanilla ")
+    await waitForValue(p2, "vanilla ")
+
+    await p2.locator("#editor").focus()
+    await p2.evaluate(() => {
+      const el = document.getElementById("editor")
+      el.setSelectionRange(el.value.length, el.value.length)
+    })
+    await p2.keyboard.type("works!")
+    await Promise.all([waitForValue(p1, "vanilla works!"), waitForValue(p2, "vanilla works!")])
+    assert.equal(roomState.room.getText(), "vanilla works!")
+    await ctx1.close()
+    await ctx2.close()
+    console.log('ok   [Chromium] Test 6: Vanilla /browser (`bindTextarea` + `WebSocketSyncDriver`, zero React) -> "vanilla works!"')
+  }
+
+  console.log("\nok   all 6 real-Chromium Playwright browser integration tests passed!")
+} finally {
+  await browser.close()
+  await srv.stop()
+}

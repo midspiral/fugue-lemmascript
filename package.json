@@ -1,6 +1,6 @@
 {
   "name": "fugue-lemmascript",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A formally verified, zero-dependency local-first Fugue text CRDT in TypeScript (LemmaScript + Dafny + Quint).",
   "license": "MIT",
   "type": "module",
@@ -10,9 +10,37 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./browser": {
+      "types": "./src/browser.ts",
+      "default": "./src/browser.ts"
+    },
+    "./react": {
+      "types": "./src/react.ts",
+      "default": "./src/react.ts"
+    },
     "./dist": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./dist/browser": {
+      "types": "./dist/browser.d.ts",
+      "default": "./dist/browser.js"
+    },
+    "./dist/react": {
+      "types": "./dist/react.d.ts",
+      "default": "./dist/react.js"
+    }
+  },
+  "peerDependencies": {
+    "react": ">=18.0.0",
+    "react-dom": ">=18.0.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "react-dom": {
+      "optional": true
     }
   },
   "files": [
@@ -21,6 +49,8 @@
     "src/doc.ts",
     "src/validate.ts",
     "src/sync.ts",
+    "src/browser.ts",
+    "src/react.ts",
     "dist",
     "LICENSE",
     "README.md"
@@ -35,16 +65,24 @@
     "verify:core": "node scripts/verify.mjs dafny",
     "quint:check": "node scripts/verify.mjs quint-run",
     "quint:verify": "node scripts/verify.mjs quint-verify",
-    "test": "tsx --test test/fugue.test.ts test/sync.test.ts",
+    "test": "tsx --test test/fugue.test.ts test/sync.test.ts test/browser.test.ts",
     "test:mbt": "node test/mbt.mjs",
     "test:sync-mbt": "node test/sync_mbt.mjs",
     "test:mutate": "node scripts/mutate-protocol.mjs",
-    "verify:all": "npm run build && npm run verify:core && npm run quint:check && npm run quint:verify && npm run test:mutate && npm test && npm run test:mbt && npm run test:sync-mbt && npm run example:node && npm run build:example"
+    "test:browser": "node test/browser.spec.mjs",
+    "verify:all": "npm run build && npm run verify:core && npm run quint:check && npm run quint:verify && npm run test:mutate && npm test && npm run test:mbt && npm run test:sync-mbt && npm run test:browser && npm run example:node && npm run build:example"
   },
   "devDependencies": {
     "@informalsystems/quint": "latest",
     "@types/node": "^25.5.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.66.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "tsx": "^4.22.4",
-    "typescript": "^5.8.0"
+    "typescript": "^5.8.0",
+    "ws": "^8.23.4"
   }
 }

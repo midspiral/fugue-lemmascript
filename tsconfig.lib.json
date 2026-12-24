@@ -8,5 +8,13 @@
     "rootDir": "src",
     "outDir": "dist"
   },
-  "include": ["src/index.ts", "src/fugue.ts", "src/doc.ts"]
+  "include": [
+    "src/index.ts",
+    "src/fugue.ts",
+    "src/doc.ts",
+    "src/validate.ts",
+    "src/sync.ts",
+    "src/browser.ts",
+    "src/react.ts"
+  ]
 }

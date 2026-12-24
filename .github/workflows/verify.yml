@@ -44,6 +44,9 @@ jobs:
           npm ci
           npm --prefix examples/editor ci
 
+      - name: Install Chromium for Playwright browser tests
+        run: npx playwright-core install --with-deps chromium
+
       - uses: actions/checkout@v6
         with:
           repository: midspiral/LemmaScript

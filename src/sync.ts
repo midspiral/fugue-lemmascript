@@ -914,6 +914,7 @@ export class SyncRoom<TMeta = unknown> {
   private readonly canWrite?: (sessionId: string, meta: TMeta | undefined) => boolean
   private readonly allowLegacySurrogate: boolean
   private sessions = new Map<string, { replicaId: number; meta: TMeta | undefined }>()
+  private writeQueue: Promise<unknown> = Promise.resolve()
 
   constructor(options: SyncRoomOptions<TMeta> = {}) {
     this.doc = new FugueDoc(1)
@@ -1104,72 +1105,83 @@ export class SyncRoom<TMeta = unknown> {
   }
 
   /**
-   * Transactional async version of `handleOps`: validates causally on a staged copy
-   * FIRST, invokes `persistBatch(newlyApplied)` BEFORE mutating `this.doc`, and if
-   * persistence throws, leaves `this.doc` untouched and signals `shouldCloseSocket: true`
+   * Transactional async version of `handleOps`: serializes concurrent async writes
+   * in FIFO arrival order (preventing back-to-back chunked paste messages or concurrent
+   * clients from racing while `persistBatch` is awaiting storage!), validates causally
+   * on the pure tree via Dafny-verified `applyOpBatchChecked` BEFORE mutating `this.doc`,
+   * and if persistence throws, leaves `this.doc` untouched and signals `shouldCloseSocket: true`
    * (transport should close the socket with code `1011` so the client reconnects and resends).
    */
-  async handleOpsAsync(
+  handleOpsAsync(
     sessionId: string,
     rawOps: unknown,
     persistBatch: (ops: FugueOp[]) => Promise<void> | void,
   ): Promise<HandleOpsAsyncResult> {
-    const validated = this.validateOpsForSession(sessionId, rawOps)
-    if (!validated.ok) return validated
+    const run = async (): Promise<HandleOpsAsyncResult> => {
+      const validated = this.validateOpsForSession(sessionId, rawOps)
+      if (!validated.ok) return validated
 
-    // Validate causally on the pure canonical tree via Dafny-verified `applyOpBatchChecked`
-    // WITHOUT mutating `this.doc` until `persistBatch` succeeds!
-    const treeBefore = this.doc.getTree()
-    const batchRes = applyOpBatchChecked(treeBefore, validated.ops)
-    if (!batchRes.ok) {
+      // Validate causally on the pure canonical tree via Dafny-verified `applyOpBatchChecked`
+      // WITHOUT mutating `this.doc` until `persistBatch` succeeds!
+      const treeBefore = this.doc.getTree()
+      const batchRes = applyOpBatchChecked(treeBefore, validated.ops)
+      if (!batchRes.ok) {
+        return {
+          ok: false,
+          rejected: {
+            type: "rejected",
+            reason: "non-causal or conflicting ops",
+            fullOps: this.doc.getOpLog(),
+          },
+        }
+      }
+
+      // Determine exact newly integrated ops (excluding already-present idempotent duplicates)
+      const newlyApplied: FugueOp[] = []
+      const seenKeys = new Set<string>()
+      const newlyInserted = new Set<string>()
+      for (const op of validated.ops) {
+        const k = fugueOpKey(op)
+        if (seenKeys.has(k)) continue
+        seenKeys.add(k)
+        if (op.tag === "insert") {
+          if (binaryFindNode(treeBefore, op.id) < 0) {
+            newlyInserted.add(idKey(op.id))
+            newlyApplied.push(op)
+          }
+        } else {
+          const tKey = idKey(op.target)
+          const idx = binaryFindNode(treeBefore, op.target)
+          if (newlyInserted.has(tKey) || (idx >= 0 && !treeBefore[idx].deleted)) {
+            newlyApplied.push(op)
+          }
+        }
+      }
+
+      if (newlyApplied.length > 0) {
+        try {
+          await persistBatch(newlyApplied)
+        } catch (saveError) {
+          return { ok: false, saveError, shouldCloseSocket: true }
+        }
+        // Commit directly to live room doc (already validated!)
+        this.doc.applyBatchChecked(validated.ops)
+      }
+
+      const keys = validated.ops.map(fugueOpKey)
       return {
-        ok: false,
-        rejected: {
-          type: "rejected",
-          reason: "non-causal or conflicting ops",
-          fullOps: this.doc.getOpLog(),
-        },
+        ok: true,
+        ack: { type: "ack", keys },
+        broadcast: newlyApplied.length > 0 ? { type: "ops", ops: newlyApplied } : null,
+        persistedOps: newlyApplied,
       }
     }
 
-    // Determine exact newly integrated ops (excluding already-present idempotent duplicates)
-    const newlyApplied: FugueOp[] = []
-    const seenKeys = new Set<string>()
-    const newlyInserted = new Set<string>()
-    for (const op of validated.ops) {
-      const k = fugueOpKey(op)
-      if (seenKeys.has(k)) continue
-      seenKeys.add(k)
-      if (op.tag === "insert") {
-        if (binaryFindNode(treeBefore, op.id) < 0) {
-          newlyInserted.add(idKey(op.id))
-          newlyApplied.push(op)
-        }
-      } else {
-        const tKey = idKey(op.target)
-        const idx = binaryFindNode(treeBefore, op.target)
-        if (newlyInserted.has(tKey) || (idx >= 0 && !treeBefore[idx].deleted)) {
-          newlyApplied.push(op)
-        }
-      }
-    }
-
-    if (newlyApplied.length > 0) {
-      try {
-        await persistBatch(newlyApplied)
-      } catch (saveError) {
-        return { ok: false, saveError, shouldCloseSocket: true }
-      }
-      // Commit directly to live room doc (already validated!)
-      this.doc.applyBatchChecked(validated.ops)
-    }
-
-    const keys = validated.ops.map(fugueOpKey)
-    return {
-      ok: true,
-      ack: { type: "ack", keys },
-      broadcast: newlyApplied.length > 0 ? { type: "ops", ops: newlyApplied } : null,
-      persistedOps: newlyApplied,
-    }
+    const resultPromise = this.writeQueue.then(run, run)
+    this.writeQueue = resultPromise.then(
+      () => undefined,
+      () => undefined,
+    )
+    return resultPromise
   }
 }

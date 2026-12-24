@@ -13,8 +13,6 @@
     "src/fugue.ts",
     "src/doc.ts",
     "src/validate.ts",
-    "src/sync.ts",
-    "src/browser.ts",
-    "src/react.ts"
+    "src/sync.ts"
   ]
 }

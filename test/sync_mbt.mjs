@@ -6,10 +6,13 @@
 //   - Half-open old sockets delivering late packets AFTER BOTH silent drops AND tab reloads
 //   - Live cloned tab / second editor sharing `localStorage` WITHOUT Web Locks
 //   - Room restart / DO eviction dropping uncommitted writes WITHOUT server replica counters
-//   - Read-only viewer revocation, server rejection & monotonic counter floor
+//   - Read-only viewer revocation, multi-chunk async rejections (multiple `rejected` frames
+//     in flight simultaneously), post-rejection resync `hello`, monotonic counter floor,
+//     and cumulative rejection recovery preservation!
 //
 // Checks on EVERY SINGLE STEP:
-//   - `SyncClient.isConnected()`, `SyncClient.getReplicaId()`, `SyncClient.getUnsyncedOps()`
+//   - `SyncClient.isConnected()`, `SyncClient.isAwaitingResync()`, `SyncClient.getReplicaId()`,
+//     `SyncClient.getUnsyncedOps()`, and `SyncClient.getRejectedRecoveryText()`
 //   - EXACT character counts (asserting NO character is ever doubled!)
 //   - EXACT string & bit-for-bit `FugueDoc.treesEqual` convergence whenever synced
 //   - Global `PairwiseCompatible` across every op ever minted!
@@ -60,6 +63,12 @@ const { FugueDoc, SyncClient, SyncRoom, isValidTree } = await import("../src/ind
 
 const CLIENTS = ["a", "b", "c"]
 
+function intentChar(i) {
+  if (i === 1) return "A"
+  if (i === 2) return "B"
+  return "C"
+}
+
 function getVar(s, name) {
   return s[name] ?? s[`sync_protocol::${name}`]
 }
@@ -80,9 +89,11 @@ function extractSpecState(s) {
   const srvOps = getVar(s, "serverOps")
   const alive = getVar(s, "clientAlive")
   const connected = getVar(s, "clientConnected")
+  const awaitingResync = getVar(s, "clientAwaitingResync")
   const replica = getVar(s, "clientReplica")
   const clientOps = getVar(s, "clientOps")
   const unacked = getVar(s, "clientUnacked")
+  const recovery = getVar(s, "clientRecoveryIntents")
 
   const clientSummary = {}
   for (const c of CLIENTS) {
@@ -92,11 +103,14 @@ function extractSpecState(s) {
     }
     const ops = clientOps[c] ?? []
     const uns = unacked[c] ?? []
+    const rec = recovery[c] ?? []
     clientSummary[c] = {
       connected: Boolean(connected[c]),
+      awaitingResync: Boolean(awaitingResync[c]),
       replica: replica[c] ?? 0,
       exactChars: ops.map((o) => o.ch).sort().join(""),
       unsyncedCount: uns.length,
+      recoveryChars: rec.map(intentChar).sort().join(""),
     }
   }
 
@@ -124,12 +138,6 @@ function createProtocolDriver() {
   let nextIntent = 1
   let mintedById = null
 
-  function intentChar(i) {
-    if (i === 1) return "A"
-    if (i === 2) return "B"
-    return "C"
-  }
-
   function recordMinted(ops) {
     for (const op of ops) {
       if (op.tag === "insert") {
@@ -153,6 +161,7 @@ function createProtocolDriver() {
         writeAllowed = { a: true, b: true, c: true }
         persistedBatches = []
         room = new SyncRoom({
+          roomId: "mbt-room",
           canWrite: (_sid, meta) => Boolean(writeAllowed[meta]),
         })
         clients = {
@@ -163,7 +172,7 @@ function createProtocolDriver() {
         wireToServer = { a: [], b: [], c: [] }
         wireAck = { a: [], b: [], c: [] }
         wireBroadcast = { a: [], b: [], c: [] }
-        wireRejected = { a: null, b: null, c: null }
+        wireRejected = { a: [], b: [], c: [] }
         staleWireById = new Map()
         staleSessionByReplica = new Map()
         currentSessionId = { a: null, b: null, c: null }
@@ -202,18 +211,26 @@ function createProtocolDriver() {
         const hRes = room.handleHello(sid, client.createHelloMessage())
         if (!hRes.ok) throw new Error(`handleHello failed for ${c}: ${hRes.reason}`)
         const wRes = client.onWelcome(hRes.welcome)
+        if (wRes.mismatch) throw new Error(`Unexpected room mismatch: ${wRes.mismatch.reason}`)
         wireToServer[c] = [...wRes.opsToSend]
         wireAck[c] = []
         wireBroadcast[c] = []
-        wireRejected[c] = null
+        wireRejected[c] = []
         return
       }
 
       if (action === "serverStartPersist") {
         const c = picks.c
+        const targetId = idStr(picks.op.id)
         const sid = currentSessionId[c]
-        const batch = wireToServer[c]
-        wireToServer[c] = []
+        const idx = wireToServer[c].findIndex(
+          (op) => op.tag === "insert" && idStr(op.id) === targetId,
+        )
+        if (idx < 0) {
+          throw new Error(`serverStartPersist: picked op ${targetId} not found in wireToServer[${c}]`)
+        }
+        const [pickedOp] = wireToServer[c].splice(idx, 1)
+        const batch = [pickedOp]
 
         let resolvePersist
         let rejectPersist
@@ -234,8 +251,8 @@ function createProtocolDriver() {
         if (!startedPersist) {
           const res = await promise
           if (!res.ok && res.rejected) {
-            // Queue async `rejected(fullOps)` message onto the wire (delivered later by `deliverRejected`!)
-            wireRejected[c] = res.rejected
+            // Enqueue async `rejected(fullOps)` message onto the wire (can stack multiple!)
+            wireRejected[c].push(res.rejected)
           } else if (res.ok) {
             // Idempotent duplicate batch (no new persist needed) -> resolve in serverFinishPersist
             pendingPersist = {
@@ -292,7 +309,7 @@ function createProtocolDriver() {
           wireToServer[c] = []
           wireAck[c] = []
           wireBroadcast[c] = []
-          wireRejected[c] = null
+          wireRejected[c] = []
         }
         return
       }
@@ -322,8 +339,7 @@ function createProtocolDriver() {
         const c = picks.c
         const keys = wireAck[c]
         wireAck[c] = []
-        const res = clients[c].onAck(keys)
-        if (res.needsResync) clients[c].onDisconnect()
+        clients[c].onAck(keys)
         return
       }
 
@@ -337,16 +353,23 @@ function createProtocolDriver() {
 
       if (action === "deliverRejected") {
         const c = picks.c
-        const msg = wireRejected[c]
-        wireRejected[c] = null
+        const msg = wireRejected[c].shift()
         if (!msg) throw new Error(`deliverRejected called with no pending reject for ${c}`)
-        for (const op of wireToServer[c]) {
-          if (op.tag === "insert") staleWireById.set(`${c}:${idStr(op.id)}`, { sender: c, op })
+        const wasAwaiting = clients[c].isAwaitingResync()
+        if (!wasAwaiting) {
+          for (const op of wireToServer[c]) {
+            if (op.tag === "insert") staleWireById.set(`${c}:${idStr(op.id)}`, { sender: c, op })
+          }
+          wireToServer[c] = []
+          wireAck[c] = []
+          wireBroadcast[c] = []
         }
-        wireToServer[c] = []
-        wireAck[c] = []
-        wireBroadcast[c] = []
-        clients[c].onRejected(msg)
+        const res = clients[c].onRejected(msg)
+        if (res.ignored !== wasAwaiting) {
+          throw new Error(
+            `Expected onRejected.ignored=${wasAwaiting}, got ${res.ignored} for ${c}`,
+          )
+        }
         return
       }
 
@@ -362,7 +385,7 @@ function createProtocolDriver() {
         wireToServer[c] = []
         wireAck[c] = []
         wireBroadcast[c] = []
-        wireRejected[c] = null
+        wireRejected[c] = []
         return
       }
 
@@ -374,6 +397,7 @@ function createProtocolDriver() {
         }
         // Rehydrate ONLY from persisted op batches (NO server replica counter!)
         room = SyncRoom.fromOpBatches(persistedBatches, {
+          roomId: "mbt-room",
           canWrite: (_sid, meta) => Boolean(writeAllowed[meta]),
         })
         staleWireById = new Map()
@@ -384,7 +408,7 @@ function createProtocolDriver() {
           wireToServer[c] = []
           wireAck[c] = []
           wireBroadcast[c] = []
-          wireRejected[c] = null
+          wireRejected[c] = []
         }
         return
       }
@@ -396,7 +420,7 @@ function createProtocolDriver() {
         wireToServer.c = []
         wireAck.c = []
         wireBroadcast.c = []
-        wireRejected.c = null
+        wireRejected.c = []
         return
       }
 
@@ -411,12 +435,12 @@ function createProtocolDriver() {
         wireToServer.b = []
         wireAck.b = []
         wireBroadcast.b = []
-        wireRejected.b = null
+        wireRejected.b = []
         clients.c = SyncClient.load(saved, { replicaId: 4 })
         wireToServer.c = []
         wireAck.c = []
         wireBroadcast.c = []
-        wireRejected.c = null
+        wireRejected.c = []
         return
       }
 
@@ -452,7 +476,8 @@ function createProtocolDriver() {
 
         if (
           client.isConnected() &&
-          !wireRejected[c] &&
+          !client.isAwaitingResync() &&
+          wireRejected[c].length === 0 &&
           !client.hasUnsyncedOps() &&
           wireToServer[c].length === 0 &&
           wireAck[c].length === 0 &&
@@ -467,9 +492,11 @@ function createProtocolDriver() {
 
         clientSummary[c] = {
           connected: client.isConnected(),
+          awaitingResync: client.isAwaitingResync(),
           replica: client.getReplicaId(),
           exactChars: sortedChars(text),
           unsyncedCount: client.getUnsyncedOps().length,
+          recoveryChars: sortedChars(client.getRejectedRecoveryText()),
         }
       }
 
@@ -510,6 +537,6 @@ const res = await runQuintMBT({
 })
 
 console.log(
-  `ok   lossless SyncClient<->SyncRoom MBT: replayed ${res.tracesReplayed} traces (${res.totalSteps} verified steps, exact strings + treesEqual + zero doubled chars)`,
+  `ok   lossless SyncClient<->SyncRoom MBT: replayed ${res.tracesReplayed} traces (${res.totalSteps} verified steps, exact strings + treesEqual + zero doubled chars + cumulative recovery)`,
 )
 console.log("     action coverage:", res.actionCounts)

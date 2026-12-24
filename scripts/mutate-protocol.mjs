@@ -2,7 +2,7 @@
  * Negative-Control Mutation Suite for `specs/sync_protocol.qnt`.
  *
  * Proves that NONE of our exhaustive TLC invariants in `ProtocolSafetyInv` are
- * vacuous: injects 7 real protocol bugs into temporary copies of
+ * vacuous: injects 8 real protocol bugs into temporary copies of
  * `specs/sync_protocol.qnt` and verifies that TLC finds a genuine counterexample
  * for EVERY SINGLE MUTANT!
  */
@@ -60,17 +60,25 @@ const MUTANTS = [
     name: "M6: Server skips RBAC canWrite check -> read-only viewer commits unauthorized op",
     expectedInvariant: "NoUnauthorizedCommitInv",
     target:
-      '    // RBAC `canWrite` check + Dafny-verified `applyOpBatchChecked` causal & conflict check\n    val causalOk = batch.forall(op => op.deps.subseteq(serverOps.union(batch).map(x => x.id)))\n    val allowed = serverWriteAllowed.get(c) and causalOk and noConflictingIds(batch, serverOps)',
+      '    // RBAC `canWrite` check + Dafny-verified `applyOpBatchChecked` causal & conflict check\n    val causalOk = batch.forall(o => o.deps.subseteq(serverOps.union(batch).map(x => x.id)))\n    val allowed = serverWriteAllowed.get(c) and causalOk and noConflictingIds(batch, serverOps)',
     replacement:
-      '    // MUTANT M6: omit serverWriteAllowed RBAC check!\n    val causalOk = batch.forall(op => op.deps.subseteq(serverOps.union(batch).map(x => x.id)))\n    val allowed = causalOk and noConflictingIds(batch, serverOps)',
+      '    // MUTANT M6: omit serverWriteAllowed RBAC check!\n    val causalOk = batch.forall(o => o.deps.subseteq(serverOps.union(batch).map(x => x.id)))\n    val allowed = causalOk and noConflictingIds(batch, serverOps)',
   },
   {
     name: "M7: Client stays connected after stale rejection without sending fresh hello (silent divergence!)",
     expectedInvariant: "SyncedClientMatchesServerInv",
     target:
-      '      // Trigger post-rejection resync (`hello` -> `welcome`) before client is considered synced!\n      clientConnected\' = clientConnected.set(c, false),',
+      '      // Trigger post-rejection resync (`hello` -> `welcome`) before client is considered synced!\n      clientConnected\' = clientConnected.set(c, false),\n      clientAwaitingResync\' = clientAwaitingResync.set(c, true),',
     replacement:
-      '      // MUTANT M7: skip post-rejection hello resync (stays connected on stale rollback snapshot!)\n      clientConnected\' = clientConnected,',
+      '      // MUTANT M7: skip post-rejection hello resync (stays connected on stale rollback snapshot!)\n      clientConnected\' = clientConnected,\n      clientAwaitingResync\' = clientAwaitingResync,',
+  },
+  {
+    name: "M8: Rejection overwrites recovery text instead of ignoring redundant rejections & accumulating",
+    expectedInvariant: "NoLostRejectionRecoveryInv",
+    target:
+      '      // Accumulate (NEVER overwrite!) recovery intents across rejections\n      clientRecoveryIntents\' = clientRecoveryIntents.set(c, clientRecoveryIntents.get(c).union(rolledBack)),',
+    replacement:
+      '      // MUTANT M8: overwrite recovery text on each rejection instead of accumulating!\n      clientRecoveryIntents\' = clientRecoveryIntents.set(c, rolledBack),',
   },
 ]
 

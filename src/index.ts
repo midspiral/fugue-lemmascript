@@ -8,7 +8,8 @@
  *   - `src/validate.ts`: Strict untrusted JSON parsers (`parseFugueOp`, `parseSyncState`,
  *                        `isSingleCodePoint`) and `chunkOps`
  *   - `src/sync.ts`:     Minimal DVV-delegating `SyncClient` & `SyncRoom` (immutable 52-bit CSPRNG
- *                        replica IDs, `roomId`/`roomEpoch` guards; TLC-verified over 6.28M distinct states)
+ *                        replica IDs, required `roomId`, `roomEpoch` / `resetForRoom`, multi-chunk
+ *                        rejection recovery; TLC-verified over 9.67M distinct states)
  */
 
 export * from "./fugue.js"

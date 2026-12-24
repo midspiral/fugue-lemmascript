@@ -75,12 +75,14 @@ async function bundleReactHarness() {
     import { createRoot } from "react-dom/client"
     import { useFugueTextarea } from "./src/react.ts"
 
-    function SingleEditor({ id, room, storageKey, inlineUrl }) {
+    function SingleEditor({ id, room, storageKey, inlineUrl, userId }) {
       const [renderTick, setRenderTick] = React.useState(0)
-      const wsUrl = (window.location.protocol === "https:" ? "wss://" : "ws://") + window.location.host + "/ws/" + room
+      const [activeRoom, setActiveRoom] = React.useState(room)
+      const wsUrl = (window.location.protocol === "https:" ? "wss://" : "ws://") + window.location.host + "/ws/" + activeRoom
       const editor = useFugueTextarea({
         url: inlineUrl ? () => wsUrl : wsUrl,
         storageKey,
+        userId,
       })
 
       const handle = {
@@ -89,6 +91,9 @@ async function bundleReactHarness() {
         getStatus: () => editor.status,
         getText: () => editor.client.getText(),
         hasUnsyncedOps: () => editor.client.hasUnsyncedOps(),
+        getRoomMismatch: () => editor.roomMismatch,
+        getRejectedDraft: () => editor.rejectedDraft,
+        switchRoom: (nextRoom) => setActiveRoom(nextRoom),
         forceRerender: () => setRenderTick((t) => t + 1),
         undo: editor.undo,
         redo: editor.redo,
@@ -99,7 +104,7 @@ async function bundleReactHarness() {
 
       return React.createElement(
         "div",
-        { "data-tick": renderTick },
+        { "data-tick": renderTick, "data-room": activeRoom },
         React.createElement("div", { id: id + "-status" }, editor.status),
         React.createElement("textarea", {
           id,
@@ -114,6 +119,7 @@ async function bundleReactHarness() {
       const params = new URLSearchParams(window.location.search)
       const room = params.get("room") || "default"
       const storageKey = params.get("storageKey") || undefined
+      const userId = params.get("userId") || undefined
       const inlineUrl = params.get("inlineUrl") === "1"
       const twoEditors = params.get("twoEditors") === "1"
 
@@ -121,11 +127,11 @@ async function bundleReactHarness() {
         return React.createElement(
           "div",
           null,
-          React.createElement(SingleEditor, { id: "editor", room, storageKey, inlineUrl }),
-          React.createElement(SingleEditor, { id: "editor2", room, storageKey, inlineUrl }),
+          React.createElement(SingleEditor, { id: "editor", room, storageKey, inlineUrl, userId }),
+          React.createElement(SingleEditor, { id: "editor2", room, storageKey, inlineUrl, userId }),
         )
       }
-      return React.createElement(SingleEditor, { id: "editor", room, storageKey, inlineUrl })
+      return React.createElement(SingleEditor, { id: "editor", room, storageKey, inlineUrl, userId })
     }
 
     const strict = new URLSearchParams(window.location.search).get("strict") === "1"
@@ -156,11 +162,15 @@ function createTestServer(bundleJs) {
   const rooms = new Map()
   let sessionSeq = 0
 
-  function getRoomState(name) {
+  function getRoomState(name, opts = {}) {
     let state = rooms.get(name)
     if (!state) {
       state = {
-        room: new SyncRoom({ maxNodes: 50_000, maxOpsPerMessage: 2_000 }),
+        room: new SyncRoom({
+          roomId: name,
+          maxNodes: opts.maxNodes ?? 50_000,
+          maxOpsPerMessage: 2_000,
+        }),
         sockets: new Map(),
         connectCount: 0,
         suppressNextAck: false,
@@ -718,7 +728,113 @@ try {
     console.log("ok   [Chromium] Test 10: Two live editors for same note on one page under <StrictMode> (10/10 runs) -> 0 doubled!")
   }
 
-  console.log("\nok   all 10 real-Chromium Playwright browser integration tests passed!")
+  // ── Test 11 (Review Round 3 Must-Fix #1): Switching notes NEVER leaks Note 1 into Note 2! ──
+  {
+    const ctx = await browser.newContext()
+    const page = await ctx.newPage()
+
+    // Case A: No storageKey — switch `url` prop in-place from note-1 to note-2
+    const n1a = "switch-note-1a"
+    const n2a = "switch-note-2a"
+    srv.getRoomState(n2a)
+    await page.goto(`${baseUrl}/?room=${n1a}&strict=1`)
+    await waitForConnected(page)
+    await page.locator("#editor").focus()
+    await page.keyboard.type("SECRET NOTE 1")
+    await page.waitForFunction(() => !window.__fugue.hasUnsyncedOps(), { timeout: 5000 })
+    assert.equal(srv.getRoomState(n1a).room.getText(), "SECRET NOTE 1")
+
+    await page.evaluate((next) => window.__fugue.switchRoom(next), n2a)
+    await waitForConnected(page)
+    await waitForValue(page, "", 5000)
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(srv.getRoomState(n2a).room.getText(), "", "Note 2 received Note 1 text with no storageKey!")
+
+    // Case B: Fixed storageKey — switch `url` prop from note-1b to note-2b
+    const n1b = "switch-note-1b"
+    const n2b = "switch-note-2b"
+    srv.getRoomState(n2b)
+    await page.goto(`${baseUrl}/?room=${n1b}&storageKey=fixed-key&strict=1`)
+    await waitForConnected(page)
+    await page.locator("#editor").focus()
+    await page.keyboard.type("FIXED KEY NOTE 1")
+    await page.waitForFunction(() => !window.__fugue.hasUnsyncedOps(), { timeout: 5000 })
+    assert.equal(srv.getRoomState(n1b).room.getText(), "FIXED KEY NOTE 1")
+
+    await page.evaluate((next) => window.__fugue.switchRoom(next), n2b)
+    await waitForConnected(page)
+    await waitForValue(page, "", 5000)
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(srv.getRoomState(n2b).room.getText(), "", "Note 2 received Note 1 text with fixed storageKey!")
+
+    // Case C: Fixed storageKey + inlineUrl (no urlScope) navigated to note-2c -> roomId mismatch blocks upload!
+    const n1c = "switch-note-1c"
+    const n2c = "switch-note-2c"
+    srv.getRoomState(n2c)
+    await page.goto(`${baseUrl}/?room=${n1c}&storageKey=fixed-inline&inlineUrl=1`)
+    await waitForConnected(page)
+    await page.locator("#editor").focus()
+    await page.keyboard.type("INLINE NOTE 1")
+    await page.waitForFunction(() => !window.__fugue.hasUnsyncedOps(), { timeout: 5000 })
+
+    await page.goto(`${baseUrl}/?room=${n2c}&storageKey=fixed-inline&inlineUrl=1`)
+    await page.waitForFunction(
+      () => window.__fugue?.getRoomMismatch()?.reason === "room_id_mismatch",
+      undefined,
+      { timeout: 5000 },
+    )
+    assert.equal(srv.getRoomState(n2c).room.getText(), "", "Note 2 received Note 1 text despite roomId mismatch!")
+    await ctx.close()
+    console.log("ok   [Chromium] Test 11: Switching notes (no key, fixed key, inlineUrl) -> 0 bytes leaked into Note 2!")
+  }
+
+  // ── Test 12 (Review Round 3 Must-Fix #2): Rejected draft cleared on reload (never resurrects across 3 reloads!) ──
+  {
+    const roomName = "rejected-draft-no-resurrect"
+    const storageKey = "fugue-test-reject-clear"
+    const roomState = srv.getRoomState(roomName, { maxNodes: 6 }) // ROOT + 5 chars max
+    const ctx = await browser.newContext()
+    const page = await ctx.newPage()
+
+    await page.goto(`${baseUrl}/?room=${roomName}&storageKey=${storageKey}&strict=1`)
+    await waitForConnected(page)
+    await page.locator("#editor").focus()
+    await page.keyboard.type("abc")
+    await page.waitForFunction(() => !window.__fugue.hasUnsyncedOps(), { timeout: 5000 })
+    assert.equal(roomState.room.getText(), "abc")
+
+    // Go offline and type 5 more chars (exceeds maxNodes=6), then reload -> rejected once & pruned!
+    await page.evaluate(() => window.__fugue.goOffline())
+    await page.keyboard.type("TOOLONG")
+    await waitForValue(page, "abcTOOLONG")
+
+    await page.reload()
+    await page.waitForFunction(() => window.__fugue?.getRejectedDraft() !== null, undefined, { timeout: 5000 })
+    await waitForValue(page, "abc", 5000)
+
+    // Reload 3 more times -> rejected draft NEVER comes back, and a valid edit "!" syncs cleanly!
+    for (let r = 0; r < 3; r++) {
+      await page.reload()
+      await waitForConnected(page)
+      await new Promise((res) => setTimeout(res, 120))
+      assert.equal(await page.evaluate(() => window.__fugue.getRejectedDraft()), null, `Reload ${r}: rejected draft resurrected!`)
+      assert.equal(await page.locator("#editor").inputValue(), r === 0 ? "abc" : "abc!")
+      if (r === 0) {
+        await page.locator("#editor").focus()
+        await page.evaluate(() => {
+          const el = document.getElementById("editor")
+          el.setSelectionRange(el.value.length, el.value.length)
+        })
+        await page.keyboard.type("!")
+        await page.waitForFunction(() => !window.__fugue.hasUnsyncedOps(), { timeout: 5000 })
+      }
+    }
+    assert.equal(roomState.room.getText(), "abc!")
+    await ctx.close()
+    console.log('ok   [Chromium] Test 12: Rejected offline draft cleared on rejection (0 resurrections across 3 reloads)!')
+  }
+
+  console.log("\nok   all 12 real-Chromium Playwright browser integration tests passed!")
 } finally {
   await browser.close()
   await srv.stop()

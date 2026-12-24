@@ -31,6 +31,7 @@ import {
   DEFAULT_OPS_CHUNK_SIZE,
   SyncClient,
   type RejectedRollbackResult,
+  type RoomMismatchInfo,
   type SyncWelcomeMessage,
 } from "./sync.js"
 import {
@@ -44,8 +45,12 @@ import {
 export interface UseFugueTextareaOptions {
   /** WebSocket endpoint URL (or factory). Pass `null` to run offline/local-only without opening a socket. */
   url: string | (() => string) | null
-  /** Optional storage key for CRDT op-union offline draft persistence. */
+  /** Optional storage key for CRDT op-union offline draft persistence. Include note ID (and pass `userId` for multi-user apps). */
   storageKey?: string
+  /** Optional authenticated user ID — namespaces `storageKey` so another user on the same browser never inherits this user's drafts. */
+  userId?: string
+  /** Optional logical room/note ID enforced against `welcome.roomId` to prevent cross-note uploads. */
+  roomId?: string
   /** Storage backend for `storageKey` (`"local"`, `"session"`, or custom `StorageLike`; default `"local"`). */
   storage?: "local" | "session" | StorageLike | null
   /** Max ops per outbound WebSocket message (default 1,000). */
@@ -56,6 +61,8 @@ export interface UseFugueTextareaOptions {
   readOnly?: boolean
   /** Callback invoked when the server rejects an edit batch and rolls back unsynced ops. */
   onRejected?: (result: RejectedRollbackResult) => void
+  /** Callback invoked when the server's `roomId` or `roomEpoch` mismatches this client's bound room. */
+  onRoomMismatch?: (info: RoomMismatchInfo) => void
 }
 
 export interface FugueTextareaProps {
@@ -80,6 +87,7 @@ export interface UseFugueTextareaResult {
   nodeCount: number
   rejectedDraft: RejectedRollbackResult | null
   dismissRejectedDraft: () => void
+  roomMismatch: RoomMismatchInfo | null
   storageWarningVisible: boolean
   dismissStorageWarning: () => void
   goOffline: () => void
@@ -98,19 +106,34 @@ function resolveStorage(opt: UseFugueTextareaOptions["storage"]): StorageLike | 
   }
 }
 
+function extractUrlScope(url: string | (() => string) | null): string | null {
+  if (typeof url !== "string" || url.length === 0) return null
+  try {
+    const parsed = new URL(url, "http://localhost")
+    return `${parsed.origin}${parsed.pathname}`
+  } catch {
+    return url
+  }
+}
+
 export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueTextareaResult {
   const {
     url,
     storageKey,
+    userId,
+    roomId,
     storage: storageOpt = "local",
     chunkSize = DEFAULT_OPS_CHUNK_SIZE,
     createSocket,
     readOnly = false,
     onRejected,
+    onRoomMismatch,
   } = options
 
   const onRejectedRef = useRef(onRejected)
   onRejectedRef.current = onRejected
+  const onRoomMismatchRef = useRef(onRoomMismatch)
+  onRoomMismatchRef.current = onRoomMismatch
 
   const urlRef = useRef(url)
   urlRef.current = url
@@ -118,32 +141,55 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
   createSocketRef.current = createSocket
   // Stable effect key so passing an inline `url={() => ...}` never triggers reconnect loops
   const urlKey = typeof url === "string" ? url : url ? "__fn__" : null
+  const urlScope = extractUrlScope(url)
 
   const persistenceRef = useRef<StorageSyncPersistence | null>(null)
   const clientRef = useRef<SyncClient | null>(null)
   const initKeyRef = useRef<string | undefined>(undefined)
-
-  if (!clientRef.current || initKeyRef.current !== storageKey) {
-    initKeyRef.current = storageKey
-    const storageObj = storageKey ? resolveStorage(storageOpt) : null
-    const persistence = storageKey ? new StorageSyncPersistence(storageObj, storageKey) : null
-    persistenceRef.current = persistence
-    clientRef.current = persistence?.load() ?? new SyncClient()
-  }
-
-  const client = clientRef.current
-  const driverRef = useRef<WebSocketSyncDriver | null>(null)
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  // Scope client identity to `(storageKey, userId, roomId, urlScope)` so switching
+  // note URLs (with or without a fixed `storageKey`) NEVER reuses note 1's `SyncClient`!
+  const initKey = JSON.stringify([
+    storageKey ?? null,
+    userId ?? null,
+    roomId ?? null,
+    urlScope ?? null,
+  ])
 
   const isComposingRef = useRef(false)
   const pendingWelcomeRef = useRef<SyncWelcomeMessage | null>(null)
   const pendingRemoteOpsRef = useRef<FugueOp[]>([])
   const pendingCaretRef = useRef<{ start: CursorAnchor; end: CursorAnchor } | null>(null)
 
+  if (!clientRef.current || initKeyRef.current !== initKey) {
+    if (clientRef.current && initKeyRef.current !== undefined) {
+      persistenceRef.current?.save(clientRef.current)
+    }
+    initKeyRef.current = initKey
+    const storageObj = storageKey ? resolveStorage(storageOpt) : null
+    const persistence = storageKey
+      ? new StorageSyncPersistence(storageObj, storageKey, {
+          userId,
+          roomId,
+          urlScope: urlScope ?? undefined,
+        })
+      : null
+    persistenceRef.current = persistence
+    clientRef.current = persistence?.load() ?? new SyncClient([], [], { roomId: roomId ?? null })
+    isComposingRef.current = false
+    pendingWelcomeRef.current = null
+    pendingRemoteOpsRef.current = []
+    pendingCaretRef.current = null
+  }
+
+  const client = clientRef.current
+  const driverRef = useRef<WebSocketSyncDriver | null>(null)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+
   const [displayValue, setDisplayValue] = useState<string>(() => client.getText())
   const [status, setStatus] = useState<ConnectionStatus>(url ? "connecting" : "offline")
   const [metaTick, setMetaTick] = useState(0)
   const [rejectedDraft, setRejectedDraft] = useState<RejectedRollbackResult | null>(null)
+  const [roomMismatch, setRoomMismatch] = useState<RoomMismatchInfo | null>(null)
   const [storageWarningVisible, setStorageWarningVisible] = useState<boolean>(
     () => persistenceRef.current?.isWarningVisible() ?? false,
   )
@@ -175,11 +221,19 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
   }, [displayValue, metaTick])
 
   const applyWelcomeNow = useCallback(
-    (msg: SyncWelcomeMessage): { chunks: FugueOp[][] } => {
+    (
+      msg: SyncWelcomeMessage,
+    ): { chunks: FugueOp[][]; mismatch: RoomMismatchInfo | null } => {
       const curClient = clientRef.current!
       const prevText = curClient.getText()
       const anchors = captureCaret()
       const res = curClient.onWelcome(msg, chunkSize)
+      if (res.mismatch) {
+        setRoomMismatch(res.mismatch)
+        setMetaTick((t) => t + 1)
+        return { chunks: [], mismatch: res.mismatch }
+      }
+      setRoomMismatch(null)
       const nextText = curClient.getText()
       if (nextText !== prevText) {
         if (anchors) pendingCaretRef.current = anchors
@@ -190,7 +244,7 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
       } else {
         setMetaTick((t) => t + 1)
       }
-      return { chunks: res.chunks }
+      return { chunks: res.chunks, mismatch: null }
     },
     [captureCaret, chunkSize],
   )
@@ -220,6 +274,8 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
     const curClient = clientRef.current!
     const persistence = persistenceRef.current
     setDisplayValue(curClient.getText())
+    setRejectedDraft(null)
+    setRoomMismatch(curClient.getRoomMismatch())
     setStorageWarningVisible(persistence?.isWarningVisible() ?? false)
 
     const unsubWarning = persistence
@@ -274,6 +330,10 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
           })
           onRejectedRef.current?.(result)
         },
+        onRoomMismatch: (info) => {
+          setRoomMismatch(info)
+          onRoomMismatchRef.current?.(info)
+        },
       })
       driverRef.current = driver
       driver.connect()
@@ -289,7 +349,7 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
       driver?.destroy()
       if (driverRef.current === driver) driverRef.current = null
     }
-  }, [urlKey, storageKey, chunkSize, applyWelcomeNow, applyRemoteOpsNow])
+  }, [urlKey, initKey, chunkSize, applyWelcomeNow, applyRemoteOpsNow])
 
   const onChange = useCallback(
     (e: ChangeEvent<HTMLTextAreaElement>) => {
@@ -340,7 +400,13 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
 
       if (bufferedWelcome) {
         const wRes = curClient.onWelcome(bufferedWelcome, chunkSize)
-        driverRef.current?.sendChunks(wRes.chunks)
+        if (wRes.mismatch) {
+          setRoomMismatch(wRes.mismatch)
+          driverRef.current?.goOffline()
+          onRoomMismatchRef.current?.(wRes.mismatch)
+        } else {
+          driverRef.current?.sendChunks(wRes.chunks)
+        }
       }
       if (bufferedOps.length > 0) {
         curClient.onRemoteOps(bufferedOps)
@@ -427,6 +493,7 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
     nodeCount: client.getNodeCount(),
     rejectedDraft,
     dismissRejectedDraft,
+    roomMismatch,
     storageWarningVisible,
     dismissStorageWarning,
     goOffline,

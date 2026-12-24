@@ -115,6 +115,7 @@ function createProtocolDriver() {
   let wireToServer = null
   let wireAck = null
   let wireBroadcast = null
+  let wireRejected = null
   let staleWireById = null
   let currentSessionId = null
   let staleSessionByReplica = null
@@ -162,6 +163,7 @@ function createProtocolDriver() {
         wireToServer = { a: [], b: [], c: [] }
         wireAck = { a: [], b: [], c: [] }
         wireBroadcast = { a: [], b: [], c: [] }
+        wireRejected = { a: null, b: null, c: null }
         staleWireById = new Map()
         staleSessionByReplica = new Map()
         currentSessionId = { a: null, b: null, c: null }
@@ -203,6 +205,7 @@ function createProtocolDriver() {
         wireToServer[c] = [...wRes.opsToSend]
         wireAck[c] = []
         wireBroadcast[c] = []
+        wireRejected[c] = null
         return
       }
 
@@ -231,9 +234,8 @@ function createProtocolDriver() {
         if (!startedPersist) {
           const res = await promise
           if (!res.ok && res.rejected) {
-            wireAck[c] = []
-            wireBroadcast[c] = []
-            if (clients[c]) clients[c].onRejected(res.rejected)
+            // Queue async `rejected(fullOps)` message onto the wire (delivered later by `deliverRejected`!)
+            wireRejected[c] = res.rejected
           } else if (res.ok) {
             // Idempotent duplicate batch (no new persist needed) -> resolve in serverFinishPersist
             pendingPersist = {
@@ -290,6 +292,7 @@ function createProtocolDriver() {
           wireToServer[c] = []
           wireAck[c] = []
           wireBroadcast[c] = []
+          wireRejected[c] = null
         }
         return
       }
@@ -319,7 +322,8 @@ function createProtocolDriver() {
         const c = picks.c
         const keys = wireAck[c]
         wireAck[c] = []
-        clients[c].onAck(keys)
+        const res = clients[c].onAck(keys)
+        if (res.needsResync) clients[c].onDisconnect()
         return
       }
 
@@ -328,6 +332,21 @@ function createProtocolDriver() {
         const ops = wireBroadcast[c]
         wireBroadcast[c] = []
         clients[c].onRemoteOps(ops)
+        return
+      }
+
+      if (action === "deliverRejected") {
+        const c = picks.c
+        const msg = wireRejected[c]
+        wireRejected[c] = null
+        if (!msg) throw new Error(`deliverRejected called with no pending reject for ${c}`)
+        for (const op of wireToServer[c]) {
+          if (op.tag === "insert") staleWireById.set(`${c}:${idStr(op.id)}`, { sender: c, op })
+        }
+        wireToServer[c] = []
+        wireAck[c] = []
+        wireBroadcast[c] = []
+        clients[c].onRejected(msg)
         return
       }
 
@@ -343,6 +362,7 @@ function createProtocolDriver() {
         wireToServer[c] = []
         wireAck[c] = []
         wireBroadcast[c] = []
+        wireRejected[c] = null
         return
       }
 
@@ -364,6 +384,7 @@ function createProtocolDriver() {
           wireToServer[c] = []
           wireAck[c] = []
           wireBroadcast[c] = []
+          wireRejected[c] = null
         }
         return
       }
@@ -375,6 +396,7 @@ function createProtocolDriver() {
         wireToServer.c = []
         wireAck.c = []
         wireBroadcast.c = []
+        wireRejected.c = null
         return
       }
 
@@ -389,10 +411,12 @@ function createProtocolDriver() {
         wireToServer.b = []
         wireAck.b = []
         wireBroadcast.b = []
+        wireRejected.b = null
         clients.c = SyncClient.load(saved, { replicaId: 4 })
         wireToServer.c = []
         wireAck.c = []
         wireBroadcast.c = []
+        wireRejected.c = null
         return
       }
 
@@ -428,8 +452,10 @@ function createProtocolDriver() {
 
         if (
           client.isConnected() &&
+          !wireRejected[c] &&
           !client.hasUnsyncedOps() &&
           wireToServer[c].length === 0 &&
+          wireAck[c].length === 0 &&
           wireBroadcast[c].length === 0
         ) {
           if (text !== serverText || !FugueDoc.treesEqual(doc, serverDoc)) {
@@ -472,6 +498,7 @@ const res = await runQuintMBT({
     "serverDeliverStaleOp",
     "deliverAck",
     "deliverBroadcast",
+    "deliverRejected",
     "silentDrop",
     "roomRestart",
     "cloneLiveTab",

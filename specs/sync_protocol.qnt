@@ -13,11 +13,12 @@
 //   3. Half-open old sockets delivering late packets AFTER BOTH silent drops AND tab reloads
 //   4. Live cloned tab & two live editors on one page sharing localStorage (NO Web Locks!)
 //   5. Room restart / DO eviction dropping uncommitted writes (NO server replica counter!)
-//   6. Read-only viewer RBAC revocation, server rejection & monotonic counter floor
+//   6. Read-only viewer RBAC revocation, ASYNC rejection delivery (stale rollback snapshot
+//      racing with later server commits!), post-rejection resync `hello`, & monotonic counter floor
 //
 // Verified THREE ways:
 //   - Exhaustively over 100% of reachable states via TLC (`npm run quint:verify`)
-//   - Mutation-tested (`npm run test:mutate`) proving TLC catches 6/6 real protocol bugs
+//   - Mutation-tested (`npm run test:mutate`) proving TLC catches 7/7 real protocol bugs
 //   - Replayed losslessly against real `SyncClient` + `SyncRoom` over 400 MBT traces (`npm run test:sync-mbt`)
 
 module sync_protocol {
@@ -53,6 +54,10 @@ module sync_protocol {
   var inFlightToServer: str -> Set[WireOp]
   var inFlightAck: str -> Set[OpId]
   var inFlightBroadcast: str -> Set[WireOp]
+  // Async in-flight `rejected(fullOps)` message carrying the snapshot taken at rejection time
+  // (can arrive AFTER newer server commits, requiring a fresh `hello` resync after rollback!)
+  var hasPendingReject: str -> bool
+  var pendingRejectOps: str -> Set[WireOp]
 
   // Ghost state for exact safety, RBAC, and non-duplication invariants
   var allMintedOps: Set[WireOp]
@@ -95,6 +100,8 @@ module sync_protocol {
     inFlightToServer' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
     inFlightAck' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
     inFlightBroadcast' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
+    hasPendingReject' = Map("a" -> false, "b" -> false, "c" -> false),
+    pendingRejectOps' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
 
     allMintedOps' = Set(),
     ackedIntents' = Set(),
@@ -133,6 +140,8 @@ module sync_protocol {
       clientReplica' = clientReplica,
       inFlightAck' = inFlightAck,
       inFlightBroadcast' = inFlightBroadcast,
+      hasPendingReject' = hasPendingReject,
+      pendingRejectOps' = pendingRejectOps,
       ackedIntents' = ackedIntents,
       rejectedIntents' = rejectedIntents,
       unauthorizedCommits' = unauthorizedCommits,
@@ -158,6 +167,8 @@ module sync_protocol {
       inFlightToServer' = inFlightToServer.set(c, toSend),
       inFlightAck' = inFlightAck.set(c, Set()),
       inFlightBroadcast' = inFlightBroadcast.set(c, Set()),
+      hasPendingReject' = hasPendingReject.set(c, false),
+      pendingRejectOps' = pendingRejectOps.set(c, Set()),
       serverOps' = serverOps,
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
@@ -175,14 +186,17 @@ module sync_protocol {
     }
   }
 
-  // 3a. Server begins processing in-flight ops batch from client `c` (`handleOpsAsync`)
+  // 3a. Server begins processing in-flight ops batch from client `c` (`handleOpsAsync`).
+  //     When rejected, server enqueues an ASYNC `rejected(fullOps)` snapshot onto the wire
+  //     (delivered later by `deliverRejected`, allowing concurrent commits to race ahead!).
   action serverStartPersist(c: str): bool = all {
     persistingOps.size() == 0,
     clientConnected.get(c),
     inFlightToServer.get(c).size() > 0,
     val batch = inFlightToServer.get(c)
-    // RBAC `canWrite` check + Dafny-verified `applyOpBatchChecked` conflict check
-    val allowed = serverWriteAllowed.get(c) and noConflictingIds(batch, serverOps)
+    // RBAC `canWrite` check + Dafny-verified `applyOpBatchChecked` causal & conflict check
+    val causalOk = batch.forall(op => op.deps.subseteq(serverOps.union(batch).map(x => x.id)))
+    val allowed = serverWriteAllowed.get(c) and causalOk and noConflictingIds(batch, serverOps)
     if (allowed) all {
       persistingClient' = c,
       persistingOps' = batch,
@@ -200,38 +214,79 @@ module sync_protocol {
       clientUnacked' = clientUnacked,
       inFlightAck' = inFlightAck,
       inFlightBroadcast' = inFlightBroadcast,
+      hasPendingReject' = hasPendingReject,
+      pendingRejectOps' = pendingRejectOps,
       allMintedOps' = allMintedOps,
       ackedIntents' = ackedIntents,
       rejectedIntents' = rejectedIntents,
       unauthorizedCommits' = unauthorizedCommits,
       nextIntent' = nextIntent,
-    } else {
-      // Permanent policy rejection: roll back client to `serverOps`, PRESERVE monotonic counter floor!
-      val rolledBack = clientUnacked.get(c).map(op => op.intent)
-      all {
-        serverOps' = serverOps,
-        restartsLeft' = restartsLeft,
-        serverWriteAllowed' = serverWriteAllowed,
-        persistingClient' = persistingClient,
-        persistingOps' = persistingOps,
-        persistingUnauthorized' = persistingUnauthorized,
-        staleWireOps' = staleWireOps,
-        clientAlive' = clientAlive,
-        clientConnected' = clientConnected,
-        clientReplica' = clientReplica,
-        // NEVER reset clientCounter on rejection!
-        clientCounter' = clientCounter,
-        clientOps' = clientOps.set(c, serverOps),
-        clientUnacked' = clientUnacked.set(c, Set()),
-        inFlightToServer' = inFlightToServer.set(c, Set()),
-        inFlightAck' = inFlightAck.set(c, Set()),
-        inFlightBroadcast' = inFlightBroadcast.set(c, Set()),
-        allMintedOps' = allMintedOps,
-        ackedIntents' = ackedIntents,
-        rejectedIntents' = rejectedIntents.union(rolledBack),
-        unauthorizedCommits' = unauthorizedCommits,
-        nextIntent' = nextIntent,
-      }
+    } else all {
+      not(hasPendingReject.get(c)),
+      // Permanent policy rejection: send snapshot onto wire (delivered asynchronously!)
+      hasPendingReject' = hasPendingReject.set(c, true),
+      pendingRejectOps' = pendingRejectOps.set(c, serverOps),
+      inFlightToServer' = inFlightToServer.set(c, Set()),
+      serverOps' = serverOps,
+      restartsLeft' = restartsLeft,
+      serverWriteAllowed' = serverWriteAllowed,
+      persistingClient' = persistingClient,
+      persistingOps' = persistingOps,
+      persistingUnauthorized' = persistingUnauthorized,
+      staleWireOps' = staleWireOps,
+      clientAlive' = clientAlive,
+      clientConnected' = clientConnected,
+      clientReplica' = clientReplica,
+      clientCounter' = clientCounter,
+      clientOps' = clientOps,
+      clientUnacked' = clientUnacked,
+      inFlightAck' = inFlightAck,
+      inFlightBroadcast' = inFlightBroadcast,
+      allMintedOps' = allMintedOps,
+      ackedIntents' = ackedIntents,
+      rejectedIntents' = rejectedIntents,
+      unauthorizedCommits' = unauthorizedCommits,
+      nextIntent' = nextIntent,
+    }
+  }
+
+  // 3d. Client receives async `rejected(fullOps)` message:
+  //     - Rolls back to the received snapshot (which may now be STALE if newer ops committed!)
+  //     - Preserves monotonic `clientCounter` floor (NEVER resets counter!)
+  //     - Transitions `clientConnected = false` until a fresh `hello` -> `welcome` resync completes!
+  action deliverRejected(c: str): bool = all {
+    clientAlive.get(c),
+    clientConnected.get(c),
+    hasPendingReject.get(c),
+    val snap = pendingRejectOps.get(c)
+    val rolledBack = clientUnacked.get(c).map(op => op.intent)
+    val oldWire = inFlightToServer.get(c).map(op => { sender: c, op: op })
+    all {
+      hasPendingReject' = hasPendingReject.set(c, false),
+      pendingRejectOps' = pendingRejectOps.set(c, Set()),
+      staleWireOps' = staleWireOps.union(oldWire),
+      // Trigger post-rejection resync (`hello` -> `welcome`) before client is considered synced!
+      clientConnected' = clientConnected.set(c, false),
+      // NEVER reset clientCounter on rejection!
+      clientCounter' = clientCounter,
+      clientOps' = clientOps.set(c, snap),
+      clientUnacked' = clientUnacked.set(c, Set()),
+      inFlightToServer' = inFlightToServer.set(c, Set()),
+      inFlightAck' = inFlightAck.set(c, Set()),
+      inFlightBroadcast' = inFlightBroadcast.set(c, Set()),
+      rejectedIntents' = rejectedIntents.union(rolledBack),
+      serverOps' = serverOps,
+      restartsLeft' = restartsLeft,
+      serverWriteAllowed' = serverWriteAllowed,
+      persistingClient' = persistingClient,
+      persistingOps' = persistingOps,
+      persistingUnauthorized' = persistingUnauthorized,
+      clientAlive' = clientAlive,
+      clientReplica' = clientReplica,
+      allMintedOps' = allMintedOps,
+      ackedIntents' = ackedIntents,
+      unauthorizedCommits' = unauthorizedCommits,
+      nextIntent' = nextIntent,
     }
   }
 
@@ -262,6 +317,8 @@ module sync_protocol {
       clientOps' = clientOps,
       clientUnacked' = clientUnacked,
       inFlightToServer' = inFlightToServer,
+      hasPendingReject' = hasPendingReject,
+      pendingRejectOps' = pendingRejectOps,
       allMintedOps' = allMintedOps,
       rejectedIntents' = rejectedIntents,
       nextIntent' = nextIntent,
@@ -275,6 +332,8 @@ module sync_protocol {
       inFlightToServer' = inFlightToServer.set(c, Set()),
       inFlightAck' = inFlightAck.set(c, Set()),
       inFlightBroadcast' = inFlightBroadcast.set(c, Set()),
+      hasPendingReject' = hasPendingReject.set(c, false),
+      pendingRejectOps' = pendingRejectOps.set(c, Set()),
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
       staleWireOps' = staleWireOps,
@@ -324,6 +383,8 @@ module sync_protocol {
       clientUnacked' = clientUnacked,
       inFlightToServer' = inFlightToServer,
       inFlightAck' = inFlightAck,
+      hasPendingReject' = hasPendingReject,
+      pendingRejectOps' = pendingRejectOps,
       allMintedOps' = allMintedOps,
       rejectedIntents' = rejectedIntents,
       unauthorizedCommits' = unauthorizedCommits,
@@ -331,15 +392,20 @@ module sync_protocol {
     }
   }
 
-  // 4. Client receives `ack` for persisted ops
+  // 4. Client receives `ack` for persisted ops.
+  //    If any acked op ID is missing from `clientOps` (e.g. rolled back by a stale rejection
+  //    snapshot while its `persistBatch` was still finishing), trigger resync `hello` (`clientConnected = false`)!
   action deliverAck(c: str): bool = all {
     clientAlive.get(c),
     clientConnected.get(c),
     inFlightAck.get(c).size() > 0,
     val acks = inFlightAck.get(c)
+    val knownIds = clientOps.get(c).map(op => op.id)
+    val needsResync = not(acks.subseteq(knownIds))
     all {
       clientUnacked' = clientUnacked.set(c, clientUnacked.get(c).filter(op => not(acks.contains(op.id)))),
       inFlightAck' = inFlightAck.set(c, Set()),
+      clientConnected' = if (needsResync) clientConnected.set(c, false) else clientConnected,
       serverOps' = serverOps,
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
@@ -348,12 +414,13 @@ module sync_protocol {
       persistingUnauthorized' = persistingUnauthorized,
       staleWireOps' = staleWireOps,
       clientAlive' = clientAlive,
-      clientConnected' = clientConnected,
       clientReplica' = clientReplica,
       clientCounter' = clientCounter,
       clientOps' = clientOps,
       inFlightToServer' = inFlightToServer,
       inFlightBroadcast' = inFlightBroadcast,
+      hasPendingReject' = hasPendingReject,
+      pendingRejectOps' = pendingRejectOps,
       allMintedOps' = allMintedOps,
       ackedIntents' = ackedIntents,
       rejectedIntents' = rejectedIntents,
@@ -386,6 +453,8 @@ module sync_protocol {
       clientCounter' = clientCounter,
       inFlightToServer' = inFlightToServer,
       inFlightAck' = inFlightAck,
+      hasPendingReject' = hasPendingReject,
+      pendingRejectOps' = pendingRejectOps,
       allMintedOps' = allMintedOps,
       ackedIntents' = ackedIntents,
       rejectedIntents' = rejectedIntents,
@@ -404,6 +473,8 @@ module sync_protocol {
       staleWireOps' = if (dropInFlight) staleWireOps else staleWireOps.union(inFlightToServer.get(c).map(op => { sender: c, op: op })),
       inFlightAck' = inFlightAck.set(c, Set()),
       inFlightBroadcast' = inFlightBroadcast.set(c, Set()),
+      hasPendingReject' = hasPendingReject.set(c, false),
+      pendingRejectOps' = pendingRejectOps.set(c, Set()),
       serverOps' = serverOps,
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
@@ -437,6 +508,8 @@ module sync_protocol {
       inFlightToServer' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
       inFlightAck' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
       inFlightBroadcast' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
+      hasPendingReject' = Map("a" -> false, "b" -> false, "c" -> false),
+      pendingRejectOps' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
       serverOps' = serverOps,
       serverWriteAllowed' = serverWriteAllowed,
       clientAlive' = clientAlive,
@@ -469,6 +542,8 @@ module sync_protocol {
       inFlightToServer' = inFlightToServer.set("c", Set()),
       inFlightAck' = inFlightAck.set("c", Set()),
       inFlightBroadcast' = inFlightBroadcast.set("c", Set()),
+      hasPendingReject' = hasPendingReject.set("c", false),
+      pendingRejectOps' = pendingRejectOps.set("c", Set()),
       serverOps' = serverOps,
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
@@ -502,6 +577,8 @@ module sync_protocol {
       inFlightToServer' = inFlightToServer.set("b", Set()).set("c", Set()),
       inFlightAck' = inFlightAck.set("b", Set()).set("c", Set()),
       inFlightBroadcast' = inFlightBroadcast.set("b", Set()).set("c", Set()),
+      hasPendingReject' = hasPendingReject.set("b", false).set("c", false),
+      pendingRejectOps' = pendingRejectOps.set("b", Set()).set("c", Set()),
       serverOps' = serverOps,
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
@@ -535,6 +612,8 @@ module sync_protocol {
     inFlightToServer' = inFlightToServer,
     inFlightAck' = inFlightAck,
     inFlightBroadcast' = inFlightBroadcast,
+    hasPendingReject' = hasPendingReject,
+    pendingRejectOps' = pendingRejectOps,
     allMintedOps' = allMintedOps,
     ackedIntents' = ackedIntents,
     rejectedIntents' = rejectedIntents,
@@ -560,6 +639,8 @@ module sync_protocol {
     deliverAck(c),
     nondet c = CLIENTS.oneOf()
     deliverBroadcast(c),
+    nondet c = CLIENTS.oneOf()
+    deliverRejected(c),
     nondet c = CLIENTS.oneOf()
     nondet drop = Set(true, false).oneOf()
     silentDrop(c, drop),
@@ -618,8 +699,10 @@ module sync_protocol {
     CLIENTS.forall(c =>
       (clientAlive.get(c) and
        clientConnected.get(c) and
+       not(hasPendingReject.get(c)) and
        clientUnacked.get(c).size() == 0 and
        inFlightToServer.get(c).size() == 0 and
+       inFlightAck.get(c).size() == 0 and
        inFlightBroadcast.get(c).size() == 0) implies
         clientOps.get(c) == serverOps
     )

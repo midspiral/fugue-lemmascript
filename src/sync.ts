@@ -82,6 +82,10 @@ export type SyncServerMessage =
       type: "welcome"
       delta: FugueOp[]
       serverSyncState: SyncState
+      /** Optional logical room/note ID enforced by `SyncClient` to prevent cross-note uploads. */
+      roomId?: string
+      /** Optional room generation/epoch (changing it prevents stale clients from undoing a server purge/restore). */
+      roomEpoch?: string
     }
   | { type: "ops"; ops: FugueOp[] }
   | { type: "ack"; keys: string[] }
@@ -90,18 +94,32 @@ export type SyncServerMessage =
 export type SyncWelcomeMessage = Extract<SyncServerMessage, { type: "welcome" }>
 export type SyncRejectedMessage = Extract<SyncServerMessage, { type: "rejected" }>
 
+export interface RoomMismatchInfo {
+  reason: "room_id_mismatch" | "room_epoch_mismatch"
+  expectedRoomId: string | null
+  actualRoomId: string | null
+  expectedRoomEpoch: string | null
+  actualRoomEpoch: string | null
+}
+
 export interface RejectedRollbackResult {
   reason: string
   /** Concatenated text of unacked local insert ops that were rolled back (for user copy/recovery). */
   rejectedText: string
+  /** Exact unacked ops that were rolled back (used by persistence to clear loaded rejected drafts). */
+  rejectedOps: FugueOp[]
   /** Full local document text immediately before rollback. */
   previousText: string
   /** Canonical server document text after rollback. */
   restoredText: string
+  /** Fresh `hello` handshake message to send immediately so any in-flight accepted ops resync cleanly. */
+  resyncHello: Extract<SyncClientMessage, { type: "hello" }>
 }
 
 interface SerializedSyncClient {
-  version: 4
+  version: 5
+  roomId?: string | null
+  roomEpoch?: string | null
   committedOps: FugueOp[]
   unsyncedOps: FugueOp[]
 }
@@ -179,7 +197,23 @@ export function parseServerMessage(
     })
     const serverSyncState = parseSyncState(raw.serverSyncState)
     if (!delta || !serverSyncState) return null
-    return { type: "welcome", delta, serverSyncState }
+    let roomId: string | undefined
+    if ("roomId" in raw && raw.roomId !== undefined) {
+      if (typeof raw.roomId !== "string" || raw.roomId.length === 0) return null
+      roomId = raw.roomId
+    }
+    let roomEpoch: string | undefined
+    if ("roomEpoch" in raw && raw.roomEpoch !== undefined) {
+      if (typeof raw.roomEpoch !== "string" || raw.roomEpoch.length === 0) return null
+      roomEpoch = raw.roomEpoch
+    }
+    return {
+      type: "welcome",
+      delta,
+      serverSyncState,
+      ...(roomId !== undefined ? { roomId } : {}),
+      ...(roomEpoch !== undefined ? { roomEpoch } : {}),
+    }
   }
   if (raw.type === "ops") {
     const ops = parseFugueOps(raw.ops, {
@@ -220,6 +254,9 @@ export class SyncClient {
   private doc: FugueDoc
   private readonly replicaId: number
   private readonly instanceId: string
+  private roomId: string | null
+  private roomEpoch: string | null
+  private roomMismatch: RoomMismatchInfo | null = null
   private unackedOps: FugueOp[] = []
   private unackedKeys = new Set<string>()
   private lastServerSyncState: SyncState | null = null
@@ -232,10 +269,17 @@ export class SyncClient {
   constructor(
     committedOps: FugueOp[] = [],
     unsyncedOps: FugueOp[] = [],
-    options: { replicaId?: number; instanceId?: string } = {},
+    options: {
+      replicaId?: number
+      instanceId?: string
+      roomId?: string | null
+      roomEpoch?: string | null
+    } = {},
   ) {
     this.replicaId = options.replicaId ?? generateReplicaId()
     this.instanceId = options.instanceId ?? makeInstanceId()
+    this.roomId = options.roomId ?? null
+    this.roomEpoch = options.roomEpoch ?? null
     this.doc = new FugueDoc(this.replicaId)
     if (committedOps.length > 0 && unsyncedOps.length > 0) {
       this.doc.applyRemoteOps([...committedOps, ...unsyncedOps])
@@ -278,6 +322,18 @@ export class SyncClient {
 
   getInstanceId(): string {
     return this.instanceId
+  }
+
+  getRoomId(): string | null {
+    return this.roomId
+  }
+
+  getRoomEpoch(): string | null {
+    return this.roomEpoch
+  }
+
+  getRoomMismatch(): RoomMismatchInfo | null {
+    return this.roomMismatch
   }
 
   getText(): string {
@@ -489,8 +545,9 @@ export class SyncClient {
 
   /**
    * Handle `welcome` from `SyncRoom` (direct execution of Dafny Theorem 18 `ExportDeltaConverges`):
-   *   1. Apply `msg.delta` directly to `this.doc` (preserving undo/redo & cursor anchors!).
-   *   2. Export exact missing ops via `this.doc.exportDelta(msg.serverSyncState)` — never remapping IDs.
+   *   1. Verify `roomId` and `roomEpoch` (refusing to sync or upload ops on mismatch!).
+   *   2. Apply `msg.delta` directly to `this.doc` (preserving undo/redo & cursor anchors!).
+   *   3. Export exact missing ops via `this.doc.exportDelta(msg.serverSyncState)` — never remapping IDs.
    */
   onWelcome(
     msg: SyncWelcomeMessage,
@@ -498,7 +555,43 @@ export class SyncClient {
   ): {
     opsToSend: FugueOp[]
     chunks: FugueOp[][]
+    mismatch: RoomMismatchInfo | null
   } {
+    const incomingRoomId = msg.roomId ?? null
+    const incomingRoomEpoch = msg.roomEpoch ?? null
+
+    if (this.roomId !== null && incomingRoomId !== this.roomId) {
+      const mismatch: RoomMismatchInfo = {
+        reason: "room_id_mismatch",
+        expectedRoomId: this.roomId,
+        actualRoomId: incomingRoomId,
+        expectedRoomEpoch: this.roomEpoch,
+        actualRoomEpoch: incomingRoomEpoch,
+      }
+      this.connected = false
+      this.roomMismatch = mismatch
+      this.notify()
+      return { opsToSend: [], chunks: [], mismatch }
+    }
+
+    if (this.roomEpoch !== null && incomingRoomEpoch !== this.roomEpoch) {
+      const mismatch: RoomMismatchInfo = {
+        reason: "room_epoch_mismatch",
+        expectedRoomId: this.roomId,
+        actualRoomId: incomingRoomId,
+        expectedRoomEpoch: this.roomEpoch,
+        actualRoomEpoch: incomingRoomEpoch,
+      }
+      this.connected = false
+      this.roomMismatch = mismatch
+      this.notify()
+      return { opsToSend: [], chunks: [], mismatch }
+    }
+
+    if (incomingRoomId !== null) this.roomId = incomingRoomId
+    if (incomingRoomEpoch !== null) this.roomEpoch = incomingRoomEpoch
+    this.roomMismatch = null
+
     if (msg.delta.length > 0) {
       this.doc.applyDelta(msg.delta)
     }
@@ -515,6 +608,7 @@ export class SyncClient {
     return {
       opsToSend,
       chunks: chunkOps(opsToSend, chunkSize),
+      mismatch: null,
     }
   }
 
@@ -548,9 +642,13 @@ export class SyncClient {
     return { applied: res.applied }
   }
 
-  /** Called when the room confirms our ops were durably persisted. */
-  onAck(keys: string[]): void {
-    if (keys.length === 0) return
+  /**
+   * Called when the room confirms our ops were durably persisted.
+   * Also checks that every acked op is present in `this.doc` (returning `needsResync: true`
+   * if an ack arrives for an op rolled back by an earlier stale rejection snapshot!).
+   */
+  onAck(keys: string[]): { needsResync: boolean } {
+    if (keys.length === 0) return { needsResync: false }
     const acked = new Set(keys)
     let changed = false
     const remaining: FugueOp[] = []
@@ -564,22 +662,52 @@ export class SyncClient {
         remainingKeys.add(k)
       }
     }
+
+    const tree = this.doc.getTree()
+    let needsResync = false
+    for (const key of acked) {
+      const parts = key.split(":")
+      if (parts.length !== 3) continue
+      const kind = parts[0]
+      const replica = Number(parts[1])
+      const counter = Number(parts[2])
+      if (!Number.isSafeInteger(replica) || !Number.isSafeInteger(counter)) continue
+      const idx = binaryFindNode(tree, { replica, counter })
+      if (kind === "I") {
+        if (idx < 0) {
+          needsResync = true
+          break
+        }
+      } else if (kind === "D") {
+        if (idx < 0 || !tree[idx].deleted) {
+          needsResync = true
+          break
+        }
+      }
+    }
+
     if (changed) {
       this.unackedOps = remaining
       this.unackedKeys = remainingKeys
       this.committedRevision += 1
       this.notify()
     }
+    return { needsResync }
   }
 
   /**
    * Roll back strictly to canonical server state on permanent policy rejection
    * (`canWrite === false` or `maxNodes` cap), preserving the monotonic counter floor
    * on `this.replicaId` so subsequent edits never reuse `(replica, counter)` IDs.
+   *
+   * Sets `connected = false` until a fresh `hello` -> `welcome` resync completes,
+   * preventing silent divergence when another in-flight op was accepted by the server
+   * after the `rejected` snapshot was taken.
    */
   onRejected(msg: SyncRejectedMessage): RejectedRollbackResult {
     const previousText = this.doc.toString()
-    const rejectedText = this.unackedOps
+    const rejectedOps = this.unackedOps.slice()
+    const rejectedText = rejectedOps
       .filter((op): op is Extract<FugueOp, { tag: "insert" }> => op.tag === "insert")
       .map((op) => op.value)
       .join("")
@@ -591,6 +719,7 @@ export class SyncClient {
     }
     this.doc.setMinCounter(prevCounter)
 
+    this.connected = false
     this.rejected = true
     this.lastRejectReason = msg.reason
     this.unackedOps = []
@@ -598,12 +727,15 @@ export class SyncClient {
     this.lastServerSyncState = this.doc.getSyncState()
     this.committedRevision += 1
 
+    const resyncHello = this.createHelloMessage()
     this.notify()
     return {
       reason: msg.reason,
       rejectedText,
+      rejectedOps,
       previousText,
       restoredText: this.doc.toString(),
+      resyncHello,
     }
   }
 
@@ -614,51 +746,75 @@ export class SyncClient {
   }
 
   /**
-   * Serialize committed + unacked ops (NEVER `replicaId`, so reloading or cloning
-   * storage always mints a fresh 52-bit `replicaId` for any future edits while keeping
-   * existing ops' immutable IDs intact).
+   * Serialize committed + unacked ops plus room identity/epoch (NEVER `replicaId`, so
+   * reloading or cloning storage always mints a fresh 52-bit `replicaId` for any future
+   * edits while keeping existing ops' immutable IDs intact).
    */
   save(): string {
     const payload: SerializedSyncClient = {
-      version: 4,
+      version: 5,
+      roomId: this.roomId,
+      roomEpoch: this.roomEpoch,
       committedOps: this.getCommittedOpLog(),
       unsyncedOps: this.unackedOps,
     }
     return JSON.stringify(payload)
   }
 
-  static load(raw: string, options: { replicaId?: number } = {}): SyncClient {
-    const parsed = JSON.parse(raw) as Partial<SerializedSyncClient> & { version?: number }
+  static load(
+    raw: string,
+    options: { replicaId?: number; roomId?: string | null; roomEpoch?: string | null } = {},
+  ): SyncClient {
+    const parsed = JSON.parse(raw) as Partial<SerializedSyncClient>
     if (
-      (parsed.version === 4 || parsed.version === 3) &&
-      Array.isArray(parsed.committedOps) &&
-      Array.isArray(parsed.unsyncedOps)
+      parsed.version !== 5 ||
+      !Array.isArray(parsed.committedOps) ||
+      !Array.isArray(parsed.unsyncedOps)
     ) {
-      const committed = parseFugueOps(parsed.committedOps, {
-        maxOps: 200_000,
-        allowLegacySurrogate: true,
-      })
-      const unsynced = parseFugueOps(parsed.unsyncedOps, {
-        maxOps: 200_000,
-        allowLegacySurrogate: true,
-      })
-      if (!committed || !unsynced) {
-        throw new Error("Invalid serialized SyncClient snapshot")
-      }
-      return new SyncClient(committed, unsynced, options)
+      throw new Error("Invalid serialized SyncClient snapshot (expected version 5)")
     }
-    const freshReplica = options.replicaId ?? generateReplicaId()
-    const legacy = FugueDoc.load(
-      typeof (parsed as { docJson?: unknown }).docJson === "string"
-        ? (parsed as { docJson: string }).docJson
-        : raw,
-      freshReplica,
-    )
-    return new SyncClient([], legacy.getOpLog(), { replicaId: freshReplica })
+    const committed = parseFugueOps(parsed.committedOps, {
+      maxOps: 200_000,
+      allowLegacySurrogate: true,
+    })
+    const unsynced = parseFugueOps(parsed.unsyncedOps, {
+      maxOps: 200_000,
+      allowLegacySurrogate: true,
+    })
+    if (!committed || !unsynced) {
+      throw new Error("Invalid serialized SyncClient snapshot")
+    }
+    const roomId =
+      options.roomId !== undefined
+        ? options.roomId
+        : typeof parsed.roomId === "string" && parsed.roomId.length > 0
+          ? parsed.roomId
+          : null
+    const roomEpoch =
+      options.roomEpoch !== undefined
+        ? options.roomEpoch
+        : typeof parsed.roomEpoch === "string" && parsed.roomEpoch.length > 0
+          ? parsed.roomEpoch
+          : null
+    return new SyncClient(committed, unsynced, {
+      replicaId: options.replicaId,
+      roomId,
+      roomEpoch,
+    })
   }
 }
 
 export interface SyncRoomOptions<TMeta = unknown> {
+  /**
+   * Logical room/note identifier sent in `welcome` so `SyncClient` can refuse to upload
+   * ops from a different note if a client switches URLs or shares a storage key.
+   */
+  roomId?: string
+  /**
+   * Optional server-persisted room generation/epoch sent in `welcome`. Bumping this after a
+   * server-side purge or restore prevents old offline clients from re-uploading purged text.
+   */
+  roomEpoch?: string
   /** Maximum total Fugue tree nodes including tombstones (default: 50_000). Deletes remain allowed at cap. */
   maxNodes?: number
   /** Maximum ops accepted in a single client message (default: 2_000). */
@@ -693,7 +849,11 @@ export type HandleOpsResult =
     }
   | {
       ok: false
-      rejected: SyncRejectedMessage
+      /** Present on permanent policy/validation rejection (client rolls back and resyncs). */
+      rejected?: SyncRejectedMessage
+      /** True when the server should close the socket instead of rolling back client text (e.g. unknown session). */
+      shouldCloseSocket?: boolean
+      reason?: string
     }
 
 export type HandleOpsAsyncResult =
@@ -704,6 +864,7 @@ export type HandleOpsAsyncResult =
       /** Present if `persistBatch` threw; transport should close the socket (1011) so the client reconnects and resends. */
       saveError?: unknown
       shouldCloseSocket?: boolean
+      reason?: string
     }
 
 /**
@@ -719,6 +880,8 @@ export type HandleOpsAsyncResult =
  */
 export class SyncRoom<TMeta = unknown> {
   private doc: FugueDoc
+  private readonly roomId?: string
+  private readonly roomEpoch?: string
   private readonly maxNodes: number
   private readonly maxOpsPerMessage: number
   private readonly canWrite?: (sessionId: string, meta: TMeta | undefined) => boolean
@@ -730,6 +893,8 @@ export class SyncRoom<TMeta = unknown> {
 
   constructor(options: SyncRoomOptions<TMeta> = {}) {
     this.doc = new FugueDoc(1)
+    this.roomId = options.roomId
+    this.roomEpoch = options.roomEpoch
     this.maxNodes = options.maxNodes ?? 50_000
     this.maxOpsPerMessage = options.maxOpsPerMessage ?? 2_000
     this.canWrite = options.canWrite
@@ -760,6 +925,14 @@ export class SyncRoom<TMeta = unknown> {
 
   getDoc(): FugueDoc {
     return this.doc
+  }
+
+  getRoomId(): string | undefined {
+    return this.roomId
+  }
+
+  getRoomEpoch(): string | undefined {
+    return this.roomEpoch
   }
 
   getText(): string {
@@ -825,6 +998,8 @@ export class SyncRoom<TMeta = unknown> {
         type: "welcome",
         delta: this.doc.exportDelta(syncState),
         serverSyncState: this.doc.getSyncState(),
+        ...(this.roomId !== undefined ? { roomId: this.roomId } : {}),
+        ...(this.roomEpoch !== undefined ? { roomEpoch: this.roomEpoch } : {}),
       },
     }
   }
@@ -849,7 +1024,7 @@ export class SyncRoom<TMeta = unknown> {
     rawOps: unknown,
   ):
     | { ok: true; ops: FugueOp[]; ownerId: string | undefined; newReplicas: Set<number> }
-    | { ok: false; rejected: SyncRejectedMessage } {
+    | { ok: false; rejected?: SyncRejectedMessage; shouldCloseSocket?: boolean; reason?: string } {
     const reject = (reason: string): { ok: false; rejected: SyncRejectedMessage } => ({
       ok: false,
       rejected: {
@@ -860,7 +1035,11 @@ export class SyncRoom<TMeta = unknown> {
     })
 
     const session = this.sessions.get(sessionId)
-    if (!session) return reject("unknown session")
+    if (!session) {
+      // Do NOT roll back client edits if a room woke without re-registering `connect()` —
+      // tell the transport to close the socket so the client reconnects and resyncs cleanly.
+      return { ok: false, shouldCloseSocket: true, reason: "unknown session" }
+    }
     if (this.canWrite && !this.canWrite(sessionId, session.meta)) {
       return reject("write permission denied")
     }

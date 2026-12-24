@@ -54,8 +54,14 @@ function deliverChunks(
           }
         }
       }
+    } else if (res.rejected) {
+      const rollback = sender.onRejected(res.rejected)
+      // Simulate transport immediately sending post-rejection `hello` -> `welcome` resync
+      const h = room.handleHello(senderId, rollback.resyncHello)
+      if (h.ok) sender.onWelcome(h.welcome)
+      return rollback
     } else {
-      return sender.onRejected(res.rejected)
+      throw new Error(`Unexpected handleOps close: ${res.reason}`)
     }
   }
   return null
@@ -376,7 +382,7 @@ test("maxNodes cap, RBAC viewer non-interference, getOwnerId cross-user spoofing
     },
   ])
   assert.equal(spoofRes.ok, false)
-  if (!spoofRes.ok) assert.equal(spoofRes.rejected.reason, "replica ownership mismatch")
+  if (!spoofRes.ok) assert.equal(spoofRes.rejected?.reason, "replica ownership mismatch")
 
   rbacRoom.connect("e2", { userId: "alice", role: "editor" })
   const sameUserRes = rbacRoom.handleOps("e2", [
@@ -617,5 +623,138 @@ test("PR review regressions: sync & async handleHello during persistBatch, half-
     assert.ok(dtWelcome < 500, `20k welcome took ${dtWelcome.toFixed(1)}ms`)
     assert.ok(dtLoad < 500, `20k load took ${dtLoad.toFixed(1)}ms`)
     assert.ok(dtReWelcome < 100, `20k empty re-welcome took ${dtReWelcome.toFixed(1)}ms`)
+  }
+})
+
+test("Review Round 3 regressions: roomId/roomEpoch mismatch, post-rejection resync divergence, unknown session close, and v5-only load", async () => {
+  // 1a. roomId mismatch refuses to upload Note 1's text into Note 2!
+  {
+    const room1 = new SyncRoom({ roomId: "note-1" })
+    const room2 = new SyncRoom({ roomId: "note-2" })
+    const client = new SyncClient()
+    connectClient(room1, "s1", client)
+    deliverChunks(room1, "s1", client, client.insert(0, "SECRET NOTE 1").chunks)
+    assert.equal(room1.getText(), "SECRET NOTE 1")
+    assert.equal(client.getRoomId(), "note-1")
+
+    // Reconnect same client (or loaded snapshot) to Note 2 -> MUST refuse to sync!
+    client.onDisconnect()
+    const reloaded = SyncClient.load(client.save())
+    assert.equal(reloaded.getRoomId(), "note-1")
+
+    room2.connect("s2")
+    const h2 = room2.handleHello("s2", reloaded.createHelloMessage())
+    assert.equal(h2.ok, true)
+    if (h2.ok) {
+      const w2 = reloaded.onWelcome(h2.welcome)
+      assert.equal(w2.mismatch?.reason, "room_id_mismatch")
+      assert.equal(w2.mismatch?.expectedRoomId, "note-1")
+      assert.equal(w2.mismatch?.actualRoomId, "note-2")
+      assert.equal(w2.opsToSend.length, 0)
+      assert.equal(w2.chunks.length, 0)
+      assert.equal(reloaded.isConnected(), false)
+      assert.equal(room2.getText(), "")
+    }
+  }
+
+  // 1b. roomEpoch mismatch prevents old offline client from undoing a server purge/restore!
+  {
+    const roomV1 = new SyncRoom({ roomId: "note-1", roomEpoch: "epoch-1" })
+    const client = new SyncClient()
+    connectClient(roomV1, "s1", client)
+    deliverChunks(roomV1, "s1", client, client.insert(0, "purged data").chunks)
+    client.onDisconnect()
+
+    // Server purges note and bumps roomEpoch -> old client MUST NOT re-upload purged text!
+    const roomV2 = new SyncRoom({ roomId: "note-1", roomEpoch: "epoch-2" })
+    roomV2.connect("s2")
+    const h2 = roomV2.handleHello("s2", client.createHelloMessage())
+    assert.equal(h2.ok, true)
+    if (h2.ok) {
+      const w2 = client.onWelcome(h2.welcome)
+      assert.equal(w2.mismatch?.reason, "room_epoch_mismatch")
+      assert.equal(w2.opsToSend.length, 0)
+      assert.equal(client.isConnected(), false)
+      assert.equal(roomV2.getText(), "")
+    }
+  }
+
+  // 2. Post-rejection silent divergence repro: at maxNodes cap with "abc",
+  //    client sends insert "X" AND delete "a" before rejection arrives.
+  //    Server rejects "X" (snapshot "abc") and accepts delete "a" (server "bc").
+  //    Client MUST resync via `resyncHello` (and `onAck` missing-op detection) -> converges to "bc"!
+  {
+    const room = new SyncRoom({ roomId: "cap-note", maxNodes: 4 }) // ROOT + 3 chars
+    const client = new SyncClient()
+    connectClient(room, "c1", client)
+    deliverChunks(room, "c1", client, client.insert(0, "abc").chunks)
+    assert.equal(room.getText(), "abc")
+    assert.equal(room.getNodeCount(), 4)
+
+    // Both messages are sent BEFORE rejection arrives:
+    const insertOverCap = client.insert(3, "X").opsToSend
+    const deleteAllowed = client.delete(0, 1).opsToSend
+
+    const res1 = room.handleOps("c1", insertOverCap)
+    const res2 = room.handleOps("c1", deleteAllowed)
+    assert.equal(res1.ok, false)
+    assert.equal(res2.ok, true)
+    assert.equal(room.getText(), "bc")
+
+    // Client receives stale `rejected("abc")` FIRST:
+    if (res1.ok || !res1.rejected) throw new Error("expected rejected")
+    const rollback = client.onRejected(res1.rejected)
+    assert.equal(client.getText(), "abc")
+    assert.equal(client.isConnected(), false)
+    assert.equal(rollback.rejectedOps.length, 2)
+
+    // Even if ack for `delete a` arrives before resync welcome, `onAck` detects missing op!
+    if (!res2.ok) throw new Error("expected ok")
+    const ackRes = client.onAck(res2.ack.keys)
+    assert.equal(ackRes.needsResync, true)
+
+    // Sending `resyncHello` converges client to server's "bc" bit-for-bit!
+    const hResync = room.handleHello("c1", rollback.resyncHello)
+    assert.equal(hResync.ok, true)
+    if (hResync.ok) {
+      const wResync = client.onWelcome(hResync.welcome)
+      assert.equal(wResync.mismatch, null)
+      assert.equal(wResync.opsToSend.length, 0)
+    }
+    assert.equal(client.isConnected(), true)
+    assert.equal(client.getText(), "bc")
+    assert.equal(FugueDoc.treesEqual(client.getDoc(), room.getDoc()), true)
+  }
+
+  // 3. "Unknown session" closes socket instead of rolling back client edits!
+  {
+    const room = new SyncRoom({ roomId: "wake-note" })
+    const c = new SyncClient()
+    const ops = c.insert(0, "keep me").ops
+    const syncRes = room.handleOps("unregistered", ops)
+    assert.equal(syncRes.ok, false)
+    if (!syncRes.ok) {
+      assert.equal(syncRes.shouldCloseSocket, true)
+      assert.equal(syncRes.rejected, undefined)
+      assert.equal(syncRes.reason, "unknown session")
+    }
+    const asyncRes = await room.handleOpsAsync("unregistered", ops, () => {})
+    assert.equal(asyncRes.ok, false)
+    if (!asyncRes.ok) {
+      assert.equal(asyncRes.shouldCloseSocket, true)
+      assert.equal(asyncRes.rejected, undefined)
+      assert.equal(asyncRes.reason, "unknown session")
+    }
+  }
+
+  // 4. Legacy v3/v4 SyncClient snapshots (which shared replica 999999999) are rejected
+  {
+    assert.throws(() =>
+      SyncClient.load(JSON.stringify({ version: 4, committedOps: [], unsyncedOps: [] })),
+    )
+    assert.throws(() =>
+      SyncClient.load(JSON.stringify({ version: 3, committedOps: [], unsyncedOps: [] })),
+    )
+    assert.throws(() => SyncClient.load(JSON.stringify({ docJson: "{}" })))
   }
 })

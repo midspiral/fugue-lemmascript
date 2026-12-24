@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
@@ -26,6 +26,15 @@ jobs:
         uses: dafny-lang/setup-dafny-action@v1
         with:
           dafny-version: '4.11.0'
+
+      - name: Setup Z3 4.16.0 (pinned solver for Dafny)
+        run: |
+          mkdir -p .tooling/z3
+          curl -fsSL -o /tmp/z3-4.16.0.zip https://github.com/Z3Prover/z3/releases/download/z3-4.16.0/z3-4.16.0-x64-glibc-2.39.zip
+          unzip -q /tmp/z3-4.16.0.zip -d .tooling/z3
+          rm -f /tmp/z3-4.16.0.zip
+          chmod +x .tooling/z3/z3-4.16.0-x64-glibc-2.39/bin/z3
+          .tooling/z3/z3-4.16.0-x64-glibc-2.39/bin/z3 --version
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
@@ -71,6 +80,7 @@ jobs:
         env:
           LEMMASCRIPT_ROOT: ${{ github.workspace }}/.tooling/LemmaScript
           LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/.tooling/lemmascript-quint
+          DAFNY_SOLVER_PATH: ${{ github.workspace }}/.tooling/z3/z3-4.16.0-x64-glibc-2.39/bin/z3
         run: npm run verify:all
 
       - name: Smoke-test plain Node ESM dist export

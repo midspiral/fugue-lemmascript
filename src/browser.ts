@@ -21,8 +21,10 @@ import {
   DEFAULT_OPS_CHUNK_SIZE,
   SyncClient,
   buildSyncStateKnownChecker,
+  fugueOpKey,
   parseServerMessage,
   type RejectedRollbackResult,
+  type RoomMismatchInfo,
   type SyncWelcomeMessage,
 } from "./sync.js"
 import { chunkOps, parseFugueOps } from "./validate.js"
@@ -39,6 +41,9 @@ interface StoredMeta {
   version: 5
   committedCount: number
   draftIds: string[]
+  roomId?: string | null
+  roomEpoch?: string | null
+  urlScope?: string | null
 }
 
 interface StoredOpsPayload {
@@ -46,34 +51,55 @@ interface StoredOpsPayload {
   ops: FugueOp[]
 }
 
+export interface StorageSyncPersistenceOptions {
+  /**
+   * Optional user/principal ID — namespaces storage keys so a second user on the
+   * same browser never inherits the first user's offline draft (important when
+   * `SyncRoom` uses `getOwnerId`).
+   */
+  userId?: string
+  /** Optional logical room/note ID — refuses to load stored data for a different room. */
+  roomId?: string
+  /** Optional URL scope (origin + pathname) — refuses to load stored data written for another note endpoint. */
+  urlScope?: string
+}
+
 /**
  * CRDT op-union persistence wrapper for `SyncClient`.
  *
- * Layout:
- *   - `${key}`: committed baseline `{ version: 5, ops }` — written ONLY when
- *     `committedRevision` advances and committed ops grew (skipping the 20k-op
- *     blob completely on local keystrokes!).
- *   - `${key}:meta`: tiny `{ version: 5, committedCount, draftIds }` (~50 bytes).
+ * Layout (version 5 only — legacy v1-v4 formats are intentionally ignored):
+ *   - `${key}`: committed baseline `{ version: 5, ops }` — written ONLY after the tiny
+ *     per-instance draft is safely persisted, and ONLY when `committedRevision` advances
+ *     (skipping the large committed blob completely on local keystrokes, and preserving
+ *     small offline drafts even if a 40k-char baseline exceeds browser storage quota).
+ *   - `${key}:meta`: tiny `{ version: 5, committedCount, draftIds, roomId, roomEpoch, urlScope }`.
  *   - `${key}:draft:${instanceId}`: tiny per-instance unacked ops `{ version: 5, ops }`.
  *
  * On `load()`, unions `${key}` + ALL stored `${key}:draft:*` op logs into a fresh
- * `SyncClient` (with a brand-new 52-bit `replicaId`). Because op IDs are immutable,
- * unioning drafts from multiple closed offline tabs or live concurrent editors
- * restores EVERY offline edit with zero doubling and zero Web Locks.
+ * `SyncClient` (with a brand-new 52-bit `replicaId`). On server rejection, prunes
+ * every loaded rejected draft so stale rejected drafts never resurrect on reload.
  */
 export class StorageSyncPersistence {
   private readonly storage: StorageLike | null
   private readonly key: string
+  private readonly opts: StorageSyncPersistenceOptions
   private storageFull = false
   private warningDismissed = false
+  private baselineSaveFailed = false
   private lastSavedCommittedRev = -1
   private lastSavedCommittedCount = -1
   private initializedBase = false
+  private loadedDraftIds = new Set<string>()
   private listeners = new Set<(warningVisible: boolean) => void>()
 
-  constructor(storage: StorageLike | null, key: string) {
+  constructor(
+    storage: StorageLike | null,
+    key: string,
+    opts: StorageSyncPersistenceOptions = {},
+  ) {
     this.storage = storage
-    this.key = key
+    this.opts = opts
+    this.key = opts.userId ? `${key}:u:${encodeURIComponent(opts.userId)}` : key
   }
 
   private metaKey(): string {
@@ -129,7 +155,24 @@ export class StorageSyncPersistence {
         const draftIds = parsed.draftIds.filter(
           (id): id is string => typeof id === "string" && id.length > 0,
         )
-        return { version: 5, committedCount: parsed.committedCount, draftIds }
+        const roomId =
+          typeof parsed.roomId === "string" && parsed.roomId.length > 0 ? parsed.roomId : null
+        const roomEpoch =
+          typeof parsed.roomEpoch === "string" && parsed.roomEpoch.length > 0
+            ? parsed.roomEpoch
+            : null
+        const urlScope =
+          typeof parsed.urlScope === "string" && parsed.urlScope.length > 0
+            ? parsed.urlScope
+            : null
+        return {
+          version: 5,
+          committedCount: parsed.committedCount,
+          draftIds,
+          roomId,
+          roomEpoch,
+          urlScope,
+        }
       }
       return null
     } catch {
@@ -142,15 +185,9 @@ export class StorageSyncPersistence {
     try {
       const raw = this.storage.getItem(this.draftKey(id))
       if (!raw) return null
-      const parsed = JSON.parse(raw) as { version?: number; ops?: unknown; unsyncedOps?: unknown }
-      const rawOps =
-        parsed.version === 5 && Array.isArray(parsed.ops)
-          ? parsed.ops
-          : parsed.version === 4 && Array.isArray(parsed.unsyncedOps)
-            ? parsed.unsyncedOps
-            : null
-      if (!rawOps) return null
-      return parseFugueOps(rawOps, { maxOps: 200_000, allowLegacySurrogate: true })
+      const parsed = JSON.parse(raw) as { version?: number; ops?: unknown }
+      if (parsed.version !== 5 || !Array.isArray(parsed.ops)) return null
+      return parseFugueOps(parsed.ops, { maxOps: 200_000, allowLegacySurrogate: true })
     } catch {
       return null
     }
@@ -175,60 +212,50 @@ export class StorageSyncPersistence {
   /**
    * Load the committed baseline unioned with ALL stored per-instance offline drafts
    * into a fresh `SyncClient` (with a brand-new 52-bit `replicaId`).
+   * Refuses to load stored state whose `roomId` or `urlScope` belongs to a different note.
    */
   load(): SyncClient | null {
     if (!this.storage) return null
     try {
-      const raw = this.storage.getItem(this.key)
       const meta = this.readMeta()
+      if (this.opts.roomId && meta?.roomId && meta.roomId !== this.opts.roomId) {
+        return null
+      }
+      if (this.opts.urlScope && meta?.urlScope && meta.urlScope !== this.opts.urlScope) {
+        return null
+      }
 
+      const raw = this.storage.getItem(this.key)
       let committedOps: FugueOp[] = []
-      let draftIds: string[] = meta ? meta.draftIds : []
+      const draftIds: string[] = meta ? meta.draftIds : []
 
       if (raw) {
-        const parsed = JSON.parse(raw) as {
-          version?: number
-          ops?: unknown
-          committedOps?: unknown
-          draftIds?: unknown
+        const parsed = JSON.parse(raw) as { version?: number; ops?: unknown }
+        if (parsed.version !== 5 || !Array.isArray(parsed.ops)) {
+          return null
         }
-        if (parsed.version === 5 && Array.isArray(parsed.ops)) {
-          const ops = parseFugueOps(parsed.ops, { maxOps: 200_000, allowLegacySurrogate: true })
-          if (!ops) return null
-          committedOps = ops
-        } else if (
-          parsed.version === 4 &&
-          Array.isArray(parsed.committedOps) &&
-          Array.isArray(parsed.draftIds)
-        ) {
-          const ops = parseFugueOps(parsed.committedOps, {
-            maxOps: 200_000,
-            allowLegacySurrogate: true,
-          })
-          if (!ops) return null
-          committedOps = ops
-          if (draftIds.length === 0) {
-            draftIds = parsed.draftIds.filter(
-              (id): id is string => typeof id === "string" && id.length > 0,
-            )
-          }
-        } else {
-          // Legacy v1/v2/v3 single-key fallback
-          return SyncClient.load(raw)
-        }
+        const ops = parseFugueOps(parsed.ops, { maxOps: 200_000, allowLegacySurrogate: true })
+        if (!ops) return null
+        committedOps = ops
       } else if (draftIds.length === 0) {
         return null
       }
 
       const mergedDraftOps: FugueOp[] = []
+      const loadedIds = new Set<string>()
       for (const id of draftIds) {
         const ops = this.readDraftOps(id)
         if (ops && ops.length > 0) {
+          loadedIds.add(id)
           for (let i = 0; i < ops.length; i++) mergedDraftOps.push(ops[i])
         }
       }
 
-      const client = new SyncClient(committedOps, mergedDraftOps)
+      const client = new SyncClient(committedOps, mergedDraftOps, {
+        roomId: meta?.roomId ?? this.opts.roomId ?? null,
+        roomEpoch: meta?.roomEpoch ?? null,
+      })
+      this.loadedDraftIds = loadedIds
       this.initializedBase = raw !== null
       this.lastSavedCommittedRev = client.getCommittedRevision()
       this.lastSavedCommittedCount = committedOps.length
@@ -240,20 +267,44 @@ export class StorageSyncPersistence {
 
   /**
    * Persist `client`:
-   *   - On local keystrokes (`committedRevision` unchanged), writes ONLY the tiny
-   *     per-instance draft key (never touching or re-parsing the large committed blob!).
-   *   - When server-confirmed state advances, updates the committed baseline (only if
-   *     non-shrinking, or on rejection reset) and prunes any other instance drafts
-   *     already covered by `serverSyncState`.
+   *   1. Writes the tiny per-instance draft + tiny meta FIRST so small offline drafts
+   *      are preserved even if a large committed baseline hits browser storage quota.
+   *   2. On rejection (`rejectedOps`), deletes/prunes ALL loaded rejected drafts so they
+   *      cannot resurrect on reload and drag down future edits.
+   *   3. Writes the committed baseline ONLY when server-confirmed state advances
+   *      (zero reads or writes on the committed blob during local keystrokes!).
    */
-  save(client: SyncClient, opts: { serverSyncState?: SyncState | null; forceCommitted?: boolean } = {}): boolean {
+  save(
+    client: SyncClient,
+    opts: {
+      serverSyncState?: SyncState | null
+      forceCommitted?: boolean
+      rejectedOps?: readonly FugueOp[]
+    } = {},
+  ): boolean {
     if (!this.storage) return false
+    if (client.getRoomMismatch() !== null) return false
+
     const prevVisible = this.isWarningVisible()
     try {
       const instanceId = client.getInstanceId()
       const meta = this.readMeta()
+      // Never overwrite stored state belonging to a different room/note
+      if (
+        meta &&
+        ((this.opts.roomId && meta.roomId && meta.roomId !== this.opts.roomId) ||
+          (this.opts.urlScope && meta.urlScope && meta.urlScope !== this.opts.urlScope) ||
+          (client.getRoomId() && meta.roomId && meta.roomId !== client.getRoomId()))
+      ) {
+        return false
+      }
+
       let committedCount = meta ? meta.committedCount : Math.max(0, this.lastSavedCommittedCount)
       let draftIds = meta ? meta.draftIds.slice() : []
+
+      const nextRoomId = client.getRoomId() ?? meta?.roomId ?? this.opts.roomId ?? null
+      const nextRoomEpoch = client.getRoomEpoch() ?? meta?.roomEpoch ?? null
+      const nextUrlScope = this.opts.urlScope ?? meta?.urlScope ?? null
 
       const curRev = client.getCommittedRevision()
       const committedChanged =
@@ -261,31 +312,26 @@ export class StorageSyncPersistence {
         opts.forceCommitted ||
         curRev !== this.lastSavedCommittedRev
 
-      let metaDirty = !meta
+      let metaDirty =
+        !meta ||
+        meta.roomId !== nextRoomId ||
+        meta.roomEpoch !== nextRoomEpoch ||
+        meta.urlScope !== nextUrlScope
 
-      if (committedChanged) {
-        const committedOps = client.getCommittedOpLog()
-        if (!this.initializedBase || opts.forceCommitted || committedOps.length >= committedCount) {
-          const basePayload: StoredOpsPayload = { version: 5, ops: committedOps }
-          this.storage.setItem(this.key, JSON.stringify(basePayload))
-          if (committedOps.length !== committedCount) {
-            committedCount = committedOps.length
-            metaDirty = true
-          }
-          this.initializedBase = true
-        }
-        this.lastSavedCommittedRev = curRev
-        this.lastSavedCommittedCount = committedCount
-      }
-
-      // Prune other tabs' drafts whose ops are now confirmed in server state
+      // 1. Prune rejected drafts (including every older draft loaded by this instance!)
+      //    and/or drafts already confirmed in server state.
+      const rejectedKeys =
+        opts.rejectedOps !== undefined
+          ? new Set(opts.rejectedOps.map(fugueOpKey))
+          : null
       const serverState =
         opts.serverSyncState ??
         (committedChanged && !client.hasUnsyncedOps() && client.getCommittedRevision() > 0
           ? client.getDoc().getSyncState()
           : client.getLastServerSyncState())
-      if (serverState && committedChanged && draftIds.length > 0) {
-        const isKnown = buildSyncStateKnownChecker(serverState)
+      const isKnown = serverState ? buildSyncStateKnownChecker(serverState) : null
+
+      if ((rejectedKeys !== null || (isKnown !== null && committedChanged)) && draftIds.length > 0) {
         const kept: string[] = []
         for (const id of draftIds) {
           if (id === instanceId) {
@@ -293,8 +339,33 @@ export class StorageSyncPersistence {
             continue
           }
           const otherOps = this.readDraftOps(id)
-          if (!otherOps || otherOps.length === 0 || otherOps.every(isKnown)) {
+          if (!otherOps || otherOps.length === 0) {
             this.removeKey(this.draftKey(id))
+            this.loadedDraftIds.delete(id)
+            metaDirty = true
+            continue
+          }
+          if (rejectedKeys !== null) {
+            const remaining = otherOps.filter(
+              (op) =>
+                !rejectedKeys.has(fugueOpKey(op)) &&
+                !(isKnown && isKnown(op)) &&
+                !(rejectedKeys.size === 0 && this.loadedDraftIds.has(id)),
+            )
+            if (remaining.length === 0) {
+              this.removeKey(this.draftKey(id))
+              this.loadedDraftIds.delete(id)
+              metaDirty = true
+            } else {
+              if (remaining.length < otherOps.length) {
+                const updated: StoredOpsPayload = { version: 5, ops: remaining }
+                this.storage.setItem(this.draftKey(id), JSON.stringify(updated))
+              }
+              kept.push(id)
+            }
+          } else if (isKnown && otherOps.every(isKnown)) {
+            this.removeKey(this.draftKey(id))
+            this.loadedDraftIds.delete(id)
             metaDirty = true
           } else {
             kept.push(id)
@@ -302,7 +373,11 @@ export class StorageSyncPersistence {
         }
         draftIds = kept
       }
+      if (rejectedKeys !== null) {
+        this.loadedDraftIds.clear()
+      }
 
+      // 2. Write tiny per-instance draft + meta FIRST (before any large committed blob!)
       const unsyncedOps = client.getUnsyncedOps()
       const hasEntry = draftIds.includes(instanceId)
       if (unsyncedOps.length > 0) {
@@ -323,14 +398,61 @@ export class StorageSyncPersistence {
           version: 5,
           committedCount,
           draftIds,
+          roomId: nextRoomId,
+          roomEpoch: nextRoomEpoch,
+          urlScope: nextUrlScope,
         }
         this.storage.setItem(this.metaKey(), JSON.stringify(nextMeta))
       }
 
-      this.storageFull = false
-      this.warningDismissed = false
+      // 3. Write large committed baseline in its own try/catch so a QuotaExceededError on
+      //    a huge note NEVER prevents the tiny offline draft from being saved!
+      if (committedChanged) {
+        const committedOps = client.getCommittedOpLog()
+        if (!this.initializedBase || opts.forceCommitted || committedOps.length >= committedCount) {
+          try {
+            const basePayload: StoredOpsPayload = { version: 5, ops: committedOps }
+            this.storage.setItem(this.key, JSON.stringify(basePayload))
+            this.baselineSaveFailed = false
+            this.initializedBase = true
+            this.lastSavedCommittedRev = curRev
+            if (committedOps.length !== committedCount) {
+              committedCount = committedOps.length
+              this.lastSavedCommittedCount = committedCount
+              const updatedMeta: StoredMeta = {
+                version: 5,
+                committedCount,
+                draftIds,
+                roomId: nextRoomId,
+                roomEpoch: nextRoomEpoch,
+                urlScope: nextUrlScope,
+              }
+              this.storage.setItem(this.metaKey(), JSON.stringify(updatedMeta))
+            } else {
+              this.lastSavedCommittedCount = committedCount
+            }
+          } catch {
+            // Draft & meta are ALREADY safely persisted above; surface warning and stop
+            // retrying the oversized baseline until committedRevision advances again.
+            this.baselineSaveFailed = true
+            this.initializedBase = true
+            this.lastSavedCommittedRev = curRev
+            this.storageFull = true
+            if (this.isWarningVisible() !== prevVisible) this.notify()
+            return false
+          }
+        } else {
+          this.lastSavedCommittedRev = curRev
+          this.lastSavedCommittedCount = committedCount
+        }
+      }
+
+      if (!this.baselineSaveFailed) {
+        this.storageFull = false
+        this.warningDismissed = false
+      }
       if (this.isWarningVisible() !== prevVisible) this.notify()
-      return true
+      return !this.baselineSaveFailed
     } catch {
       this.storageFull = true
       if (this.isWarningVisible() !== prevVisible) this.notify()
@@ -362,7 +484,9 @@ export interface WebSocketSyncDriverOptions {
    * Optional custom handler for incoming `welcome` messages (used by UI bindings
    * to buffer during IME composition or wrap `client.onWelcome` in `flushSync`).
    */
-  onWelcomeMessage?: (msg: SyncWelcomeMessage) => { chunks: FugueOp[][] } | null
+  onWelcomeMessage?: (
+    msg: SyncWelcomeMessage,
+  ) => { chunks: FugueOp[][]; mismatch?: RoomMismatchInfo | null } | null
   /**
    * Optional custom handler for incoming remote `ops` messages (used by UI bindings
    * to buffer during IME composition or wrap `client.onRemoteOps` in `flushSync`).
@@ -372,6 +496,8 @@ export interface WebSocketSyncDriverOptions {
   onAck?: (keys: string[]) => void
   /** Called when the server rejects a batch and rolls back unsynced ops. */
   onRejected?: (result: RejectedRollbackResult) => void
+  /** Called when `welcome.roomId` or `welcome.roomEpoch` mismatches the client's bound room (refuses to sync). */
+  onRoomMismatch?: (info: RoomMismatchInfo) => void
   /** Called whenever connection status transitions. */
   onStatusChange?: (status: ConnectionStatus) => void
   /** Optional persistence instance automatically saved on protocol events. */
@@ -524,17 +650,31 @@ export class WebSocketSyncDriver {
       if (!msg) return
 
       if (msg.type === "welcome") {
+        const res = this.opts.onWelcomeMessage
+          ? this.opts.onWelcomeMessage(msg)
+          : this.client.onWelcome(msg, this.chunkSize)
+        const mismatch = res?.mismatch ?? this.client.getRoomMismatch()
+        if (mismatch) {
+          this.manualOffline = true
+          this.clearReconnectTimer()
+          const cur = this.socket
+          this.socket = null
+          if (cur) {
+            try {
+              cur.close(1008, mismatch.reason)
+            } catch {
+              // ignore
+            }
+          }
+          this.setStatus("offline")
+          this.opts.onRoomMismatch?.(mismatch)
+          return
+        }
         if (this.lastCloseCode !== 1011) {
           this.reconnectAttempt = 0
         }
         this.setStatus("connected")
-        if (this.opts.onWelcomeMessage) {
-          const res = this.opts.onWelcomeMessage(msg)
-          if (res) this.sendChunks(res.chunks)
-        } else {
-          const res = this.client.onWelcome(msg, this.chunkSize)
-          this.sendChunks(res.chunks)
-        }
+        if (res) this.sendChunks(res.chunks)
         this.opts.persistence?.save(this.client, { serverSyncState: msg.serverSyncState })
         return
       }
@@ -552,16 +692,35 @@ export class WebSocketSyncDriver {
       if (msg.type === "ack") {
         this.reconnectAttempt = 0
         this.lastCloseCode = null
-        this.client.onAck(msg.keys)
+        const ackRes = this.client.onAck(msg.keys)
         this.opts.onAck?.(msg.keys)
         this.opts.persistence?.save(this.client)
+        if (ackRes.needsResync && this.socket === ws && ws.readyState === WS_OPEN) {
+          try {
+            ws.send(JSON.stringify(this.client.createHelloMessage()))
+          } catch {
+            // close handler will reconnect
+          }
+        }
         return
       }
 
       if (msg.type === "rejected") {
         const result = this.client.onRejected(msg)
-        this.opts.persistence?.save(this.client, { forceCommitted: true })
+        this.opts.persistence?.save(this.client, {
+          forceCommitted: true,
+          rejectedOps: result.rejectedOps,
+        })
         this.opts.onRejected?.(result)
+        // Always send a fresh `hello` after rollback so any in-flight ops accepted
+        // by the server after the rejection snapshot resync cleanly!
+        if (this.socket === ws && ws.readyState === WS_OPEN) {
+          try {
+            ws.send(JSON.stringify(result.resyncHello))
+          } catch {
+            // close handler will reconnect
+          }
+        }
       }
     })
 
@@ -665,7 +824,9 @@ export interface TextareaBinding {
   /** Apply incoming remote ops synchronously (or buffer cleanly while IME composing). */
   applyRemoteOps(ops: FugueOp[]): void
   /** Apply incoming `welcome` message synchronously (or buffer cleanly while IME composing). */
-  applyWelcome(msg: SyncWelcomeMessage): { chunks: FugueOp[][] } | null
+  applyWelcome(
+    msg: SyncWelcomeMessage,
+  ): { chunks: FugueOp[][]; mismatch: RoomMismatchInfo | null } | null
   /** Synchronize DOM value immediately (e.g. after rollback). */
   syncDom(): void
   /** Detach all DOM event listeners. */
@@ -714,15 +875,18 @@ export function bindTextarea(
     textarea.setSelectionRange(startUtf16, Math.max(startUtf16, endUtf16))
   }
 
-  function applyWelcomeNow(msg: SyncWelcomeMessage): { chunks: FugueOp[][] } {
+  function applyWelcomeNow(
+    msg: SyncWelcomeMessage,
+  ): { chunks: FugueOp[][]; mismatch: RoomMismatchInfo | null } {
     const anchors = captureAnchors()
     const res = client.onWelcome(msg, chunkSize)
+    if (res.mismatch) return { chunks: [], mismatch: res.mismatch }
     const nextText = client.getText()
     if (textarea.value !== nextText) {
       textarea.value = nextText
       restoreAnchors(anchors)
     }
-    return { chunks: res.chunks }
+    return { chunks: res.chunks, mismatch: null }
   }
 
   function applyRemoteOpsNow(ops: FugueOp[]): void {
@@ -817,7 +981,9 @@ export function bindTextarea(
       }
       applyRemoteOpsNow(ops)
     },
-    applyWelcome(msg: SyncWelcomeMessage): { chunks: FugueOp[][] } | null {
+    applyWelcome(
+      msg: SyncWelcomeMessage,
+    ): { chunks: FugueOp[][]; mismatch: RoomMismatchInfo | null } | null {
       if (isComposing) {
         pendingWelcome = msg
         return null

@@ -3,16 +3,17 @@
  * `fugue-lemmascript/react` (`useFugueTextarea`) + `fugue-lemmascript/browser`
  * + `SyncRoom` over a live WebSocket server.
  *
- * Tests the exact browser-only bugs that unit tests & protocol models cannot see:
- *   1. Two real Chromium tabs typing rapidly at the same time (proves `flushSync`
- *      prevents concurrent typing loss & caret drift)
- *   2. IME composition (`compositionstart` -> remote edit arrives -> `compositionend`)
- *      proves IME buffering prevents `ni你好` corruption
- *   3. Live cloned tab sharing `localStorage` & Web Locks (`claimTabLock` ->
- *      `dropUnsyncedOps`) proves offline drafts are NEVER doubled
- *   4. Reload-before-ack in real Chromium proves `"hi!"` NEVER becomes `"hi!!"`
- *   5. Server `1011` save-failure close recovery + consecutive `Delete` x2 +
- *      `Cmd/Ctrl+Z` x2 in real Chromium proves `"hi there"` NEVER becomes `"ih there"`
+ * Tests 10 real browser scenarios:
+ *   1. Two concurrent typists in real Chromium (proves `flushSync` prevents typing loss)
+ *   2. IME composition (`compositionstart` -> remote edit -> `compositionend`) -> no `ni你好`
+ *   3. Live cloned tab sharing `localStorage` (NO Web Locks!) -> zero doubled offline draft
+ *   4. Reload-before-ack in real Chromium -> `"hi!"` never becomes `"hi!!"`
+ *   5. Server `1011` save-failure close recovery + Delete x2 / Undo x2 -> `"hi there"`
+ *   6. Vanilla `/browser` (`bindTextarea` + `WebSocketSyncDriver`, zero React)
+ *   7. React `<StrictMode>` offline draft reload x10 -> 0 drafts dropped
+ *   8. Inline `url={() => ...}` under `<StrictMode>` -> 0 spurious reconnects
+ *   9. Two closed offline tabs sharing `localStorage` -> reopening restores BOTH drafts
+ *  10. Two live `<Editor />` instances for the SAME note on ONE page under `<StrictMode>` x10 -> 0/10 doubled!
  */
 
 import assert from "node:assert/strict"
@@ -74,11 +75,7 @@ async function bundleReactHarness() {
     import { createRoot } from "react-dom/client"
     import { useFugueTextarea } from "./src/react.ts"
 
-    function Harness() {
-      const params = new URLSearchParams(window.location.search)
-      const room = params.get("room") || "default"
-      const storageKey = params.get("storageKey") || undefined
-      const inlineUrl = params.get("inlineUrl") === "1"
+    function SingleEditor({ id, room, storageKey, inlineUrl }) {
       const [renderTick, setRenderTick] = React.useState(0)
       const wsUrl = (window.location.protocol === "https:" ? "wss://" : "ws://") + window.location.host + "/ws/" + room
       const editor = useFugueTextarea({
@@ -86,8 +83,7 @@ async function bundleReactHarness() {
         storageKey,
       })
 
-      // Expose tiny test control handles on window for offline/online simulation
-      window.__fugue = {
+      const handle = {
         goOffline: editor.goOffline,
         goOnline: editor.goOnline,
         getStatus: () => editor.status,
@@ -97,18 +93,39 @@ async function bundleReactHarness() {
         undo: editor.undo,
         redo: editor.redo,
       }
+      if (id === "editor") window.__fugue = handle
+      window.__fugueById = window.__fugueById || {}
+      window.__fugueById[id] = handle
 
       return React.createElement(
         "div",
         { "data-tick": renderTick },
-        React.createElement("div", { id: "status" }, editor.status),
+        React.createElement("div", { id: id + "-status" }, editor.status),
         React.createElement("textarea", {
-          id: "editor",
+          id,
           rows: 10,
           cols: 60,
           ...editor.textareaProps,
         }),
       )
+    }
+
+    function Harness() {
+      const params = new URLSearchParams(window.location.search)
+      const room = params.get("room") || "default"
+      const storageKey = params.get("storageKey") || undefined
+      const inlineUrl = params.get("inlineUrl") === "1"
+      const twoEditors = params.get("twoEditors") === "1"
+
+      if (twoEditors) {
+        return React.createElement(
+          "div",
+          null,
+          React.createElement(SingleEditor, { id: "editor", room, storageKey, inlineUrl }),
+          React.createElement(SingleEditor, { id: "editor2", room, storageKey, inlineUrl }),
+        )
+      }
+      return React.createElement(SingleEditor, { id: "editor", room, storageKey, inlineUrl })
     }
 
     const strict = new URLSearchParams(window.location.search).get("strict") === "1"
@@ -215,7 +232,6 @@ function createTestServer(bundleJs) {
           } else if (res.shouldCloseSocket) {
             ws.close(1011, "save failed")
           } else if (res.rejected && ws.readyState === 1) {
-            state.room.disconnect(sid)
             ws.send(JSON.stringify(res.rejected))
           }
         }
@@ -251,16 +267,21 @@ function createTestServer(bundleJs) {
   }
 }
 
-async function waitForConnected(page) {
-  await page.waitForFunction(() => window.__fugue && window.__fugue.getStatus() === "connected", {
-    timeout: 5000,
-  })
+async function waitForConnected(page, id = "editor") {
+  await page.waitForFunction(
+    (elId) => {
+      const h = elId === "editor" ? window.__fugue : window.__fugueById?.[elId]
+      return Boolean(h && h.getStatus() === "connected")
+    },
+    id,
+    { timeout: 5000 },
+  )
 }
 
-async function waitForValue(page, expected, timeout = 5000) {
+async function waitForValue(page, expected, timeout = 5000, id = "editor") {
   await page.waitForFunction(
-    (exp) => document.getElementById("editor")?.value === exp,
-    expected,
+    ({ exp, elId }) => document.getElementById(elId)?.value === exp,
+    { exp: expected, elId: id },
     { timeout },
   )
 }
@@ -276,12 +297,11 @@ try {
   {
     const roomName = "concurrent-typists"
     const roomState = srv.getRoomState(roomName)
-    // Seed 1,000-char base doc directly via SyncRoom
     roomState.room.connect("seed")
     const seedOps = []
     let prev = { replica: 0, counter: 0 }
     for (let i = 1; i <= 1000; i++) {
-      const id = { replica: roomState.room.getSessionReplicaId("seed"), counter: i }
+      const id = { replica: 777_777, counter: i }
       seedOps.push({ tag: "insert", id, parent: prev, side: "right", value: "." })
       prev = id
     }
@@ -298,7 +318,6 @@ try {
     await Promise.all([waitForConnected(p1), waitForConnected(p2)])
     await Promise.all([waitForValue(p1, ".".repeat(1000)), waitForValue(p2, ".".repeat(1000))])
 
-    // Focus both textareas: Page 1 at offset 0, Page 2 at end (1000)
     await p1.locator("#editor").click()
     await p1.evaluate(() => {
       const el = document.getElementById("editor")
@@ -310,7 +329,6 @@ try {
       el.setSelectionRange(el.value.length, el.value.length)
     })
 
-    // Type 120 characters concurrently on BOTH pages at ~10ms/key!
     const text1 = "a".repeat(120)
     const text2 = "b".repeat(120)
     await Promise.all([
@@ -318,7 +336,6 @@ try {
       p2.keyboard.type(text2, { delay: 10 }),
     ])
 
-    // Wait for both pages to converge with server
     const expected = `${text1}${".".repeat(1000)}${text2}`
     await Promise.all([waitForValue(p1, expected, 8000), waitForValue(p2, expected, 8000)])
     assert.equal(roomState.room.getText(), expected)
@@ -342,7 +359,6 @@ try {
     await Promise.all([waitForConnected(p1), waitForConnected(p2)])
 
     await p1.locator("#editor").focus()
-    // Start IME composition with intermediate pinyin "ni"
     await p1.evaluate(() => {
       const el = document.getElementById("editor")
       el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "" }))
@@ -352,17 +368,14 @@ try {
       el.dispatchEvent(new Event("input", { bubbles: true }))
     })
 
-    // While Page 1 is STILL mid-composition, Page 2 types "REMOTE " and syncs to server!
     await p2.locator("#editor").focus()
     await p2.keyboard.type("REMOTE ", { delay: 5 })
     await waitForValue(p2, "REMOTE ")
     await new Promise((r) => setTimeout(r, 80))
 
-    // Verify Page 1's IME composition DOM was NOT clobbered mid-composition!
     const midVal = await p1.locator("#editor").inputValue()
     assert.equal(midVal, "ni", `Expected untouched IME buffer "ni", got ${JSON.stringify(midVal)}`)
 
-    // Finish IME composition with finalized "你好"
     await p1.evaluate(() => {
       const el = document.getElementById("editor")
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set
@@ -389,7 +402,7 @@ try {
     console.log(`ok   [Chromium] Test 2: IME composition mid-remote-edit -> ${JSON.stringify(final1)} (no "ni你好"!)`)
   }
 
-  // ── Test 3: Real live cloned tab with Web Locks -> zero doubled offline draft ──
+  // ── Test 3: Live cloned tab sharing localStorage (NO Web Locks!) -> zero doubled offline draft ──
   {
     const roomName = "cloned-tab"
     const storageKey = "fugue-test-clone"
@@ -404,24 +417,24 @@ try {
     await tab1.waitForFunction(() => !window.__fugue.hasUnsyncedOps(), { timeout: 5000 })
     assert.equal(roomState.room.getText(), "hi")
 
-    // Tab 1 goes offline and types " there" (saved to shared localStorage!)
+    // Tab 1 goes offline and types " there" (saved immediately to per-instance draft in localStorage!)
     await tab1.evaluate(() => window.__fugue.goOffline())
     await tab1.keyboard.type(" there")
     assert.equal(await tab1.locator("#editor").inputValue(), "hi there")
 
-    // Duplicate tab in the SAME BrowserContext while Tab 1 stays OPEN holding its Web Lock!
+    // Open Tab 2 in same BrowserContext while Tab 1 is still open offline -> Tab 2 loads "hi there"
+    // with the exact same immutable op IDs and syncs it ONCE; then Tab 1 reconnects too!
     const tab2 = await ctx.newPage()
     await tab2.goto(`${baseUrl}/?room=${roomName}&storageKey=${storageKey}`)
     await waitForConnected(tab2)
-    // Tab 2 dropped duplicate unsynced draft -> currently sees committed "hi"
-    await waitForValue(tab2, "hi")
+    await waitForValue(tab2, "hi there")
 
-    // Tab 1 comes back online and syncs " there" ONCE!
     await tab1.evaluate(() => window.__fugue.goOnline())
     await Promise.all([waitForConnected(tab1), waitForValue(tab1, "hi there"), waitForValue(tab2, "hi there")])
+    await tab1.waitForFunction(() => !window.__fugue.hasUnsyncedOps(), { timeout: 5000 })
     assert.equal(roomState.room.getText(), "hi there")
     await ctx.close()
-    console.log('ok   [Chromium] Test 3: Live cloned tab with Web Locks -> "hi there" (never doubled!)')
+    console.log('ok   [Chromium] Test 3: Live cloned tab (no Web Locks!) -> "hi there" (never doubled!)')
   }
 
   // ── Test 4: Reload-before-ack in real Chromium -> "hi!" never becomes "hi!!" ──
@@ -438,10 +451,8 @@ try {
     await page.keyboard.type("hi")
     await page.waitForFunction(() => !window.__fugue.hasUnsyncedOps(), { timeout: 5000 })
 
-    // Suppress ack for the next edit so server commits "!" while client has NOT received ack yet
     roomState.suppressNextAck = true
     await page.keyboard.type("!")
-    // Wait until server committed "!" while client still thinks it is unsynced!
     const deadline = Date.now() + 5000
     while (roomState.room.getText() !== "hi!" && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 15))
@@ -449,7 +460,6 @@ try {
     assert.equal(roomState.room.getText(), "hi!")
     assert.equal(await page.evaluate(() => window.__fugue.hasUnsyncedOps()), true)
 
-    // Immediately reload tab BEFORE ack ever arrives!
     await page.reload()
     await waitForConnected(page)
     await page.waitForFunction(() => !window.__fugue.hasUnsyncedOps(), { timeout: 5000 })
@@ -472,14 +482,12 @@ try {
     await p2.goto(`${baseUrl}/?room=${roomName}`)
     await Promise.all([waitForConnected(p1), waitForConnected(p2)])
 
-    // Trigger one server write failure -> 1011 close -> auto-reconnect & resend!
     roomState.failNextSave = true
     await p1.locator("#editor").focus()
     await p1.keyboard.type("hi there", { delay: 15 })
     await Promise.all([waitForValue(p1, "hi there", 6000), waitForValue(p2, "hi there", 6000)])
     assert.equal(roomState.room.getText(), "hi there")
 
-    // Consecutive Delete x2 at offset 0 -> Undo x2 MUST restore "hi there" (never "ih there")!
     await p1.evaluate(() => {
       const el = document.getElementById("editor")
       el.focus()
@@ -545,7 +553,6 @@ try {
     const p1 = await ctx1.newPage()
     const p2 = await ctx2.newPage()
 
-    // Intercept /bundle.js on these pages to serve the zero-React vanilla bundle
     const serveVanilla = async (route) => {
       await route.fulfill({
         status: 200,
@@ -577,7 +584,7 @@ try {
     console.log('ok   [Chromium] Test 6: Vanilla /browser (`bindTextarea` + `WebSocketSyncDriver`, zero React) -> "vanilla works!"')
   }
 
-  // ── Test 7: React <StrictMode> offline draft reload x10 in real Chromium (Bug #4!) ──
+  // ── Test 7: React <StrictMode> offline draft reload x10 in real Chromium ──
   {
     const roomName = "strict-mode-draft"
     const storageKey = "fugue-test-strict"
@@ -593,7 +600,6 @@ try {
       await page.keyboard.type(draft)
       await waitForValue(page, draft)
 
-      // Reload under React <StrictMode> (double mount+cleanup+mount!)
       await page.reload()
       await waitForConnected(page)
       await waitForValue(page, draft, 5000)
@@ -613,7 +619,6 @@ try {
     await page.goto(`${baseUrl}/?room=${roomName}&inlineUrl=1&strict=1`)
     await waitForConnected(page)
     const connectsAfterMount = roomState.connectCount
-    // Trigger 10 parent re-renders passing a brand-new `() => wsUrl` closure each time
     for (let i = 0; i < 10; i++) {
       await page.evaluate(() => window.__fugue.forceRerender())
       await new Promise((r) => setTimeout(r, 30))
@@ -625,44 +630,95 @@ try {
       `Inline url={() => ...} triggered reconnect loop (${connectsAfterMount} -> ${roomState.connectCount})`,
     )
     await ctx.close()
-    console.log(`ok   [Chromium] Test 8: Inline url={() => ...} under <StrictMode> -> 0 spurious reconnects!`)
+    console.log("ok   [Chromium] Test 8: Inline url={() => ...} under <StrictMode> -> 0 spurious reconnects!")
   }
 
-  // ── Test 9: Two ordinary Chromium tabs on shared localStorage never erase Tab A's offline draft (Bug #3!) ──
+  // ── Test 9: Two offline tabs sharing localStorage close -> Tab C recovers BOTH drafts! ──
   {
-    const roomName = "two-tabs-shared-ls"
-    const storageKey = "fugue-test-two-tabs"
+    const roomName = "two-offline-tabs-union"
+    const storageKey = "fugue-test-two-offline"
     const ctx = await browser.newContext()
     const tabA = await ctx.newPage()
+    const tabB = await ctx.newPage()
 
     await tabA.goto(`${baseUrl}/?room=${roomName}&storageKey=${storageKey}&strict=1`)
     await waitForConnected(tabA)
     await tabA.evaluate(() => window.__fugue.goOffline())
-    await tabA.locator("#editor").focus()
-    await tabA.keyboard.type("offline draft from A")
-    await waitForValue(tabA, "offline draft from A")
 
-    // Tab B opens the same note while Tab A is offline and still open
-    const tabB = await ctx.newPage()
     await tabB.goto(`${baseUrl}/?room=${roomName}&storageKey=${storageKey}&strict=1`)
     await waitForConnected(tabB)
-    await waitForValue(tabB, "")
+    await tabB.evaluate(() => window.__fugue.goOffline())
 
-    // Both tabs close without Tab A ever syncing!
+    await tabA.locator("#editor").focus()
+    await tabA.keyboard.type("AAA")
+    await waitForValue(tabA, "AAA")
+
+    await tabB.locator("#editor").focus()
+    await tabB.keyboard.type("BBB")
+    await waitForValue(tabB, "BBB")
+
     await tabA.close()
     await tabB.close()
 
-    // Tab C later opens the note -> MUST recover Tab A's per-tab offline draft!
     const tabC = await ctx.newPage()
     await tabC.goto(`${baseUrl}/?room=${roomName}&storageKey=${storageKey}&strict=1`)
     await waitForConnected(tabC)
-    await waitForValue(tabC, "offline draft from A", 5000)
-    assert.equal(srv.getRoomState(roomName).room.getText(), "offline draft from A")
+    await tabC.waitForFunction(
+      () => {
+        const v = document.getElementById("editor")?.value
+        return v === "AAABBB" || v === "BBBAAA"
+      },
+      undefined,
+      { timeout: 5000 },
+    )
+    const recovered = await tabC.locator("#editor").inputValue()
+    assert.equal(srv.getRoomState(roomName).room.getText(), recovered)
     await ctx.close()
-    console.log('ok   [Chromium] Test 9: Two tabs sharing localStorage -> Tab A offline draft preserved on reopen!')
+    console.log(`ok   [Chromium] Test 9: Two closed offline tabs -> Tab C merged BOTH drafts (${JSON.stringify(recovered)})!`)
   }
 
-  console.log("\nok   all 9 real-Chromium Playwright browser integration tests passed!")
+  // ── Test 10 (Review Must-Fix #2): Two live <Editor /> instances for the SAME note on ONE page x10! ──
+  {
+    const ctx = await browser.newContext()
+    const page = await ctx.newPage()
+
+    for (let i = 0; i < 10; i++) {
+      const roomName = `two-editors-one-page-${i}`
+      const storageKey = `fugue-test-two-ed-${i}`
+      const draft = `shared-draft-${i}`
+
+      // Seed an offline draft in localStorage first
+      await page.goto(`${baseUrl}/?room=${roomName}&storageKey=${storageKey}&strict=1`)
+      await waitForConnected(page)
+      await page.evaluate(() => window.__fugue.goOffline())
+      await page.locator("#editor").focus()
+      await page.keyboard.type(draft)
+      await waitForValue(page, draft)
+
+      // Now mount TWO live useFugueTextarea editors for the SAME note on ONE page under <StrictMode>!
+      await page.goto(`${baseUrl}/?room=${roomName}&storageKey=${storageKey}&strict=1&twoEditors=1`)
+      await Promise.all([waitForConnected(page, "editor"), waitForConnected(page, "editor2")])
+      await Promise.all([
+        waitForValue(page, draft, 5000, "editor"),
+        waitForValue(page, draft, 5000, "editor2"),
+      ])
+      await page.waitForFunction(
+        () => !window.__fugueById.editor.hasUnsyncedOps() && !window.__fugueById.editor2.hasUnsyncedOps(),
+        undefined,
+        { timeout: 5000 },
+      )
+      assert.equal(
+        srv.getRoomState(roomName).room.getText(),
+        draft,
+        `Run ${i}: two editors on one page doubled the draft!`,
+      )
+    }
+
+    await ctx.close()
+    console.log("ok   [Chromium] Test 10: Two live editors for same note on one page under <StrictMode> (10/10 runs) -> 0 doubled!")
+  }
+
+  console.log("\nok   all 10 real-Chromium Playwright browser integration tests passed!")
 } finally {
   await browser.close()
   await srv.stop()

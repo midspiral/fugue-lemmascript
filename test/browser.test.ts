@@ -1,7 +1,9 @@
 /**
  * Node-runnable unit tests for `fugue-lemmascript/browser` (`src/browser.ts`):
  *   - `StorageSyncPersistence` latched quota warning (does NOT re-pop after dismissal)
- *   - `WebSocketSyncDriver` chunked flush, `1011` save-failure auto-reconnect, `rejected` reconnect, `goOffline`/`goOnline`
+ *   - `StorageSyncPersistence` CRDT op-union across multiple closed offline tabs (restores ALL drafts!)
+ *   - `StorageSyncPersistence` fast incremental draft saves at 20,000 chars (never re-parses committed blob)
+ *   - `WebSocketSyncDriver` chunked flush, `1011` save-failure recovery + exponential backoff, `goOffline`/`goOnline`
  */
 
 import { test } from "node:test"
@@ -22,6 +24,9 @@ test("StorageSyncPersistence latches dismissed storage-full warning until a save
     setItem: (k, v) => {
       if (shouldThrow) throw new Error("QuotaExceededError")
       map.set(k, v)
+    },
+    removeItem: (k) => {
+      map.delete(k)
     },
   }
 
@@ -58,7 +63,84 @@ test("StorageSyncPersistence latches dismissed storage-full warning until a save
   assert.deepEqual(events, [true, false, true])
 })
 
-test("WebSocketSyncDriver chunks large pastes, reconnects after 1011 save failure & rejection, and supports goOffline/goOnline", async () => {
+test("StorageSyncPersistence unions drafts from multiple closed offline tabs & skips 20k committed blob on local saves", () => {
+  const m = new Map<string, string>()
+  let baseReads = 0
+  let baseWrites = 0
+  const ls: StorageLike = {
+    getItem: (k) => {
+      if (k === "note:perf") baseReads += 1
+      return m.get(k) ?? null
+    },
+    setItem: (k, v) => {
+      if (k === "note:perf") baseWrites += 1
+      m.set(k, v)
+    },
+    removeItem: (k) => {
+      m.delete(k)
+    },
+  }
+
+  // 1. Two independent offline tabs close -> reopening restores BOTH drafts (never hides older draft!)
+  const pa = new StorageSyncPersistence(ls, "note:multi")
+  const a = new SyncClient()
+  a.insert(0, "alpha")
+  pa.save(a)
+
+  const pb = new StorageSyncPersistence(ls, "note:multi")
+  const b = new SyncClient()
+  b.insert(0, "beta")
+  pb.save(b)
+
+  const pc = new StorageSyncPersistence(ls, "note:multi")
+  const loaded = pc.load()!
+  assert.ok(
+    loaded.getText() === "alphabeta" || loaded.getText() === "betaalpha",
+    `expected union of both closed offline drafts, got ${JSON.stringify(loaded.getText())}`,
+  )
+
+  // Syncing the merged client to a room commits both and prunes BOTH old draft keys!
+  const room = new SyncRoom()
+  room.connect("c")
+  const h = room.handleHello("c", loaded.createHelloMessage())
+  assert.equal(h.ok, true)
+  if (h.ok) {
+    const w = loaded.onWelcome(h.welcome)
+    const r = room.handleOps("c", w.opsToSend)
+    assert.equal(r.ok, true)
+    if (r.ok) loaded.onAck(r.ack.keys)
+  }
+  pc.save(loaded)
+  assert.deepEqual(pc.listDraftIds(), [])
+  assert.equal(room.getText(), loaded.getText())
+
+  // 2. 20,000-char local keystroke save NEVER reads or rewrites the 20k committed blob (< 2ms!)
+  const roomBig = new SyncRoom({ maxNodes: 100_000, maxOpsPerMessage: 100_000 })
+  const big = new SyncClient()
+  roomBig.connect("big")
+  const hb = roomBig.handleHello("big", big.createHelloMessage())
+  if (!hb.ok) throw new Error(hb.reason)
+  big.onWelcome(hb.welcome)
+  const ins20k = big.insert(0, "x".repeat(20_000))
+  const rb = roomBig.handleOps("big", ins20k.opsToSend)
+  if (!rb.ok) throw new Error("failed")
+  big.onAck(rb.ack.keys)
+
+  const pBig = new StorageSyncPersistence(ls, "note:perf")
+  pBig.save(big) // initial committed write
+  baseReads = 0
+  baseWrites = 0
+
+  big.insert(20_000, "!")
+  const t0 = performance.now()
+  pBig.save(big)
+  const dt = performance.now() - t0
+  assert.equal(baseReads, 0, "local keystroke save must not re-read 20k committed blob")
+  assert.equal(baseWrites, 0, "local keystroke save must not rewrite 20k committed blob")
+  assert.ok(dt < 10, `local keystroke save at 20k chars took ${dt.toFixed(2)}ms`)
+})
+
+test("WebSocketSyncDriver chunks large pastes, reconnects after 1011 save failure, and supports goOffline/goOnline", async () => {
   const room = new SyncRoom({ maxOpsPerMessage: 2000, maxNodes: 20_000 })
   let sessionCounter = 0
   let failNextWrite = false
@@ -122,7 +204,6 @@ test("WebSocketSyncDriver chunks large pastes, reconnects after 1011 save failur
             } else if (res.shouldCloseSocket) {
               this.close(1011, "save failed")
             } else if (res.rejected) {
-              room.disconnect(this.sessionId)
               this.emit("message", { data: JSON.stringify(res.rejected) })
             }
           })
@@ -181,43 +262,10 @@ test("WebSocketSyncDriver chunks large pastes, reconnects after 1011 save failur
   driver.destroy()
 })
 
-test("StorageSyncPersistence per-tab draft keys prevent Tab B from erasing Tab A's offline draft", () => {
-  const m = new Map<string, string>()
-  const ls: StorageLike = {
-    getItem: (k) => m.get(k) ?? null,
-    setItem: (k, v) => {
-      m.set(k, v)
-    },
-    removeItem: (k) => {
-      m.delete(k)
-    },
-  }
-
-  const pa = new StorageSyncPersistence(ls, "note:1")
-  const a = new SyncClient()
-  a.insert(0, "offline draft")
-  pa.save(a)
-
-  // Tab B loads, sees Tab A's lock is held -> drops unsynced, gets fresh ownerTabId, saves
-  const pb = new StorageSyncPersistence(ls, "note:1")
-  const b = pb.load()!
-  b.dropUnsyncedOps()
-  b.setOwnerTabId("fresh-tab-b")
-  pb.save(b)
-
-  // Both Tab A and Tab B save on close
-  pa.save(a)
-  pb.save(b)
-
-  // Reloading recovers Tab A's offline draft intact!
-  const reloaded = new StorageSyncPersistence(ls, "note:1").load()!
-  assert.equal(reloaded.getText(), "offline draft")
-})
-
 test("WebSocketSyncDriver backs off exponentially on repeated 1011 storage outages instead of hammering", async () => {
   const room = new SyncRoom()
   let sessionSeq = 0
-  let connectTimes: number[] = []
+  const connectTimes: number[] = []
 
   class FailingStorageSocket implements WebSocketLike {
     readyState = 0
@@ -253,7 +301,6 @@ test("WebSocketSyncDriver backs off exponentially on repeated 1011 storage outag
           queueMicrotask(() => this.emit("message", { data: JSON.stringify(res.welcome) }))
         }
       } else if (msg.type === "ops") {
-        // Storage outage: always close with 1011!
         queueMicrotask(() => this.close(1011, "save failed"))
       }
     }
@@ -279,7 +326,6 @@ test("WebSocketSyncDriver backs off exponentially on repeated 1011 storage outag
   await new Promise((r) => setTimeout(r, 260))
   driver.destroy()
 
-  // With exponential backoff (30, 60, 120, 240), 260ms fits <= 5 attempts (NOT 9+ constant 30ms retries!)
   assert.ok(
     connectTimes.length >= 3 && connectTimes.length <= 5,
     `Expected exponential backoff (3..5 connects in 260ms), got ${connectTimes.length}`,

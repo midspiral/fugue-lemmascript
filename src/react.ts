@@ -4,15 +4,14 @@
  * Peer dependencies (`react` >= 18, `react-dom` >= 18) are optional and NEVER pulled
  * in by the core `fugue-lemmascript` or `fugue-lemmascript/browser` entrypoints.
  *
- * Solves every React-specific collaborative editing pitfall out of the box:
+ * Thin UI binding around `SyncClient` + `WebSocketSyncDriver` + `StorageSyncPersistence`
+ * (zero Web Locks needed: immutable 52-bit op IDs make `<StrictMode>` remounts,
+ * cloned tabs, and multiple live editors for the same note on one page safe by construction):
  *   1. `flushSync` on remote edits + `welcome` so React commits the updated `<textarea>`
- *      DOM value BEFORE the next local keystroke can fire (preventing concurrent typing loss).
+ *      DOM value BEFORE the next local keystroke can fire.
  *   2. Synchronous `useLayoutEffect` caret restoration using tombstone-safe UTF-16 `CursorAnchor`s.
- *   3. IME composition buffering (`onCompositionStart` / `onCompositionEnd`): keeps controlled
- *      composition text intact and holds remote flushes until `compositionend` (preventing `ni你好`).
- *   4. Web Locks live cloned-tab deduplication (`claimTabLock` -> `dropUnsyncedOps`) BEFORE opening
- *      the WebSocket so cloned tabs never double offline drafts.
- *   5. Latched storage-full warning, copyable rejected draft recovery, and `Cmd/Ctrl+Z` undo/redo.
+ *   3. IME composition buffering (`onCompositionStart` / `onCompositionEnd`).
+ *   4. Latched storage-full warning, copyable rejected draft recovery, and `Cmd/Ctrl+Z` undo/redo.
  */
 
 import {
@@ -37,7 +36,6 @@ import {
 import {
   StorageSyncPersistence,
   WebSocketSyncDriver,
-  claimTabLock,
   type ConnectionStatus,
   type StorageLike,
   type WebSocketLike,
@@ -46,12 +44,10 @@ import {
 export interface UseFugueTextareaOptions {
   /** WebSocket endpoint URL (or factory). Pass `null` to run offline/local-only without opening a socket. */
   url: string | (() => string) | null
-  /** Optional storage key for offline draft persistence + Web Locks cloned-tab dedup. */
+  /** Optional storage key for CRDT op-union offline draft persistence. */
   storageKey?: string
   /** Storage backend for `storageKey` (`"local"`, `"session"`, or custom `StorageLike`; default `"local"`). */
   storage?: "local" | "session" | StorageLike | null
-  /** Web Lock prefix for live cloned-tab deduplication (default `"fugue-tab"`). */
-  lockPrefix?: string
   /** Max ops per outbound WebSocket message (default 1,000). */
   chunkSize?: number
   /** Custom WebSocket factory (useful for testing). */
@@ -107,7 +103,6 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
     url,
     storageKey,
     storage: storageOpt = "local",
-    lockPrefix = "fugue-tab",
     chunkSize = DEFAULT_OPS_CHUNK_SIZE,
     createSocket,
     readOnly = false,
@@ -121,7 +116,7 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
   urlRef.current = url
   const createSocketRef = useRef(createSocket)
   createSocketRef.current = createSocket
-  // Stable effect key so passing an inline `url={() => ...}` never triggers reconnect loops!
+  // Stable effect key so passing an inline `url={() => ...}` never triggers reconnect loops
   const urlKey = typeof url === "string" ? url : url ? "__fn__" : null
 
   const persistenceRef = useRef<StorageSyncPersistence | null>(null)
@@ -133,23 +128,7 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
     const storageObj = storageKey ? resolveStorage(storageOpt) : null
     const persistence = storageKey ? new StorageSyncPersistence(storageObj, storageKey) : null
     persistenceRef.current = persistence
-    let preferredTabId: string | undefined
-    if (storageKey && typeof window !== "undefined") {
-      try {
-        preferredTabId = window.sessionStorage.getItem(`${storageKey}:tabId`) ?? undefined
-      } catch {
-        preferredTabId = undefined
-      }
-    }
-    const loaded = persistence?.load({ preferredTabId }) ?? new SyncClient()
-    if (storageKey && typeof window !== "undefined") {
-      try {
-        window.sessionStorage.setItem(`${storageKey}:tabId`, loaded.getOwnerTabId())
-      } catch {
-        // ignore sessionStorage errors
-      }
-    }
-    clientRef.current = loaded
+    clientRef.current = persistence?.load() ?? new SyncClient()
   }
 
   const client = clientRef.current
@@ -183,7 +162,6 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
     }
   }, [])
 
-  // Restore caret synchronously right after React updates the controlled <textarea> value
   useLayoutEffect(() => {
     const pending = pendingCaretRef.current
     const el = textareaRef.current
@@ -203,20 +181,13 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
       const anchors = captureCaret()
       const res = curClient.onWelcome(msg, chunkSize)
       const nextText = curClient.getText()
-      if (anchors) {
-        pendingCaretRef.current = {
-          start: res.remapAnchor(anchors.start),
-          end: res.remapAnchor(anchors.end),
-        }
-      }
       if (nextText !== prevText) {
-        // Synchronous DOM flush prevents fast local keystrokes from diffing stale textarea text!
+        if (anchors) pendingCaretRef.current = anchors
         flushSync(() => {
           setDisplayValue(nextText)
           setMetaTick((t) => t + 1)
         })
       } else {
-        pendingCaretRef.current = null
         setMetaTick((t) => t + 1)
       }
       return { chunks: res.chunks }
@@ -234,7 +205,6 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
       const nextText = curClient.getText()
       if (nextText !== prevText) {
         if (anchors) pendingCaretRef.current = anchors
-        // Synchronous DOM flush eliminates the two-person concurrent-typing race!
         flushSync(() => {
           setDisplayValue(nextText)
           setMetaTick((t) => t + 1)
@@ -246,15 +216,11 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
     [captureCaret],
   )
 
-  // Connect WebSocket driver AFTER claiming Web Lock (so live cloned tabs drop unsynced dupes first!)
   useEffect(() => {
     const curClient = clientRef.current!
     const persistence = persistenceRef.current
     setDisplayValue(curClient.getText())
     setStorageWarningVisible(persistence?.isWarningVisible() ?? false)
-
-    let cancelled = false
-    let releaseLock = () => {}
 
     const unsubWarning = persistence
       ? persistence.subscribeWarning((visible) => setStorageWarningVisible(visible))
@@ -268,47 +234,11 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
       window.addEventListener("pagehide", handleBeforeUnload)
     }
 
-    async function start() {
-      if (storageKey) {
-        const lockRes = await claimTabLock(`${lockPrefix}:${storageKey}`, curClient.getOwnerTabId())
-        if (cancelled) {
-          lockRes.release()
-          return
-        }
-        if (lockRes.isDuplicateLiveTab) {
-          // Another live browser tab holds this ownerTabId's Web Lock!
-          // Drop duplicate unsynced ops locally and switch to a brand-new per-tab ownerTabId
-          // WITHOUT touching or erasing the original tab's per-tab draft key!
-          curClient.dropUnsyncedOps()
-          const freshTabId = new SyncClient().getOwnerTabId()
-          curClient.setOwnerTabId(freshTabId)
-          if (typeof window !== "undefined") {
-            try {
-              window.sessionStorage.setItem(`${storageKey}:tabId`, freshTabId)
-            } catch {
-              // ignore
-            }
-          }
-          persistence?.save(curClient)
-          setDisplayValue(curClient.getText())
-          setMetaTick((t) => t + 1)
-          const freshLock = await claimTabLock(`${lockPrefix}:${storageKey}`, freshTabId)
-          if (cancelled) {
-            freshLock.release()
-            return
-          }
-          releaseLock = freshLock.release
-        } else {
-          releaseLock = lockRes.release
-        }
-      }
-
-      if (cancelled || !urlKey) {
-        if (!urlKey) setStatus("offline")
-        return
-      }
-
-      const driver = new WebSocketSyncDriver(curClient, {
+    let driver: WebSocketSyncDriver | null = null
+    if (!urlKey) {
+      setStatus("offline")
+    } else {
+      driver = new WebSocketSyncDriver(curClient, {
         url: () => {
           const cur = urlRef.current
           return typeof cur === "function" ? cur() : (cur ?? "")
@@ -349,28 +279,23 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
       driver.connect()
     }
 
-    void start()
-
     return () => {
-      cancelled = true
       unsubWarning()
       if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
         window.removeEventListener("beforeunload", handleBeforeUnload)
         window.removeEventListener("pagehide", handleBeforeUnload)
       }
       persistence?.save(curClient)
-      driverRef.current?.destroy()
-      driverRef.current = null
-      releaseLock()
+      driver?.destroy()
+      if (driverRef.current === driver) driverRef.current = null
     }
-  }, [urlKey, storageKey, lockPrefix, chunkSize, applyWelcomeNow, applyRemoteOpsNow])
+  }, [urlKey, storageKey, chunkSize, applyWelcomeNow, applyRemoteOpsNow])
 
   const onChange = useCallback(
     (e: ChangeEvent<HTMLTextAreaElement>) => {
       if (readOnly) return
       const nextVal = e.target.value
       if (isComposingRef.current) {
-        // Keep controlled textarea synced to browser's live IME composition without mutating CRDT yet!
         setDisplayValue(nextVal)
         return
       }
@@ -380,6 +305,8 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
       setMetaTick((t) => t + 1)
       if (res.chunks.length > 0) {
         driverRef.current?.sendChunks(res.chunks)
+      }
+      if (res.ops.length > 0) {
         persistenceRef.current?.save(curClient)
       }
     },
@@ -401,11 +328,10 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
         driverRef.current?.sendChunks(localRes.chunks)
       }
 
-      // Capture caret right after composed text before draining buffered remote ops!
       const startOff = curClient.utf16ToOffset(el.selectionStart ?? el.value.length)
       const endOff = curClient.utf16ToOffset(el.selectionEnd ?? startOff)
-      let startAnchor = curClient.createAnchor(startOff, "right")
-      let endAnchor = curClient.createAnchor(endOff, "right")
+      const startAnchor = curClient.createAnchor(startOff, "right")
+      const endAnchor = curClient.createAnchor(endOff, "right")
 
       const bufferedWelcome = pendingWelcomeRef.current
       const bufferedOps = pendingRemoteOpsRef.current
@@ -414,8 +340,6 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
 
       if (bufferedWelcome) {
         const wRes = curClient.onWelcome(bufferedWelcome, chunkSize)
-        startAnchor = wRes.remapAnchor(startAnchor)
-        endAnchor = wRes.remapAnchor(endAnchor)
         driverRef.current?.sendChunks(wRes.chunks)
       }
       if (bufferedOps.length > 0) {
@@ -446,6 +370,8 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
       })
       if (res.chunks.length > 0) {
         driverRef.current?.sendChunks(res.chunks)
+      }
+      if (res.ops.length > 0) {
         persistenceRef.current?.save(curClient)
       }
     },
@@ -479,7 +405,6 @@ export function useFugueTextarea(options: UseFugueTextareaOptions): UseFugueText
   const goOffline = useCallback(() => driverRef.current?.goOffline(), [])
   const goOnline = useCallback(() => driverRef.current?.goOnline(), [])
 
-  // Read live derived metadata on every render triggered by `displayValue` or `metaTick`
   void metaTick
 
   return {

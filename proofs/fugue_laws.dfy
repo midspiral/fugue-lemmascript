@@ -2026,7 +2026,61 @@ lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0
   }
 }
 
-lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0, 0} {:fuel strictlySortedFrom, 0, 0} {:fuel collectSideChildrenFrom, 0, 0} CollectSideChildrenAfterInsertSameFrom(
+lemma {:fuel 0, 0} IntegrateInsertAtPos(
+  nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string
+)
+  requires isValidTree(nodes) && isValidNodeId(id)
+  requires !(isRootId(parent) && side.left?)
+  requires findNodeIndex(nodes, parent) >= 0 && findNodeIndex(nodes, id) < 0
+  ensures var pos := findInsertPos(nodes, id);
+          var nodes' := integrateInsert(nodes, id, parent, side, value);
+          1 <= pos <= |nodes| && |nodes'| == |nodes| + 1 &&
+          nodes'[pos] == FugueNode(id, parent, side, value, false)
+{
+  InsertPosPositive(nodes, id);
+}
+
+lemma {:fuel 0, 0} CollectSideChildrenSameStep(
+  nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string,
+  idx: int, bRest: seq<int>, aRest: seq<int>
+) returns (before: seq<int>, after: seq<int>)
+  requires isValidTree(nodes) && isValidNodeId(id)
+  requires !(isRootId(parent) && side.left?)
+  requires findNodeIndex(nodes, parent) >= 0 && findNodeIndex(nodes, id) < 0
+  requires 1 <= idx < findInsertPos(nodes, id)
+  requires var pos := findInsertPos(nodes, id);
+           var nodes' := integrateInsert(nodes, id, parent, side, value);
+           isValidTree(nodes') &&
+           bRest + aRest == collectSideChildrenFrom(nodes, parent, side, idx + 1) &&
+           collectSideChildrenFrom(nodes', parent, side, idx + 1) ==
+             ShiftSeq(bRest, pos) + [pos] + ShiftSeq(aRest, pos)
+  ensures var pos := findInsertPos(nodes, id);
+          var nodes' := integrateInsert(nodes, id, parent, side, value);
+          before + after == collectSideChildrenFrom(nodes, parent, side, idx) &&
+          collectSideChildrenFrom(nodes', parent, side, idx) ==
+            ShiftSeq(before, pos) + [pos] + ShiftSeq(after, pos)
+{
+  var pos := findInsertPos(nodes, id);
+  var nodes' := integrateInsert(nodes, id, parent, side, value);
+  InsertIndexMap(nodes, id, parent, side, value, idx);
+  assert ShiftIdx(idx, pos) == idx && nodes'[idx] == nodes[idx];
+  CollectSideChildrenStep(nodes, parent, side, idx);
+  CollectSideChildrenStep(nodes', parent, side, idx);
+  if idEq(nodes[idx].parent, parent) && nodes[idx].side == side {
+    before := [idx] + bRest;
+    after := aRest;
+    assert ShiftSeq([idx], pos) == [idx];
+    ShiftSeqConcat([idx], bRest, pos);
+    assert ([idx] + ShiftSeq(bRest, pos)) + [pos] + ShiftSeq(aRest, pos) ==
+           [idx] + (ShiftSeq(bRest, pos) + [pos] + ShiftSeq(aRest, pos));
+    assert ([idx] + bRest) + aRest == [idx] + (bRest + aRest);
+  } else {
+    before := bRest;
+    after := aRest;
+  }
+}
+
+lemma {:fuel 0, 0} CollectSideChildrenAfterInsertSameFrom(
   nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string, idx: int
 ) returns (before: seq<int>, after: seq<int>)
   requires isValidTree(nodes) && isValidNodeId(id)
@@ -2043,33 +2097,18 @@ lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0
   decreases findInsertPos(nodes, id) - idx
 {
   integrateInsert_ensures(nodes, id, parent, side, value);
-  IntegrateInsertSlice(nodes, id, parent, side, value);
+  IntegrateInsertAtPos(nodes, id, parent, side, value);
   var pos := findInsertPos(nodes, id);
   var nodes' := integrateInsert(nodes, id, parent, side, value);
-  CollectSideChildrenStep(nodes', parent, side, idx);
   if idx == pos {
+    CollectSideChildrenStep(nodes', parent, side, pos);
     CollectSideChildrenAfterInsertAbove(nodes, id, parent, side, value, parent, side, pos);
     before := [];
     after := collectSideChildrenFrom(nodes, parent, side, pos);
-    assert idEq(nodes'[pos].parent, parent) && nodes'[pos].side == side;
     assert ShiftSeq([], pos) == [];
   } else {
-    CollectSideChildrenStep(nodes, parent, side, idx);
-    assert nodes'[idx] == nodes[idx];
     var bRest, aRest := CollectSideChildrenAfterInsertSameFrom(nodes, id, parent, side, value, idx + 1);
-    var restNew := collectSideChildrenFrom(nodes', parent, side, idx + 1);
-    if idEq(nodes[idx].parent, parent) && nodes[idx].side == side {
-      before := [idx] + bRest;
-      after := aRest;
-      assert ShiftSeq([idx], pos) == [idx];
-      ShiftSeqConcat([idx], bRest, pos);
-      assert ([idx] + ShiftSeq(bRest, pos)) + [pos] + ShiftSeq(aRest, pos) ==
-             [idx] + (ShiftSeq(bRest, pos) + [pos] + ShiftSeq(aRest, pos));
-      assert ([idx] + bRest) + aRest == [idx] + (bRest + aRest);
-    } else {
-      before := bRest;
-      after := aRest;
-    }
+    before, after := CollectSideChildrenSameStep(nodes, id, parent, side, value, idx, bRest, aRest);
   }
 }
 
@@ -2604,7 +2643,201 @@ lemma {:isolate_assertions} TraverseSubtreeAfterInsertSplice(
   }
 }
 
-lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0, 0} {:fuel strictlySortedFrom, 0, 0} {:fuel traverseSubtree, 0, 0} {:fuel traverseChildren, 0, 0} {:fuel collectSideChildrenFrom, 0, 0} TraverseSubtreeAfterInsertSpliceLeft(
+lemma {:fuel 0, 0} TraverseChildrenEqArgs(
+  nodes: seq<FugueNode>, c1: seq<int>, c2: seq<int>, fuel: nat
+)
+  requires isValidTree(nodes) && |c1| <= |nodes| && c1 == c2
+  requires forall k :: 0 <= k < |c1| ==> 0 <= c1[k] < |nodes|
+  ensures traverseChildren(nodes, c1, 0, fuel) == traverseChildren(nodes, c2, 0, fuel)
+{}
+
+lemma {:fuel 0, 0} OtherSideChildrenUnchanged(
+  nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string,
+  u: int, c: int, otherSide: Side, fuel: nat
+)
+  requires isValidTree(nodes) && isValidNodeId(id)
+  requires !(isRootId(parent) && side.left?)
+  requires findNodeIndex(nodes, parent) >= 0 && findNodeIndex(nodes, id) < 0
+  requires 0 <= u < |nodes| && u != findNodeIndex(nodes, parent)
+  requires 1 <= c < |nodes| && idEq(nodes[c].parent, nodes[u].id) && nodes[c].side != otherSide
+  requires InSubtree(nodes, c, findNodeIndex(nodes, parent))
+  requires Depth(nodes, u) + fuel >= |nodes| + 1
+  ensures var pos := findInsertPos(nodes, id);
+          var nodes' := integrateInsert(nodes, id, parent, side, value);
+          isValidTree(nodes') && 1 <= pos <= |nodes| &&
+          var ch := collectSideChildren(nodes, nodes[u].id, otherSide);
+          var ch' := collectSideChildren(nodes', nodes'[ShiftIdx(u, pos)].id, otherSide);
+          ch' == ShiftSeq(ch, pos) &&
+          traverseChildren(nodes', ch', 0, fuel) == ShiftSeq(traverseChildren(nodes, ch, 0, fuel), pos)
+{
+  var pIdx := findNodeIndex(nodes, parent);
+  integrateInsert_ensures(nodes, id, parent, side, value);
+  InsertIndexMap(nodes, id, parent, side, value, u);
+  var pos := findInsertPos(nodes, id);
+  var nodes' := integrateInsert(nodes, id, parent, side, value);
+  if idEq(nodes[u].id, parent) {
+    FindNodeUnique(nodes, u, parent);
+    assert false;
+  }
+  CollectSideChildrenAfterInsertOtherFrom(nodes, id, parent, side, value, nodes[u].id, otherSide, 1);
+  var ch := collectSideChildren(nodes, nodes[u].id, otherSide);
+  var ch' := collectSideChildren(nodes', nodes'[ShiftIdx(u, pos)].id, otherSide);
+  assert ch' == ShiftSeq(ch, pos);
+  forall k | 0 <= k < |ch| ensures !InSubtree(nodes, ch[k], pIdx) {
+    if InSubtree(nodes, ch[k], pIdx) {
+      DistinctChildrenDisjointSubtrees(nodes, c, ch[k], pIdx);
+    }
+  }
+  TraverseChildrenAfterInsertUnchanged(nodes, id, parent, side, value, ch, 0, fuel);
+  TraverseChildrenEqArgs(nodes', ch', ShiftSeq(ch, pos), fuel);
+}
+
+lemma {:fuel 0, 0} SpliceLeftSeqHelper(
+  oldL: seq<int>, u: int, oldR: seq<int>, newL: seq<int>, newR: seq<int>,
+  pos: int, iL: int, pL: int, pIdx: int
+)
+  requires 0 <= pL < |oldL| && oldL[pL] == pIdx
+  requires 0 <= iL <= |oldL|
+  requires newL == ShiftSeq(oldL, pos)[..iL] + [pos] + ShiftSeq(oldL, pos)[iL..]
+  requires newR == ShiftSeq(oldR, pos)
+  ensures var oldTr := (oldL + [u]) + oldR;
+          var newTr := (newL + [ShiftIdx(u, pos)]) + newR;
+          0 <= pL < |oldTr| && oldTr[pL] == pIdx &&
+          0 <= iL <= |oldTr| &&
+          newTr == ShiftSeq(oldTr, pos)[..iL] + [pos] + ShiftSeq(oldTr, pos)[iL..]
+{
+  var oldTr := (oldL + [u]) + oldR;
+  var u' := ShiftIdx(u, pos);
+  var sL := ShiftSeq(oldL, pos);
+  var sR := ShiftSeq(oldR, pos);
+  ShiftSeqConcat(oldL, [u], pos);
+  ShiftSeqConcat(oldL + [u], oldR, pos);
+  assert ShiftSeq([u], pos) == [u'];
+  assert ShiftSeq(oldTr, pos) == (sL + [u']) + sR;
+  SeqSpliceInLeftChild(sL, u', sR, newL, pos, iL);
+  SeqConcat3Index(oldL, u, oldR, pL);
+}
+
+lemma {:fuel 0, 0} SpliceRightSeqHelper(
+  oldL: seq<int>, u: int, oldR: seq<int>, newL: seq<int>, newR: seq<int>,
+  pos: int, iR: int, pR: int, pIdx: int
+)
+  requires 0 <= pR < |oldR| && oldR[pR] == pIdx
+  requires 0 <= iR <= |oldR|
+  requires newL == ShiftSeq(oldL, pos)
+  requires newR == ShiftSeq(oldR, pos)[..iR] + [pos] + ShiftSeq(oldR, pos)[iR..]
+  ensures var oldTr := (oldL + [u]) + oldR;
+          var newTr := (newL + [ShiftIdx(u, pos)]) + newR;
+          var insPos := |oldL| + 1 + iR;
+          var pPos := |oldL| + 1 + pR;
+          0 <= pPos < |oldTr| && oldTr[pPos] == pIdx &&
+          0 <= insPos <= |oldTr| &&
+          newTr == ShiftSeq(oldTr, pos)[..insPos] + [pos] + ShiftSeq(oldTr, pos)[insPos..]
+{
+  var oldTr := (oldL + [u]) + oldR;
+  var u' := ShiftIdx(u, pos);
+  var sL := ShiftSeq(oldL, pos);
+  var sR := ShiftSeq(oldR, pos);
+  ShiftSeqConcat(oldL, [u], pos);
+  ShiftSeqConcat(oldL + [u], oldR, pos);
+  assert ShiftSeq([u], pos) == [u'];
+  assert ShiftSeq(oldTr, pos) == (sL + [u']) + sR;
+  SeqSpliceInRightChild(sL, u', sR, newR, pos, iR);
+  SeqConcat3Index(oldL, u, oldR, |oldL| + 1 + pR);
+}
+
+lemma {:fuel 0, 0} SpliceChildrenSeqHelper(
+  tPre: seq<int>, tC: seq<int>, tSuf: seq<int>,
+  newPre: seq<int>, newTC: seq<int>, newSuf: seq<int>,
+  pos: int, iC: int, pC: int, pIdx: int
+)
+  requires 0 <= pC < |tC| && tC[pC] == pIdx
+  requires 0 <= iC <= |tC|
+  requires newPre == ShiftSeq(tPre, pos) && newSuf == ShiftSeq(tSuf, pos)
+  requires newTC == ShiftSeq(tC, pos)[..iC] + [pos] + ShiftSeq(tC, pos)[iC..]
+  ensures var oldC := (tPre + tC) + tSuf;
+          var newC := (newPre + newTC) + newSuf;
+          var insPos := |tPre| + iC;
+          var pPos := |tPre| + pC;
+          0 <= pPos < |oldC| && oldC[pPos] == pIdx &&
+          0 <= insPos <= |oldC| &&
+          newC == ShiftSeq(oldC, pos)[..insPos] + [pos] + ShiftSeq(oldC, pos)[insPos..]
+{
+  var oldC := (tPre + tC) + tSuf;
+  ShiftSeqConcat(tPre, tC, pos);
+  ShiftSeqConcat(tPre + tC, tSuf, pos);
+  SeqSpliceConcat(ShiftSeq(tPre, pos), ShiftSeq(tC, pos), ShiftSeq(tSuf, pos), pos, iC);
+}
+
+lemma {:fuel 0, 0} ChildrenSliceAfterInsertUnchanged(
+  nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string,
+  parentIdx: int, c: int, slice: seq<int>, fuel: nat
+)
+  requires isValidTree(nodes) && isValidNodeId(id)
+  requires !(isRootId(parent) && side.left?)
+  requires findNodeIndex(nodes, parent) >= 0 && findNodeIndex(nodes, id) < 0
+  requires 0 <= parentIdx < |nodes| && 1 <= c < |nodes| && idEq(nodes[c].parent, nodes[parentIdx].id)
+  requires |slice| <= |nodes|
+  requires forall k :: 0 <= k < |slice| ==>
+             1 <= slice[k] < |nodes| && idEq(nodes[slice[k]].parent, nodes[parentIdx].id) && slice[k] != c
+  requires InSubtree(nodes, c, findNodeIndex(nodes, parent))
+  requires Depth(nodes, parentIdx) + fuel >= |nodes| + 1
+  ensures var pos := findInsertPos(nodes, id);
+          var nodes' := integrateInsert(nodes, id, parent, side, value);
+          isValidTree(nodes') && 1 <= pos <= |nodes| &&
+          traverseChildren(nodes', ShiftSeq(slice, pos), 0, fuel) ==
+            ShiftSeq(traverseChildren(nodes, slice, 0, fuel), pos)
+{
+  var pIdx := findNodeIndex(nodes, parent);
+  forall k | 0 <= k < |slice| ensures !InSubtree(nodes, slice[k], pIdx) {
+    if InSubtree(nodes, slice[k], pIdx) {
+      DistinctChildrenDisjointSubtrees(nodes, c, slice[k], pIdx);
+    }
+  }
+  TraverseChildrenAfterInsertUnchanged(nodes, id, parent, side, value, slice, 0, fuel);
+}
+
+lemma {:fuel 0, 0} ShiftSeqSplitAt(s: seq<int>, cIdx: int, pos: int)
+  requires 0 <= cIdx < |s|
+  ensures var ss := ShiftSeq(s, pos);
+          |ss| == |s| &&
+          ss[..cIdx] == ShiftSeq(s[..cIdx], pos) &&
+          ss[cIdx] == ShiftIdx(s[cIdx], pos) &&
+          ss[cIdx + 1..] == ShiftSeq(s[cIdx + 1..], pos)
+{
+}
+
+lemma {:fuel 0, 0} TraverseChildrenSplitAt(
+  nodes: seq<FugueNode>, children: seq<int>, cIdx: int, fuel: nat
+)
+  requires isValidTree(nodes) && |children| <= |nodes| && 0 <= cIdx < |children|
+  requires forall k :: 0 <= k < |children| ==> 1 <= children[k] < |nodes|
+  ensures traverseChildren(nodes, children, 0, fuel) ==
+            (traverseChildren(nodes, children[..cIdx], 0, fuel) +
+             traverseSubtree(nodes, children[cIdx], fuel)) +
+            traverseChildren(nodes, children[cIdx + 1..], 0, fuel)
+{
+  var pre := children[..cIdx];
+  var c := children[cIdx];
+  var suf := children[cIdx + 1..];
+  assert children == pre + ([c] + suf);
+  TraverseChildrenConcat(nodes, pre, [c] + suf, fuel);
+  TraverseChildrenConcat(nodes, [c], suf, fuel);
+  TraverseChildrenSingleton(nodes, c, fuel);
+}
+
+lemma {:fuel 0, 0} SideChildIndex(nodes: seq<FugueNode>, u: int, c: int, s: Side) returns (cIdx: int)
+  requires isValidTree(nodes) && 0 <= u < |nodes|
+  requires 1 <= c < |nodes| && idEq(nodes[c].parent, nodes[u].id) && nodes[c].side == s
+  ensures var ch := collectSideChildren(nodes, nodes[u].id, s);
+          0 <= cIdx < |ch| && ch[cIdx] == c
+{
+  CollectSideChildrenComplete(nodes, nodes[u].id, s, 1, c);
+  var ch := collectSideChildren(nodes, nodes[u].id, s);
+  cIdx :| 0 <= cIdx < |ch| && ch[cIdx] == c;
+}
+
+lemma {:fuel 0, 0} TraverseSubtreeAfterInsertSpliceLeft(
   nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string,
   u: int, c: int, fuel: nat
 ) returns (insPos: int, pPos: int)
@@ -2629,57 +2862,36 @@ lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0
              insPos == (if side.right? then pPos + 1 else pPos)))
   decreases fuel, 0, 0
 {
-  var pIdx := findNodeIndex(nodes, parent);
+  DepthParentStrictIfNonRoot(nodes, u);
   integrateInsert_ensures(nodes, id, parent, side, value);
   InsertIndexMap(nodes, id, parent, side, value, u);
   var pos := findInsertPos(nodes, id);
   var nodes' := integrateInsert(nodes, id, parent, side, value);
-  DepthParentStrictIfNonRoot(nodes, u);
-  assert fuel >= 2;
-
+  var u' := ShiftIdx(u, pos);
   var lefts := collectSideChildren(nodes, nodes[u].id, Side.left);
   var rights := collectSideChildren(nodes, nodes[u].id, Side.right);
-  var oldL := traverseChildren(nodes, lefts, 0, fuel - 1);
-  var oldR := traverseChildren(nodes, rights, 0, fuel - 1);
-  TraverseSubtreeUnfoldStep(nodes, u, fuel);
-  var oldTr := (oldL + [u]) + oldR;
-  var u' := ShiftIdx(u, pos);
-  ShiftSeqConcat(oldL, [u], pos);
-  ShiftSeqConcat(oldL + [u], oldR, pos);
-  var sL := ShiftSeq(oldL, pos);
-  var sR := ShiftSeq(oldR, pos);
-  assert ShiftSeq(oldTr, pos) == (sL + [u']) + sR;
-
-  if idEq(nodes[u].id, parent) {
-    FindNodeUnique(nodes, u, parent);
-    assert false;
-  }
-  CollectSideChildrenAfterInsertOtherFrom(nodes, id, parent, side, value, nodes[u].id, Side.left, 1);
-  CollectSideChildrenAfterInsertOtherFrom(nodes, id, parent, side, value, nodes[u].id, Side.right, 1);
-  forall k | 0 <= k < |rights| ensures !InSubtree(nodes, rights[k], pIdx) {
-    if InSubtree(nodes, rights[k], pIdx) {
-      DistinctChildrenDisjointSubtrees(nodes, c, rights[k], pIdx);
-    }
-  }
-  TraverseChildrenAfterInsertUnchanged(nodes, id, parent, side, value, rights, 0, fuel - 1);
-  CollectSideChildrenComplete(nodes, nodes[u].id, Side.left, 1, c);
-  var cIdx :| 0 <= cIdx < |lefts| && lefts[cIdx] == c;
+  var cIdx := SideChildIndex(nodes, u, c, Side.left);
   var iL, pL := TraverseChildrenAfterInsertSplice(
     nodes, id, parent, side, value, u, lefts, cIdx, fuel - 1
   );
-  var newL := traverseChildren(nodes', ShiftSeq(lefts, pos), 0, fuel - 1);
+  if idEq(nodes[u].id, parent) { FindNodeUnique(nodes, u, parent); assert false; }
+  CollectSideChildrenAfterInsertOtherFrom(nodes, id, parent, side, value, nodes[u].id, Side.left, 1);
+  OtherSideChildrenUnchanged(nodes, id, parent, side, value, u, c, Side.right, fuel - 1);
+  var lefts' := collectSideChildren(nodes', nodes'[u'].id, Side.left);
+  var rights' := collectSideChildren(nodes', nodes'[u'].id, Side.right);
+  TraverseChildrenEqArgs(nodes', lefts', ShiftSeq(lefts, pos), fuel - 1);
+  TraverseSubtreeUnfoldStep(nodes, u, fuel);
   TraverseSubtreeUnfoldStep(nodes', u', fuel);
-  assert traverseChildren(nodes', ShiftSeq(rights, pos), 0, fuel - 1) == sR;
-  assert traverseSubtree(nodes', u', fuel) == (newL + [u']) + sR;
-  assert |sL| == |oldL|;
-  SeqSpliceInLeftChild(sL, u', sR, newL, pos, iL);
+  var oldL := traverseChildren(nodes, lefts, 0, fuel - 1);
+  var oldR := traverseChildren(nodes, rights, 0, fuel - 1);
+  var newL := traverseChildren(nodes', lefts', 0, fuel - 1);
+  var newR := traverseChildren(nodes', rights', 0, fuel - 1);
+  SpliceLeftSeqHelper(oldL, u, oldR, newL, newR, pos, iL, pL, findNodeIndex(nodes, parent));
   insPos := iL;
   pPos := pL;
-  assert 0 <= pPos < |oldL| && pPos < |oldTr|;
-  SeqConcat3Index(oldL, u, oldR, pPos);
 }
 
-lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0, 0} {:fuel strictlySortedFrom, 0, 0} {:fuel traverseSubtree, 0, 0} {:fuel traverseChildren, 0, 0} {:fuel collectSideChildrenFrom, 0, 0} TraverseSubtreeAfterInsertSpliceRight(
+lemma {:fuel 0, 0} TraverseSubtreeAfterInsertSpliceRight(
   nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string,
   u: int, c: int, fuel: nat
 ) returns (insPos: int, pPos: int)
@@ -2704,57 +2916,36 @@ lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0
              insPos == (if side.right? then pPos + 1 else pPos)))
   decreases fuel, 0, 0
 {
-  var pIdx := findNodeIndex(nodes, parent);
+  DepthParentStrictIfNonRoot(nodes, u);
   integrateInsert_ensures(nodes, id, parent, side, value);
   InsertIndexMap(nodes, id, parent, side, value, u);
   var pos := findInsertPos(nodes, id);
   var nodes' := integrateInsert(nodes, id, parent, side, value);
-  DepthParentStrictIfNonRoot(nodes, u);
-  assert fuel >= 2;
-
+  var u' := ShiftIdx(u, pos);
   var lefts := collectSideChildren(nodes, nodes[u].id, Side.left);
   var rights := collectSideChildren(nodes, nodes[u].id, Side.right);
-  var oldL := traverseChildren(nodes, lefts, 0, fuel - 1);
-  var oldR := traverseChildren(nodes, rights, 0, fuel - 1);
-  TraverseSubtreeUnfoldStep(nodes, u, fuel);
-  var oldTr := (oldL + [u]) + oldR;
-  var u' := ShiftIdx(u, pos);
-  ShiftSeqConcat(oldL, [u], pos);
-  ShiftSeqConcat(oldL + [u], oldR, pos);
-  var sL := ShiftSeq(oldL, pos);
-  var sR := ShiftSeq(oldR, pos);
-  assert ShiftSeq(oldTr, pos) == (sL + [u']) + sR;
-
-  if idEq(nodes[u].id, parent) {
-    FindNodeUnique(nodes, u, parent);
-    assert false;
-  }
-  CollectSideChildrenAfterInsertOtherFrom(nodes, id, parent, side, value, nodes[u].id, Side.left, 1);
-  CollectSideChildrenAfterInsertOtherFrom(nodes, id, parent, side, value, nodes[u].id, Side.right, 1);
-  forall k | 0 <= k < |lefts| ensures !InSubtree(nodes, lefts[k], pIdx) {
-    if InSubtree(nodes, lefts[k], pIdx) {
-      DistinctChildrenDisjointSubtrees(nodes, c, lefts[k], pIdx);
-    }
-  }
-  TraverseChildrenAfterInsertUnchanged(nodes, id, parent, side, value, lefts, 0, fuel - 1);
-  CollectSideChildrenComplete(nodes, nodes[u].id, Side.right, 1, c);
-  var cIdx :| 0 <= cIdx < |rights| && rights[cIdx] == c;
+  var cIdx := SideChildIndex(nodes, u, c, Side.right);
   var iR, pR := TraverseChildrenAfterInsertSplice(
     nodes, id, parent, side, value, u, rights, cIdx, fuel - 1
   );
-  var newR := traverseChildren(nodes', ShiftSeq(rights, pos), 0, fuel - 1);
+  if idEq(nodes[u].id, parent) { FindNodeUnique(nodes, u, parent); assert false; }
+  CollectSideChildrenAfterInsertOtherFrom(nodes, id, parent, side, value, nodes[u].id, Side.right, 1);
+  OtherSideChildrenUnchanged(nodes, id, parent, side, value, u, c, Side.left, fuel - 1);
+  var lefts' := collectSideChildren(nodes', nodes'[u'].id, Side.left);
+  var rights' := collectSideChildren(nodes', nodes'[u'].id, Side.right);
+  TraverseChildrenEqArgs(nodes', rights', ShiftSeq(rights, pos), fuel - 1);
+  TraverseSubtreeUnfoldStep(nodes, u, fuel);
   TraverseSubtreeUnfoldStep(nodes', u', fuel);
-  assert traverseChildren(nodes', ShiftSeq(lefts, pos), 0, fuel - 1) == sL;
-  assert traverseSubtree(nodes', u', fuel) == (sL + [u']) + newR;
-  assert |sL| == |oldL| && |sR| == |oldR|;
-  SeqSpliceInRightChild(sL, u', sR, newR, pos, iR);
+  var oldL := traverseChildren(nodes, lefts, 0, fuel - 1);
+  var oldR := traverseChildren(nodes, rights, 0, fuel - 1);
+  var newL := traverseChildren(nodes', lefts', 0, fuel - 1);
+  var newR := traverseChildren(nodes', rights', 0, fuel - 1);
+  SpliceRightSeqHelper(oldL, u, oldR, newL, newR, pos, iR, pR, findNodeIndex(nodes, parent));
   insPos := |oldL| + 1 + iR;
   pPos := |oldL| + 1 + pR;
-  assert 0 <= pR < |oldR| && pPos < |oldTr|;
-  SeqConcat3Index(oldL, u, oldR, pPos);
 }
 
-lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0, 0} {:fuel strictlySortedFrom, 0, 0} {:fuel traverseSubtree, 0, 0} {:fuel traverseChildren, 0, 0} {:fuel collectSideChildrenFrom, 0, 0} TraverseChildrenAfterInsertSplice(
+lemma {:isolate_assertions} {:fuel 0, 0} TraverseChildrenAfterInsertSplice(
   nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string,
   parentIdx: int, children: seq<int>, cIdx: int, fuel: nat
 ) returns (insPos: int, pPos: int)
@@ -2786,49 +2977,29 @@ lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0
   var nodes' := integrateInsert(nodes, id, parent, side, value);
   var pIdx := findNodeIndex(nodes, parent);
   var c := children[cIdx];
+  var pre := children[..cIdx];
+  var suf := children[cIdx + 1..];
   DepthParentStrict(nodes, c);
   FindNodeUnique(nodes, parentIdx, nodes[parentIdx].id);
   assert Depth(nodes, c) == Depth(nodes, parentIdx) + 1;
 
-  var pre := children[..cIdx];
-  var suf := children[cIdx + 1..];
-  assert children == pre + ([c] + suf);
-  ShiftSeqConcat(pre, [c] + suf, pos);
-  ShiftSeqConcat([c], suf, pos);
-  assert ShiftSeq([c], pos) == [ShiftIdx(c, pos)];
-  assert ShiftSeq(children, pos) == ShiftSeq(pre, pos) + ([ShiftIdx(c, pos)] + ShiftSeq(suf, pos));
-
-  forall k | 0 <= k < |pre| ensures !InSubtree(nodes, pre[k], pIdx) {
-    assert pre[k] < c;
-    if InSubtree(nodes, pre[k], pIdx) { DistinctChildrenDisjointSubtrees(nodes, c, pre[k], pIdx); }
-  }
-  forall k | 0 <= k < |suf| ensures !InSubtree(nodes, suf[k], pIdx) {
-    assert c < suf[k];
-    if InSubtree(nodes, suf[k], pIdx) { DistinctChildrenDisjointSubtrees(nodes, c, suf[k], pIdx); }
-  }
-
-  TraverseChildrenConcat(nodes, pre, [c] + suf, fuel);
-  TraverseChildrenConcat(nodes, [c], suf, fuel);
-  TraverseChildrenConcat(nodes', ShiftSeq(pre, pos), [ShiftIdx(c, pos)] + ShiftSeq(suf, pos), fuel);
-  TraverseChildrenConcat(nodes', [ShiftIdx(c, pos)], ShiftSeq(suf, pos), fuel);
-
-  TraverseChildrenAfterInsertUnchanged(nodes, id, parent, side, value, pre, 0, fuel);
-  TraverseChildrenAfterInsertUnchanged(nodes, id, parent, side, value, suf, 0, fuel);
+  TraverseChildrenSplitAt(nodes, children, cIdx, fuel);
+  ShiftSeqSplitAt(children, cIdx, pos);
+  var sCh := ShiftSeq(children, pos);
+  TraverseChildrenSplitAt(nodes', sCh, cIdx, fuel);
+  ChildrenSliceAfterInsertUnchanged(nodes, id, parent, side, value, parentIdx, c, pre, fuel);
+  ChildrenSliceAfterInsertUnchanged(nodes, id, parent, side, value, parentIdx, c, suf, fuel);
   var iC, pC := TraverseSubtreeAfterInsertSplice(nodes, id, parent, side, value, c, fuel);
 
   var tPre := traverseChildren(nodes, pre, 0, fuel);
   var tC := traverseSubtree(nodes, c, fuel);
   var tSuf := traverseChildren(nodes, suf, 0, fuel);
-  var newTC := traverseSubtree(nodes', ShiftIdx(c, pos), fuel);
-  TraverseChildrenSingleton(nodes, c, fuel);
-  TraverseChildrenSingleton(nodes', ShiftIdx(c, pos), fuel);
-  assert traverseChildren(nodes, children, 0, fuel) == (tPre + tC) + tSuf;
-  assert traverseChildren(nodes', ShiftSeq(children, pos), 0, fuel) ==
-    (ShiftSeq(tPre, pos) + newTC) + ShiftSeq(tSuf, pos);
-  ShiftSeqConcat(tPre, tC, pos);
-  ShiftSeqConcat(tPre + tC, tSuf, pos);
-  SeqSpliceConcat(ShiftSeq(tPre, pos), ShiftSeq(tC, pos), ShiftSeq(tSuf, pos), pos, iC);
-
+  var newPre := traverseChildren(nodes', sCh[..cIdx], 0, fuel);
+  var newTC := traverseSubtree(nodes', sCh[cIdx], fuel);
+  var newSuf := traverseChildren(nodes', sCh[cIdx + 1..], 0, fuel);
+  TraverseChildrenEqArgs(nodes', sCh[..cIdx], ShiftSeq(pre, pos), fuel);
+  TraverseChildrenEqArgs(nodes', sCh[cIdx + 1..], ShiftSeq(suf, pos), fuel);
+  SpliceChildrenSeqHelper(tPre, tC, tSuf, newPre, newTC, newSuf, pos, iC, pC, pIdx);
   insPos := |tPre| + iC;
   pPos := |tPre| + pC;
 }
@@ -3375,7 +3546,20 @@ lemma {:isolate_assertions} LeftmostDescendantAfterAttachLeft(
   }
 }
 
-lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0, 0} {:fuel strictlySortedFrom, 0, 0} {:fuel leftmostDescendant, 0, 0} {:fuel collectSideChildrenFrom, 0, 0} PlanInsertBeforeFreshNodeRightBranch(
+lemma {:fuel 0, 0} PlanInsertFromRightBranchResult(
+  nodes1: seq<FugueNode>, visPos: int, leftIdx1: int, r0': int, pos: int, id1: FugueId, f: int
+)
+  requires isValidTree(nodes1) && 0 <= visPos <= visibleCount(nodes1)
+  requires 0 <= leftIdx1 < |nodes1| && 0 <= pos < |nodes1| && 0 <= r0' < |nodes1|
+  requires (visPos == 0 ==> leftIdx1 == 0) && (visPos > 0 ==> visibleOrder(nodes1)[visPos - 1] == leftIdx1)
+  requires var rights1 := collectSideChildren(nodes1, nodes1[leftIdx1].id, Side.right);
+           |rights1| > 0 && rights1[0] == r0'
+  requires f == |nodes1| && leftmostDescendant(nodes1, r0', f) == pos && nodes1[pos].id == id1
+  ensures planInsert(nodes1, visPos) == InsertPlan(id1, Side.left)
+{
+}
+
+lemma {:fuel 0, 0} PlanInsertBeforeFreshNodeRightBranch(
   nodes: seq<FugueNode>, leftIdx: int, id1: FugueId, v1: string
 )
   requires isValidTree(nodes) && isValidNodeId(id1) && findNodeIndex(nodes, id1) < 0
@@ -3387,22 +3571,21 @@ lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0
           var pos := findInsertPos(nodes, id1);
           var nodes1 := integrateInsert(nodes, id1, nodes[lm].id, Side.left, v1);
           isValidTree(nodes1) &&
+          |nodes1| == |nodes| + 1 &&
           1 <= pos <= |nodes| &&
           var leftIdx1 := ShiftIdx(leftIdx, pos);
           var rights1 := collectSideChildren(nodes1, nodes1[leftIdx1].id, Side.right);
           |rights1| > 0 &&
-          leftmostDescendant(nodes1, rights1[0], |nodes1|) == pos &&
+          rights1[0] == ShiftIdx(rights[0], pos) &&
+          leftmostDescendant(nodes1, ShiftIdx(rights[0], pos), |nodes| + 1) == pos &&
           nodes1[pos].id == id1
 {
   var rights := collectSideChildren(nodes, nodes[leftIdx].id, Side.right);
   var r0 := rights[0];
   DepthParentStrict(nodes, r0);
   assert Depth(nodes, r0) >= 1;
-  LeftmostDescendantFirst(nodes, r0, |nodes| + 1);
-  LeftmostDescendantFuelExact(nodes, r0, |nodes|, |nodes| + 1);
+  LeftmostDescendantFirst(nodes, r0, |nodes|);
   var lm := leftmostDescendant(nodes, r0, |nodes|);
-  assert leftmostDescendant(nodes, r0, |nodes| + 1) == lm;
-  assert collectSideChildren(nodes, nodes[lm].id, Side.left) == [];
   AncestorDepthStrict(nodes, r0, lm, |nodes|);
   assert Depth(nodes, lm) >= 1 && 1 <= lm < |nodes|;
   LeftmostDescendantAfterAttachLeft(nodes, id1, lm, v1, r0, |nodes|);
@@ -3417,13 +3600,8 @@ lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0
   );
   var leftIdx1 := ShiftIdx(leftIdx, pos);
   var rights1 := collectSideChildren(nodes1, nodes1[leftIdx1].id, Side.right);
-  var r0' := ShiftIdx(r0, pos);
-  assert rights1 == ShiftSeq(rights, pos) && |rights1| > 0 && rights1[0] == r0';
-  assert |nodes1| == |nodes| + 1;
-  assert leftmostDescendant(nodes1, r0', |nodes| + 1) == pos;
-  assert leftmostDescendant(nodes1, rights1[0], |nodes1|) == pos by {
-    assert rights1[0] == r0' && |nodes1| == |nodes| + 1;
-  }
+  assert rights1 == ShiftSeq(rights, pos);
+  assert rights1[0] == ShiftIdx(r0, pos);
 }
 
 /**
@@ -3433,7 +3611,7 @@ lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0
  * of `id1` — keeping the entire backward-prepended run inside `id1`'s single subtree
  * (which `FugueNonInterleaving` proves cannot interleave with any concurrent sibling run!).
  */
-lemma {:isolate_assertions} PlanInsertBeforeFreshNode(
+lemma {:fuel 0, 0} PlanInsertBeforeFreshNode(
   nodes: seq<FugueNode>, visPos: int, id1: FugueId, v1: string
 )
   requires isValidTree(nodes) && isValidNodeId(id1) && findNodeIndex(nodes, id1) < 0
@@ -3471,6 +3649,7 @@ lemma {:isolate_assertions} PlanInsertBeforeFreshNode(
     assert nodes1[pos].id == id1;
   } else {
     PlanInsertBeforeFreshNodeRightBranch(nodes, leftIdx, id1, v1);
+    PlanInsertFromRightBranchResult(nodes1, visPos, leftIdx1, ShiftIdx(rights[0], pos), pos, id1, |nodes| + 1);
   }
 }
 
@@ -3857,7 +4036,56 @@ lemma {:isolate_assertions} UndoSingleDeleteRestoresText(
   assert renderFromOrder(nodes, [vis[visIdx]], 0) == val;
 }
 
-lemma {:isolate_assertions} DeleteAndUndoPreservesLeftAnchor(
+lemma RenderFromOrderSingleton(nodes: seq<FugueNode>, idx: int)
+  requires isValidTree(nodes) && 0 <= idx < |nodes|
+  ensures renderFromOrder(nodes, [idx], 0) == nodes[idx].value
+{}
+
+lemma {:fuel 0, 0} DeleteAndInsertPreservesFreshId(
+  nodes: seq<FugueNode>, targetId: FugueId, restoreId: FugueId,
+  parent: FugueId, side: Side, val: string, otherFreshId: FugueId
+)
+  requires isValidTree(nodes) && isValidNodeId(targetId) && findNodeIndex(nodes, targetId) >= 0
+  requires isValidNodeId(restoreId) && findNodeIndex(nodes, restoreId) < 0
+  requires isValidNodeId(otherFreshId) && findNodeIndex(nodes, otherFreshId) < 0
+  requires !idEq(otherFreshId, restoreId)
+  requires !(isRootId(parent) && side.left?)
+  requires var nodes1 := integrateDelete(nodes, targetId);
+           isValidTree(nodes1) && findNodeIndex(nodes1, parent) >= 0 && findNodeIndex(nodes1, restoreId) < 0
+  ensures var nodes1 := integrateDelete(nodes, targetId);
+          var nodes2 := integrateInsert(nodes1, restoreId, parent, side, val);
+          isValidTree(nodes2) && findNodeIndex(nodes2, otherFreshId) < 0
+{
+  integrateDelete_ensures(nodes, targetId);
+  var nodes1 := integrateDelete(nodes, targetId);
+  if findNodeIndex(nodes1, otherFreshId) >= 0 {
+    var k := findNodeIndex(nodes1, otherFreshId);
+    FindNodeUnique(nodes, k, otherFreshId);
+  }
+  integrateInsert_ensures(nodes1, restoreId, parent, side, val);
+  var nodes2 := integrateInsert(nodes1, restoreId, parent, side, val);
+  if findNodeIndex(nodes2, otherFreshId) >= 0 {
+    var k := findNodeIndex(nodes2, otherFreshId);
+    InsertMembership(nodes1, restoreId, parent, side, val, nodes2[k]);
+    if nodes2[k] in nodes1 {
+      var m :| 0 <= m < |nodes1| && nodes1[m] == nodes2[k];
+      FindNodeUnique(nodes1, m, otherFreshId);
+    }
+  }
+}
+
+lemma {:fuel 0, 0} AnchorEqualAtPrefix(
+  nodes: seq<FugueNode>, nodes2: seq<FugueNode>, visIdx: int
+)
+  requires isValidTree(nodes) && isValidTree(nodes2)
+  requires 0 <= visIdx <= visibleCount(nodes) && visIdx <= visibleCount(nodes2)
+  requires visIdx > 0 ==>
+             nodes2[visibleOrder(nodes2)[visIdx - 1]].id == nodes[visibleOrder(nodes)[visIdx - 1]].id
+  ensures createAnchor(nodes2, visIdx, AnchorBias.right) == createAnchor(nodes, visIdx, AnchorBias.right)
+{
+}
+
+lemma {:isolate_assertions} {:fuel 0, 0} DeleteAndUndoPreservesLeftAnchor(
   nodes: seq<FugueNode>, visIdx: int, restoreId: FugueId, otherFreshId: FugueId
 )
   requires isValidTree(nodes)
@@ -3911,43 +4139,27 @@ lemma {:isolate_assertions} DeleteAndUndoPreservesLeftAnchor(
   assert vis2[..visIdx] == ShiftSeq(vis1[..visIdx], insPos);
   assert vis2[visIdx..] == [insPos] + ShiftSeq(vis1[visIdx..], insPos);
 
-  assert createAnchor(nodes2, visIdx, AnchorBias.right) == anchor by {
-    if visIdx == 0 {
-      assert anchor == CursorAnchor(FugueId(0, 0), AnchorBias.right);
-    } else {
-      assert vis2[visIdx - 1] == ShiftIdx(vis1[visIdx - 1], insPos);
-      InsertIndexMap(nodes1, restoreId, plan.parent, plan.side, val, vis1[visIdx - 1]);
-      assert nodes2[vis2[visIdx - 1]].id == nodes1[vis1[visIdx - 1]].id;
-      assert vis1[visIdx - 1] == vis[visIdx - 1];
-    }
+  if visIdx > 0 {
+    IntegrateDeletePreservesFields(nodes, targetId);
+    assert vis2[visIdx - 1] == ShiftIdx(vis1[visIdx - 1], insPos);
+    InsertIndexMap(nodes1, restoreId, plan.parent, plan.side, val, vis1[visIdx - 1]);
+    assert vis1[visIdx - 1] == vis[visIdx - 1];
+    assert nodes2[vis2[visIdx - 1]].id == nodes1[vis1[visIdx - 1]].id;
+    assert nodes1[vis[visIdx - 1]].id == nodes[vis[visIdx - 1]].id;
   }
-
-  assert findNodeIndex(nodes1, otherFreshId) < 0 by {
-    if findNodeIndex(nodes1, otherFreshId) >= 0 {
-      var k := findNodeIndex(nodes1, otherFreshId);
-      FindNodeUnique(nodes, k, otherFreshId);
-    }
-  }
-  assert findNodeIndex(nodes2, otherFreshId) < 0 by {
-    if findNodeIndex(nodes2, otherFreshId) >= 0 {
-      var k := findNodeIndex(nodes2, otherFreshId);
-      InsertMembership(nodes1, restoreId, plan.parent, plan.side, val, nodes2[k]);
-      if nodes2[k] in nodes1 {
-        var m :| 0 <= m < |nodes1| && nodes1[m] == nodes2[k];
-        FindNodeUnique(nodes1, m, otherFreshId);
-      }
-    }
-  }
+  AnchorEqualAtPrefix(nodes, nodes2, visIdx);
+  DeleteAndInsertPreservesFreshId(nodes, targetId, restoreId, plan.parent, plan.side, val, otherFreshId);
 
   RenderFromOrderShifted(nodes1, restoreId, plan.parent, plan.side, val, vis1[..visIdx], 0);
   RenderFromOrderSameValues(nodes, nodes1, vis[..visIdx], 0);
-  RenderFromOrderConcat(nodes2, [insPos], ShiftSeq(vis1[visIdx..], insPos), 0);
+  var tail2 := ShiftSeq(vis1[visIdx..], insPos);
+  RenderFromOrderConcat(nodes2, [insPos], tail2, 0);
   RenderFromOrderShifted(nodes1, restoreId, plan.parent, plan.side, val, vis1[visIdx..], 0);
   RenderFromOrderSameValues(nodes, nodes1, vis[visIdx + 1..], 0);
-  assert renderFromOrder(nodes2, [insPos], 0) == val;
+  RenderFromOrderSingleton(nodes2, insPos);
   SeqSplitAt(vis, visIdx);
   RenderFromOrderConcat(nodes, [vis[visIdx]], vis[visIdx + 1..], 0);
-  assert renderFromOrder(nodes, [vis[visIdx]], 0) == val;
+  RenderFromOrderSingleton(nodes, vis[visIdx]);
 }
 
 lemma {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0, 0} {:fuel strictlySortedFrom, 0, 0} IntegrateDeletePreservesFields(nodes: seq<FugueNode>, target: FugueId)
@@ -3968,7 +4180,7 @@ lemma {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0, 0} {:fuel strictlySo
  * left-neighbor `"right"` anchors restores `"i there"` after Undo #1 and `"hi there"`
  * (NEVER `"ih there"`) after Undo #2!
  */
-lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0, 0} {:fuel strictlySortedFrom, 0, 0} {:fuel traverseSubtree, 0, 0} {:fuel traverseChildren, 0, 0} UndoTwoConsecutiveDeletesRestoresExactOrder(
+lemma {:isolate_assertions} {:fuel 0, 0} UndoTwoConsecutiveDeletesRestoresExactOrder(
   nodes: seq<FugueNode>, visIdx: int, restoreId2: FugueId, restoreId1: FugueId
 )
   requires isValidTree(nodes)
@@ -4035,7 +4247,7 @@ lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0
   SeqSplitAt(vis, visIdx);
   RenderFromOrderConcat(nodes, vis[..visIdx], [vis[visIdx]] + vis[visIdx + 1..], 0);
   RenderFromOrderConcat(nodes, [vis[visIdx]], vis[visIdx + 1..], 0);
-  assert renderFromOrder(nodes, [vis[visIdx]], 0) == v1;
+  RenderFromOrderSingleton(nodes, vis[visIdx]);
   assert renderText(nodes) ==
     renderFromOrder(nodes1, vis1[..visIdx], 0) + v1 + renderFromOrder(nodes1, vis1[visIdx..], 0);
 

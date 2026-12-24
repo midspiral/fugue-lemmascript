@@ -1,18 +1,18 @@
-// Lossless 400-trace Model-Based Testing (`quint-connect`) bridge for
-// `SyncClient` <-> `SyncRoom` (`src/sync.ts`) against `specs/sync_protocol.qnt`.
+// Lossless 400-trace Model-Based Testing (`quint-connect`) bridge for minimal
+// DVV-delegating `SyncClient` <-> `SyncRoom` (`src/sync.ts`) against `specs/sync_protocol.qnt`.
 //
-// ZERO fake driver bookkeeping & ZERO lossy Set projections:
-//   - Drives REAL `SyncClient` and REAL `SyncRoom` instances on every step,
-//     including async `handleOpsAsync` (`serverStartPersist` / `serverFinishPersist`),
-//     half-open stale packets (`serverDeliverStaleOp`), `previousReplicaId` fencing,
-//     `roomRestart` (rehydrating via `SyncRoom.fromOpBatches` with persisted `nextReplicaId`),
-//     live cloned tabs (`cloneLiveTab`), and reload-before-ack (`reloadTabBeforeAck`)!
-//   - Checks on EVERY SINGLE STEP:
-//       * `SyncClient.isConnected()`, `SyncClient.getAssignedReplicaId()`,
-//         `SyncClient.getUnsyncedOps()`, `SyncRoom.getNextReplicaId()`
-//       * EXACT character counts (asserting NO character is ever doubled!)
-//       * EXACT string & bit-for-bit `FugueDoc.treesEqual` convergence whenever synced
-//       * Global `PairwiseCompatible` across every non-provisional op ever minted!
+// Drives REAL `SyncClient` and REAL `SyncRoom` instances on every step, including:
+//   - Sync `handleHello` racing with an in-flight async `handleOpsAsync` (`persistBatch`)
+//   - Half-open old sockets delivering late packets AFTER BOTH silent drops AND tab reloads
+//   - Live cloned tab / second editor sharing `localStorage` WITHOUT Web Locks
+//   - Room restart / DO eviction dropping uncommitted writes WITHOUT server replica counters
+//   - Read-only viewer revocation, server rejection & monotonic counter floor
+//
+// Checks on EVERY SINGLE STEP:
+//   - `SyncClient.isConnected()`, `SyncClient.getReplicaId()`, `SyncClient.getUnsyncedOps()`
+//   - EXACT character counts (asserting NO character is ever doubled!)
+//   - EXACT string & bit-for-bit `FugueDoc.treesEqual` convergence whenever synced
+//   - Global `PairwiseCompatible` across every op ever minted!
 
 import { existsSync } from "node:fs"
 import { registerHooks } from "node:module"
@@ -78,12 +78,11 @@ function assertNoDuplicateChars(label, text) {
 
 function extractSpecState(s) {
   const srvOps = getVar(s, "serverOps")
-  const nextReplicaId = getVar(s, "nextReplicaId")
   const alive = getVar(s, "clientAlive")
   const connected = getVar(s, "clientConnected")
   const replica = getVar(s, "clientReplica")
-  const committed = getVar(s, "clientCommitted")
-  const unsynced = getVar(s, "clientUnsynced")
+  const clientOps = getVar(s, "clientOps")
+  const unacked = getVar(s, "clientUnacked")
 
   const clientSummary = {}
   for (const c of CLIENTS) {
@@ -91,24 +90,17 @@ function extractSpecState(s) {
       clientSummary[c] = null
       continue
     }
-    const commOps = committed[c] ?? []
-    const unsOps = unsynced[c] ?? []
-    const commIds = new Set(commOps.map((o) => `${o.id.replica}:${o.id.counter}`))
-    const allOps = [
-      ...commOps,
-      ...unsOps.filter((o) => !commIds.has(`${o.id.replica}:${o.id.counter}`)),
-    ]
-    const exactChars = allOps.map((o) => o.ch).sort().join("")
+    const ops = clientOps[c] ?? []
+    const uns = unacked[c] ?? []
     clientSummary[c] = {
       connected: Boolean(connected[c]),
       replica: replica[c] ?? 0,
-      exactChars,
-      unsyncedCount: unsOps.length,
+      exactChars: ops.map((o) => o.ch).sort().join(""),
+      unsyncedCount: uns.length,
     }
   }
 
   return {
-    nextReplicaId,
     serverExactChars: srvOps.map((o) => o.ch).sort().join(""),
     serverOpCount: srvOps.length,
     clients: clientSummary,
@@ -118,15 +110,14 @@ function extractSpecState(s) {
 function createProtocolDriver() {
   let room = null
   let persistedBatches = null
-  let persistedNextReplicaId = 2
   let clients = null
   let writeAllowed = null
   let wireToServer = null
   let wireAck = null
   let wireBroadcast = null
   let staleWireById = null
-  let sessionByReplica = null
   let currentSessionId = null
+  let staleSessionByReplica = null
   let sessionSeq = 0
   let pendingPersist = null
   let nextIntent = 1
@@ -160,17 +151,19 @@ function createProtocolDriver() {
       if (action === "init") {
         writeAllowed = { a: true, b: true, c: true }
         persistedBatches = []
-        persistedNextReplicaId = 2
         room = new SyncRoom({
-          initialReplicaId: persistedNextReplicaId,
           canWrite: (_sid, meta) => Boolean(writeAllowed[meta]),
         })
-        clients = { a: new SyncClient(), b: new SyncClient(), c: null }
+        clients = {
+          a: new SyncClient([], [], { replicaId: 2 }),
+          b: new SyncClient([], [], { replicaId: 3 }),
+          c: null,
+        }
         wireToServer = { a: [], b: [], c: [] }
         wireAck = { a: [], b: [], c: [] }
         wireBroadcast = { a: [], b: [], c: [] }
         staleWireById = new Map()
-        sessionByReplica = new Map()
+        staleSessionByReplica = new Map()
         currentSessionId = { a: null, b: null, c: null }
         sessionSeq = 0
         pendingPersist = null
@@ -185,8 +178,8 @@ function createProtocolDriver() {
         nextIntent += 1
         const client = clients[c]
         const res = client.insert(client.getText().length, ch)
+        recordMinted(res.ops)
         if (res.opsToSend.length > 0) {
-          recordMinted(res.opsToSend)
           wireToServer[c].push(...res.opsToSend)
         }
         return
@@ -195,28 +188,21 @@ function createProtocolDriver() {
       if (action === "connectAndWelcome") {
         const c = picks.c
         const client = clients[c]
-        // Move any un-delivered wire packets from previous connection to staleWireById!
+        // Keep any un-delivered packets from old socket alive as half-open stale wire ops!
         for (const op of wireToServer[c]) {
-          if (op.tag === "insert") staleWireById.set(idStr(op.id), op)
+          if (op.tag === "insert") staleWireById.set(`${c}:${idStr(op.id)}`, { sender: c, op })
         }
         const sid = `${c}#${++sessionSeq}`
-        const { replicaId } = await room.connectAsync(
-          sid,
-          (nextId) => {
-            persistedNextReplicaId = nextId
-          },
-          c,
-        )
+        room.connect(sid, c)
         currentSessionId[c] = sid
-        sessionByReplica.set(replicaId, sid)
-        const hello = client.createHelloMessage()
-        const hRes = await room.handleHelloAsync(sid, hello)
-        if (!hRes.ok) throw new Error(`handleHelloAsync failed for ${c}: ${hRes.reason}`)
+        staleSessionByReplica.set(client.getReplicaId(), sid)
+        // Deliberately use synchronous `handleHello` even while `persistBatch` may be in flight!
+        const hRes = room.handleHello(sid, client.createHelloMessage())
+        if (!hRes.ok) throw new Error(`handleHello failed for ${c}: ${hRes.reason}`)
         const wRes = client.onWelcome(hRes.welcome)
         wireToServer[c] = [...wRes.opsToSend]
         wireAck[c] = []
         wireBroadcast[c] = []
-        recordMinted(wRes.opsToSend)
         return
       }
 
@@ -226,7 +212,6 @@ function createProtocolDriver() {
         const batch = wireToServer[c]
         wireToServer[c] = []
 
-        // Check if write is allowed/valid first vs starting async persist
         let resolvePersist
         let rejectPersist
         const persistGate = new Promise((res, rej) => {
@@ -241,23 +226,34 @@ function createProtocolDriver() {
           persistedBatches.push(newlyApplied)
         })
 
-        // Flush microtask so `handleOpsAsync` either rejects immediately or parks on `persistGate`
         await new Promise((r) => setTimeout(r, 0))
 
         if (!startedPersist) {
           const res = await promise
           if (!res.ok && res.rejected) {
-            room.disconnect(sid)
-            currentSessionId[c] = null
             wireAck[c] = []
             wireBroadcast[c] = []
             if (clients[c]) clients[c].onRejected(res.rejected)
           } else if (res.ok) {
-            // Idempotent duplicate batch (no persist needed) -> complete synchronously in finish
-            pendingPersist = { c, sid, promise, resolvePersist: () => {}, rejectPersist: () => {}, alreadyResolved: res }
+            // Idempotent duplicate batch (no new persist needed) -> resolve in serverFinishPersist
+            pendingPersist = {
+              c,
+              sid,
+              promise,
+              resolvePersist: () => {},
+              rejectPersist: () => {},
+              alreadyResolved: res,
+            }
           }
         } else {
-          pendingPersist = { c, sid, promise, resolvePersist, rejectPersist, alreadyResolved: null }
+          pendingPersist = {
+            c,
+            sid,
+            promise,
+            resolvePersist,
+            rejectPersist,
+            alreadyResolved: null,
+          }
         }
         return
       }
@@ -288,7 +284,6 @@ function createProtocolDriver() {
             }
           }
         } else if (res.shouldCloseSocket) {
-          // 1011 save-failed socket close!
           room.disconnect(active.sid)
           if (currentSessionId[c] === active.sid) currentSessionId[c] = null
           if (clients[c]) clients[c].onDisconnect()
@@ -300,14 +295,15 @@ function createProtocolDriver() {
       }
 
       if (action === "serverDeliverStaleOp") {
-        const qOp = picks.op
-        const key = idStr(qOp.id)
-        const op = staleWireById.get(key)
+        const pkt = picks.pkt
+        const key = `${pkt.sender}:${idStr(pkt.op.id)}`
+        const entry = staleWireById.get(key)
         staleWireById.delete(key)
-        if (!op) return
-        const oldSid = sessionByReplica.get(op.id.replica)
-        if (!oldSid) return
-        const res = room.handleOps(oldSid, [op])
+        if (!entry) return
+        const sid = `halfopen#${++sessionSeq}`
+        room.connect(sid, entry.sender)
+        const res = room.handleOps(sid, [entry.op])
+        room.disconnect(sid)
         if (res.ok && res.broadcast) {
           persistedBatches.push(res.persistedOps)
           for (const o of CLIENTS) {
@@ -341,7 +337,7 @@ function createProtocolDriver() {
         clients[c].onDisconnect()
         if (!drop) {
           for (const op of wireToServer[c]) {
-            if (op.tag === "insert") staleWireById.set(idStr(op.id), op)
+            if (op.tag === "insert") staleWireById.set(`${c}:${idStr(op.id)}`, { sender: c, op })
           }
         }
         wireToServer[c] = []
@@ -351,18 +347,17 @@ function createProtocolDriver() {
       }
 
       if (action === "roomRestart") {
-        // Drop any uncommitted in-flight persist (process crash / DO eviction)
         if (pendingPersist) {
           pendingPersist.rejectPersist(new Error("process restarted"))
           await pendingPersist.promise.catch(() => {})
           pendingPersist = null
         }
+        // Rehydrate ONLY from persisted op batches (NO server replica counter!)
         room = SyncRoom.fromOpBatches(persistedBatches, {
-          initialReplicaId: persistedNextReplicaId,
           canWrite: (_sid, meta) => Boolean(writeAllowed[meta]),
         })
-        sessionByReplica = new Map()
         staleWireById = new Map()
+        staleSessionByReplica = new Map()
         for (const c of CLIENTS) {
           currentSessionId[c] = null
           if (clients[c]) clients[c].onDisconnect()
@@ -374,10 +369,9 @@ function createProtocolDriver() {
       }
 
       if (action === "cloneLiveTab") {
+        // Live cloned tab OR second editor on same page: loads ALL ops (NO Web Locks!), fresh replica 4!
         const saved = clients.b.save()
-        const clone = SyncClient.load(saved)
-        clone.dropUnsyncedOps()
-        clients.c = clone
+        clients.c = SyncClient.load(saved, { replicaId: 4 })
         wireToServer.c = []
         wireAck.c = []
         wireBroadcast.c = []
@@ -385,14 +379,17 @@ function createProtocolDriver() {
       }
 
       if (action === "reloadTabBeforeAck") {
+        // Reload tab: old socket remains half-open on server (`staleWireById` KEPT!), fresh replica 4!
         const saved = clients.b.save()
-        if (currentSessionId.b) room.disconnect(currentSessionId.b)
+        for (const op of wireToServer.b) {
+          if (op.tag === "insert") staleWireById.set(`b:${idStr(op.id)}`, { sender: "b", op })
+        }
         currentSessionId.b = null
         clients.b = null
         wireToServer.b = []
         wireAck.b = []
         wireBroadcast.b = []
-        clients.c = SyncClient.load(saved)
+        clients.c = SyncClient.load(saved, { replicaId: 4 })
         wireToServer.c = []
         wireAck.c = []
         wireBroadcast.c = []
@@ -444,14 +441,13 @@ function createProtocolDriver() {
 
         clientSummary[c] = {
           connected: client.isConnected(),
-          replica: client.getAssignedReplicaId() ?? 0,
+          replica: client.getReplicaId(),
           exactChars: sortedChars(text),
           unsyncedCount: client.getUnsyncedOps().length,
         }
       }
 
       return {
-        nextReplicaId: room.getNextReplicaId(),
         serverExactChars: sortedChars(serverText),
         serverOpCount: room.getOpLog().length,
         clients: clientSummary,

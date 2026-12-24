@@ -1,21 +1,26 @@
 /**
  * `fugue-lemmascript/browser` — Zero-framework-dependency browser integration.
  *
- * Provides the complete, battle-tested browser runtime around `SyncClient`:
- *   - `claimTabLock`: Web Locks (`navigator.locks`) live cloned-tab deduplication
- *   - `StorageSyncPersistence`: safe `localStorage`/`sessionStorage` persistence
- *     with a latched storage-full warning (never re-pops after dismissal)
+ * Minimal runtime shell around `SyncClient` (which delegates sync & idempotence to
+ * the Dafny-verified Fugue CRDT core, requiring ZERO Web Locks):
+ *   - `StorageSyncPersistence`: CRDT op-union `localStorage`/`sessionStorage` persistence
+ *     (committed baseline written only when server-confirmed state grows; tiny per-instance
+ *     unacked draft keys unioned on load so multiple closed offline tabs and multiple live
+ *     editors on the same page never overwrite or double each other's drafts), with a
+ *     latched storage-full warning.
  *   - `WebSocketSyncDriver`: auto-reconnecting chunked WebSocket sync (1,000 ops/msg,
- *     reconnects cleanly on server `1011` save failure & `online` events)
+ *     1011-safe exponential backoff & `online` recovery).
  *   - `bindTextarea`: vanilla DOM `<textarea>` binding with synchronous caret-anchor
  *     restoration, IME composition buffering (`compositionstart`/`compositionend`),
  *     and `Cmd/Ctrl+Z` / `Cmd/Ctrl+Shift+Z` / `Cmd/Ctrl+Y` undo/redo.
  */
 
 import type { CursorAnchor, FugueOp } from "./fugue.js"
+import type { SyncState } from "./doc.js"
 import {
   DEFAULT_OPS_CHUNK_SIZE,
   SyncClient,
+  buildSyncStateKnownChecker,
   parseServerMessage,
   type RejectedRollbackResult,
   type SyncWelcomeMessage,
@@ -24,179 +29,46 @@ import { chunkOps, parseFugueOps } from "./validate.js"
 
 export type ConnectionStatus = "connecting" | "connected" | "reconnecting" | "offline"
 
-export interface TabLockResult {
-  /** `true` if another live browser tab currently holds this `ownerTabId` lock (i.e. this tab is a live clone). */
-  isDuplicateLiveTab: boolean
-  /** Release the Web Lock (call on unmount / teardown). */
-  release: () => void
-}
-
-interface InWindowLockEntry {
-  refCount: number
-  releaseTimer: ReturnType<typeof setTimeout> | null
-  acquired: boolean
-  pending: Promise<boolean> | null
-  releaseUnderlying: () => void
-}
-
-const inWindowLocks = new Map<string, InWindowLockEntry>()
-
-function makeInWindowHandle(lockName: string, entry: InWindowLockEntry): TabLockResult {
-  let released = false
-  return {
-    isDuplicateLiveTab: false,
-    release: () => {
-      if (released) return
-      released = true
-      entry.refCount = Math.max(0, entry.refCount - 1)
-      if (entry.refCount === 0) {
-        // Brief grace timer allows React <StrictMode> synchronous unmount+remount in the
-        // same window to reuse this lock without dropping it; real tab close releases
-        // the Web Lock immediately at the browser level.
-        entry.releaseTimer = setTimeout(() => {
-          entry.releaseTimer = null
-          if (entry.refCount === 0) {
-            inWindowLocks.delete(lockName)
-            entry.releaseUnderlying()
-          }
-        }, 50)
-      }
-    },
-  }
-}
-
-/**
- * Claim an exclusive browser Web Lock for `ownerTabId` to distinguish a live
- * duplicated tab from a same-tab reload (where the previous tab has already closed
- * and released its Web Lock).
- *
- * Refcounted within the current JS window so React `<StrictMode>` double-mounts
- * and component remounts in the SAME tab never falsely treat themselves as a live clone!
- */
-export async function claimTabLock(
-  lockPrefix: string,
-  ownerTabId: string,
-): Promise<TabLockResult> {
-  const nav = typeof navigator !== "undefined" ? navigator : undefined
-  const locks = nav && "locks" in nav ? nav.locks : undefined
-  if (!locks || typeof locks.request !== "function") {
-    return { isDuplicateLiveTab: false, release: () => {} }
-  }
-
-  const lockName = `${lockPrefix}:${ownerTabId}`
-  const existing = inWindowLocks.get(lockName)
-  if (existing) {
-    if (existing.releaseTimer !== null) {
-      clearTimeout(existing.releaseTimer)
-      existing.releaseTimer = null
-    }
-    existing.refCount += 1
-    if (existing.pending) {
-      const ok = await existing.pending
-      if (!ok) {
-        existing.refCount = Math.max(0, existing.refCount - 1)
-        if (existing.refCount === 0) inWindowLocks.delete(lockName)
-        return { isDuplicateLiveTab: true, release: () => {} }
-      }
-    }
-    return makeInWindowHandle(lockName, existing)
-  }
-
-  const entry: InWindowLockEntry = {
-    refCount: 1,
-    releaseTimer: null,
-    acquired: false,
-    pending: null,
-    releaseUnderlying: () => {},
-  }
-  inWindowLocks.set(lockName, entry)
-
-  entry.pending = new Promise<boolean>((resolve) => {
-    let settled = false
-    void locks
-      .request(lockName, { ifAvailable: true }, (lock) => {
-        if (!lock) {
-          if (!settled) {
-            settled = true
-            resolve(false)
-          }
-          return
-        }
-        return new Promise<void>((releaseLock) => {
-          entry.acquired = true
-          entry.releaseUnderlying = releaseLock
-          if (!settled) {
-            settled = true
-            resolve(true)
-          }
-          // If all in-window callers already released while acquiring, let the grace timer fire
-          if (entry.refCount === 0 && entry.releaseTimer === null) {
-            entry.releaseTimer = setTimeout(() => {
-              entry.releaseTimer = null
-              if (entry.refCount === 0) {
-                inWindowLocks.delete(lockName)
-                releaseLock()
-              }
-            }, 50)
-          }
-        })
-      })
-      .catch(() => {
-        if (!settled) {
-          settled = true
-          resolve(true)
-        }
-      })
-  })
-
-  const ok = await entry.pending
-  entry.pending = null
-  if (!ok) {
-    entry.refCount = Math.max(0, entry.refCount - 1)
-    if (entry.refCount === 0) inWindowLocks.delete(lockName)
-    return { isDuplicateLiveTab: true, release: () => {} }
-  }
-  return makeInWindowHandle(lockName, entry)
-}
-
 export interface StorageLike {
   getItem(key: string): string | null
   setItem(key: string, value: string): void
   removeItem?(key: string): void
 }
 
-interface StoredCommittedIndex {
-  version: 4
-  committedOps: FugueOp[]
+interface StoredMeta {
+  version: 5
+  committedCount: number
   draftIds: string[]
 }
 
-interface StoredTabDraft {
-  version: 4
-  ownerTabId: string
-  unsyncedOps: FugueOp[]
-}
-
-export interface LoadPersistenceOptions {
-  /** Prefer loading this specific tab's draft (e.g. from `sessionStorage` on same-tab reload). */
-  preferredTabId?: string
-  /** Draft IDs known to be held by other live tabs (skipped without erasing!). */
-  skipDraftIds?: ReadonlySet<string>
+interface StoredOpsPayload {
+  version: 5
+  ops: FugueOp[]
 }
 
 /**
- * Safe `localStorage` / `sessionStorage` persistence wrapper for `SyncClient`.
+ * CRDT op-union persistence wrapper for `SyncClient`.
  *
- * Stores server-committed ops in the shared `key` (`version: 4`) and each tab's
- * unacknowledged offline draft in an isolated per-tab key (`${key}:draft:${ownerTabId}`).
- * Opening a second tab on the same note NEVER overwrites or erases another tab's
- * offline draft! Also provides a latched quota-warning flag (never re-pops after dismissal).
+ * Layout:
+ *   - `${key}`: committed baseline `{ version: 5, ops }` — written ONLY when
+ *     `committedRevision` advances and committed ops grew (skipping the 20k-op
+ *     blob completely on local keystrokes!).
+ *   - `${key}:meta`: tiny `{ version: 5, committedCount, draftIds }` (~50 bytes).
+ *   - `${key}:draft:${instanceId}`: tiny per-instance unacked ops `{ version: 5, ops }`.
+ *
+ * On `load()`, unions `${key}` + ALL stored `${key}:draft:*` op logs into a fresh
+ * `SyncClient` (with a brand-new 52-bit `replicaId`). Because op IDs are immutable,
+ * unioning drafts from multiple closed offline tabs or live concurrent editors
+ * restores EVERY offline edit with zero doubling and zero Web Locks.
  */
 export class StorageSyncPersistence {
   private readonly storage: StorageLike | null
   private readonly key: string
   private storageFull = false
   private warningDismissed = false
+  private lastSavedCommittedRev = -1
+  private lastSavedCommittedCount = -1
+  private initializedBase = false
   private listeners = new Set<(warningVisible: boolean) => void>()
 
   constructor(storage: StorageLike | null, key: string) {
@@ -204,8 +76,12 @@ export class StorageSyncPersistence {
     this.key = key
   }
 
-  private draftKey(tabId: string): string {
-    return `${this.key}:draft:${tabId}`
+  private metaKey(): string {
+    return `${this.key}:meta`
+  }
+
+  private draftKey(instanceId: string): string {
+    return `${this.key}:draft:${instanceId}`
   }
 
   subscribeWarning(listener: (warningVisible: boolean) => void): () => void {
@@ -237,24 +113,23 @@ export class StorageSyncPersistence {
     this.notify()
   }
 
-  private readV4Index(): StoredCommittedIndex | null {
+  private readMeta(): StoredMeta | null {
     if (!this.storage) return null
     try {
-      const raw = this.storage.getItem(this.key)
+      const raw = this.storage.getItem(this.metaKey())
       if (!raw) return null
-      const parsed = JSON.parse(raw) as Partial<StoredCommittedIndex>
+      const parsed = JSON.parse(raw) as Partial<StoredMeta>
       if (
-        parsed.version === 4 &&
-        Array.isArray(parsed.committedOps) &&
+        parsed.version === 5 &&
+        typeof parsed.committedCount === "number" &&
+        Number.isInteger(parsed.committedCount) &&
+        parsed.committedCount >= 0 &&
         Array.isArray(parsed.draftIds)
       ) {
-        const committedOps = parseFugueOps(parsed.committedOps, {
-          maxOps: 200_000,
-          allowLegacySurrogate: true,
-        })
-        if (!committedOps) return null
-        const draftIds = parsed.draftIds.filter((id): id is string => typeof id === "string" && id.length > 0)
-        return { version: 4, committedOps, draftIds }
+        const draftIds = parsed.draftIds.filter(
+          (id): id is string => typeof id === "string" && id.length > 0,
+        )
+        return { version: 5, committedCount: parsed.committedCount, draftIds }
       }
       return null
     } catch {
@@ -262,107 +137,195 @@ export class StorageSyncPersistence {
     }
   }
 
-  private readDraft(tabId: string): FugueOp[] | null {
+  private readDraftOps(id: string): FugueOp[] | null {
     if (!this.storage) return null
     try {
-      const raw = this.storage.getItem(this.draftKey(tabId))
+      const raw = this.storage.getItem(this.draftKey(id))
       if (!raw) return null
-      const parsed = JSON.parse(raw) as Partial<StoredTabDraft>
-      if (parsed.version === 4 && Array.isArray(parsed.unsyncedOps)) {
-        return parseFugueOps(parsed.unsyncedOps, {
-          maxOps: 200_000,
-          allowLegacySurrogate: true,
-        })
-      }
-      return null
+      const parsed = JSON.parse(raw) as { version?: number; ops?: unknown; unsyncedOps?: unknown }
+      const rawOps =
+        parsed.version === 5 && Array.isArray(parsed.ops)
+          ? parsed.ops
+          : parsed.version === 4 && Array.isArray(parsed.unsyncedOps)
+            ? parsed.unsyncedOps
+            : null
+      if (!rawOps) return null
+      return parseFugueOps(rawOps, { maxOps: 200_000, allowLegacySurrogate: true })
     } catch {
       return null
     }
   }
 
-  /** Returns all tab IDs currently tracked as having stored drafts for this document key. */
-  listDraftIds(): string[] {
-    const idx = this.readV4Index()
-    return idx ? idx.draftIds.slice() : []
+  private removeKey(k: string): void {
+    if (!this.storage) return
+    if (typeof this.storage.removeItem === "function") {
+      this.storage.removeItem(k)
+    } else {
+      const empty: StoredOpsPayload = { version: 5, ops: [] }
+      this.storage.setItem(k, JSON.stringify(empty))
+    }
   }
 
-  load(options: LoadPersistenceOptions = {}): SyncClient | null {
+  /** Returns all instance IDs currently tracked as having stored drafts for this document key. */
+  listDraftIds(): string[] {
+    const meta = this.readMeta()
+    return meta ? meta.draftIds.slice() : []
+  }
+
+  /**
+   * Load the committed baseline unioned with ALL stored per-instance offline drafts
+   * into a fresh `SyncClient` (with a brand-new 52-bit `replicaId`).
+   */
+  load(): SyncClient | null {
     if (!this.storage) return null
     try {
       const raw = this.storage.getItem(this.key)
-      if (!raw) return null
-      const v4 = this.readV4Index()
-      if (!v4) {
-        // Legacy v1/v2/v3 single-key fallback
-        return SyncClient.load(raw)
+      const meta = this.readMeta()
+
+      let committedOps: FugueOp[] = []
+      let draftIds: string[] = meta ? meta.draftIds : []
+
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          version?: number
+          ops?: unknown
+          committedOps?: unknown
+          draftIds?: unknown
+        }
+        if (parsed.version === 5 && Array.isArray(parsed.ops)) {
+          const ops = parseFugueOps(parsed.ops, { maxOps: 200_000, allowLegacySurrogate: true })
+          if (!ops) return null
+          committedOps = ops
+        } else if (
+          parsed.version === 4 &&
+          Array.isArray(parsed.committedOps) &&
+          Array.isArray(parsed.draftIds)
+        ) {
+          const ops = parseFugueOps(parsed.committedOps, {
+            maxOps: 200_000,
+            allowLegacySurrogate: true,
+          })
+          if (!ops) return null
+          committedOps = ops
+          if (draftIds.length === 0) {
+            draftIds = parsed.draftIds.filter(
+              (id): id is string => typeof id === "string" && id.length > 0,
+            )
+          }
+        } else {
+          // Legacy v1/v2/v3 single-key fallback
+          return SyncClient.load(raw)
+        }
+      } else if (draftIds.length === 0) {
+        return null
       }
 
-      const skip = options.skipDraftIds
-      // 1. Prefer explicitly requested tab draft (e.g. same-tab reload)
-      if (options.preferredTabId && (!skip || !skip.has(options.preferredTabId))) {
-        const ops = this.readDraft(options.preferredTabId)
+      const mergedDraftOps: FugueOp[] = []
+      for (const id of draftIds) {
+        const ops = this.readDraftOps(id)
         if (ops && ops.length > 0) {
-          return new SyncClient(v4.committedOps, ops, options.preferredTabId)
+          for (let i = 0; i < ops.length; i++) mergedDraftOps.push(ops[i])
         }
       }
-      // 2. Otherwise pick the most recent non-skipped non-empty draft
-      for (let i = v4.draftIds.length - 1; i >= 0; i--) {
-        const id = v4.draftIds[i]
-        if (skip && skip.has(id)) continue
-        const ops = this.readDraft(id)
-        if (ops && ops.length > 0) {
-          return new SyncClient(v4.committedOps, ops, id)
-        }
-      }
-      return new SyncClient(v4.committedOps, [])
+
+      const client = new SyncClient(committedOps, mergedDraftOps)
+      this.initializedBase = raw !== null
+      this.lastSavedCommittedRev = client.getCommittedRevision()
+      this.lastSavedCommittedCount = committedOps.length
+      return client
     } catch {
       return null
     }
   }
 
-  save(client: SyncClient): boolean {
+  /**
+   * Persist `client`:
+   *   - On local keystrokes (`committedRevision` unchanged), writes ONLY the tiny
+   *     per-instance draft key (never touching or re-parsing the large committed blob!).
+   *   - When server-confirmed state advances, updates the committed baseline (only if
+   *     non-shrinking, or on rejection reset) and prunes any other instance drafts
+   *     already covered by `serverSyncState`.
+   */
+  save(client: SyncClient, opts: { serverSyncState?: SyncState | null; forceCommitted?: boolean } = {}): boolean {
     if (!this.storage) return false
     const prevVisible = this.isWarningVisible()
     try {
-      const tabId = client.getOwnerTabId()
-      const existing = this.readV4Index()
-      const existingDraftIds = existing ? existing.draftIds : []
-      const existingCommitted = existing ? existing.committedOps : []
-      const clientCommitted = client.getCommittedDoc().getOpLog()
-      const nextCommitted =
-        clientCommitted.length >= existingCommitted.length ? clientCommitted : existingCommitted
+      const instanceId = client.getInstanceId()
+      const meta = this.readMeta()
+      let committedCount = meta ? meta.committedCount : Math.max(0, this.lastSavedCommittedCount)
+      let draftIds = meta ? meta.draftIds.slice() : []
+
+      const curRev = client.getCommittedRevision()
+      const committedChanged =
+        !this.initializedBase ||
+        opts.forceCommitted ||
+        curRev !== this.lastSavedCommittedRev
+
+      let metaDirty = !meta
+
+      if (committedChanged) {
+        const committedOps = client.getCommittedOpLog()
+        if (!this.initializedBase || opts.forceCommitted || committedOps.length >= committedCount) {
+          const basePayload: StoredOpsPayload = { version: 5, ops: committedOps }
+          this.storage.setItem(this.key, JSON.stringify(basePayload))
+          if (committedOps.length !== committedCount) {
+            committedCount = committedOps.length
+            metaDirty = true
+          }
+          this.initializedBase = true
+        }
+        this.lastSavedCommittedRev = curRev
+        this.lastSavedCommittedCount = committedCount
+      }
+
+      // Prune other tabs' drafts whose ops are now confirmed in server state
+      const serverState =
+        opts.serverSyncState ??
+        (committedChanged && !client.hasUnsyncedOps() && client.getCommittedRevision() > 0
+          ? client.getDoc().getSyncState()
+          : client.getLastServerSyncState())
+      if (serverState && committedChanged && draftIds.length > 0) {
+        const isKnown = buildSyncStateKnownChecker(serverState)
+        const kept: string[] = []
+        for (const id of draftIds) {
+          if (id === instanceId) {
+            kept.push(id)
+            continue
+          }
+          const otherOps = this.readDraftOps(id)
+          if (!otherOps || otherOps.length === 0 || otherOps.every(isKnown)) {
+            this.removeKey(this.draftKey(id))
+            metaDirty = true
+          } else {
+            kept.push(id)
+          }
+        }
+        draftIds = kept
+      }
 
       const unsyncedOps = client.getUnsyncedOps()
-      // Preserve every OTHER tab's draftId so opening/closing another tab NEVER erases an offline draft!
-      const nextDraftIds = existingDraftIds.filter((id) => id !== tabId)
-
+      const hasEntry = draftIds.includes(instanceId)
       if (unsyncedOps.length > 0) {
-        const draftPayload: StoredTabDraft = {
-          version: 4,
-          ownerTabId: tabId,
-          unsyncedOps,
+        const draftPayload: StoredOpsPayload = { version: 5, ops: unsyncedOps }
+        this.storage.setItem(this.draftKey(instanceId), JSON.stringify(draftPayload))
+        if (!hasEntry) {
+          draftIds.push(instanceId)
+          metaDirty = true
         }
-        this.storage.setItem(this.draftKey(tabId), JSON.stringify(draftPayload))
-        nextDraftIds.push(tabId)
-      } else {
-        if (typeof this.storage.removeItem === "function") {
-          this.storage.removeItem(this.draftKey(tabId))
-        } else {
-          const emptyDraft: StoredTabDraft = {
-            version: 4,
-            ownerTabId: tabId,
-            unsyncedOps: [],
-          }
-          this.storage.setItem(this.draftKey(tabId), JSON.stringify(emptyDraft))
-        }
+      } else if (hasEntry) {
+        this.removeKey(this.draftKey(instanceId))
+        draftIds = draftIds.filter((id) => id !== instanceId)
+        metaDirty = true
       }
 
-      const indexPayload: StoredCommittedIndex = {
-        version: 4,
-        committedOps: nextCommitted,
-        draftIds: nextDraftIds,
+      if (metaDirty) {
+        const nextMeta: StoredMeta = {
+          version: 5,
+          committedCount,
+          draftIds,
+        }
+        this.storage.setItem(this.metaKey(), JSON.stringify(nextMeta))
       }
-      this.storage.setItem(this.key, JSON.stringify(indexPayload))
 
       this.storageFull = false
       this.warningDismissed = false
@@ -397,8 +360,7 @@ export interface WebSocketSyncDriverOptions {
   createSocket?: (url: string) => WebSocketLike
   /**
    * Optional custom handler for incoming `welcome` messages (used by UI bindings
-   * to buffer during IME composition or wrap `client.onWelcome` in `flushSync`
-   * with caret-anchor remapping). Return the `chunks` to send back to the server.
+   * to buffer during IME composition or wrap `client.onWelcome` in `flushSync`).
    */
   onWelcomeMessage?: (msg: SyncWelcomeMessage) => { chunks: FugueOp[][] } | null
   /**
@@ -422,10 +384,10 @@ const WS_OPEN = 1
  * Auto-reconnecting, chunked WebSocket transport driver for `SyncClient`.
  *
  * Handles:
- *   - `hello` handshake with committed-only DVV (`createHelloMessage`)
- *   - 1,000-op chunking on both `welcome` flush and live edits
- *   - Automatic reconnect with fresh `replicaId` on `rejected` and server `1011` save errors
- *   - Browser `online` / `offline` events + exponential backoff
+ *   - DVV `hello` handshake (`createHelloMessage`)
+ *   - 1,000-op chunking on both `welcome` delta flush and live edits
+ *   - 1011-safe exponential backoff (resets on `ack`, or `welcome` if last close wasn't `1011`)
+ *   - Browser `online` / `offline` recovery
  */
 export class WebSocketSyncDriver {
   readonly client: SyncClient
@@ -537,8 +499,6 @@ export class WebSocketSyncDriver {
 
     ws.addEventListener("open", () => {
       if (this.socket !== ws || this.destroyed) return
-      // Do NOT reset reconnectAttempt on `open` alone — wait for `welcome` / `ack`
-      // so a storage outage (where open succeeds then server closes 1011) backs off cleanly!
       try {
         ws.send(JSON.stringify(this.client.createHelloMessage()))
       } catch {
@@ -564,21 +524,18 @@ export class WebSocketSyncDriver {
       if (!msg) return
 
       if (msg.type === "welcome") {
-        // Only reset backoff on welcome if previous disconnect wasn't a 1011 server save outage
         if (this.lastCloseCode !== 1011) {
           this.reconnectAttempt = 0
         }
         this.setStatus("connected")
         if (this.opts.onWelcomeMessage) {
           const res = this.opts.onWelcomeMessage(msg)
-          if (res) {
-            this.sendChunks(res.chunks)
-          }
+          if (res) this.sendChunks(res.chunks)
         } else {
           const res = this.client.onWelcome(msg, this.chunkSize)
           this.sendChunks(res.chunks)
         }
-        this.opts.persistence?.save(this.client)
+        this.opts.persistence?.save(this.client, { serverSyncState: msg.serverSyncState })
         return
       }
 
@@ -603,18 +560,8 @@ export class WebSocketSyncDriver {
 
       if (msg.type === "rejected") {
         const result = this.client.onRejected(msg)
-        this.opts.persistence?.save(this.client)
+        this.opts.persistence?.save(this.client, { forceCommitted: true })
         this.opts.onRejected?.(result)
-        // Reconnect cleanly for a fresh monotonic replicaId (never reuse counters after rejection)
-        if (this.socket === ws) {
-          this.socket = null
-          try {
-            ws.close(1000, "rejected")
-          } catch {
-            // ignore
-          }
-          this.scheduleReconnect()
-        }
       }
     })
 
@@ -719,7 +666,7 @@ export interface TextareaBinding {
   applyRemoteOps(ops: FugueOp[]): void
   /** Apply incoming `welcome` message synchronously (or buffer cleanly while IME composing). */
   applyWelcome(msg: SyncWelcomeMessage): { chunks: FugueOp[][] } | null
-  /** Synchronize DOM value immediately (e.g. after rollback or `dropUnsyncedOps`). */
+  /** Synchronize DOM value immediately (e.g. after rollback). */
   syncDom(): void
   /** Detach all DOM event listeners. */
   destroy(): void
@@ -758,15 +705,12 @@ export function bindTextarea(
 
   function restoreAnchors(
     anchors: { start: CursorAnchor; end: CursorAnchor } | null,
-    remap?: (a: CursorAnchor) => CursorAnchor,
   ): void {
     if (!anchors || typeof document === "undefined" || document.activeElement !== textarea) {
       return
     }
-    const s = remap ? remap(anchors.start) : anchors.start
-    const e = remap ? remap(anchors.end) : anchors.end
-    const startUtf16 = client.offsetToUtf16(client.resolveAnchor(s))
-    const endUtf16 = client.offsetToUtf16(client.resolveAnchor(e))
+    const startUtf16 = client.offsetToUtf16(client.resolveAnchor(anchors.start))
+    const endUtf16 = client.offsetToUtf16(client.resolveAnchor(anchors.end))
     textarea.setSelectionRange(startUtf16, Math.max(startUtf16, endUtf16))
   }
 
@@ -776,7 +720,7 @@ export function bindTextarea(
     const nextText = client.getText()
     if (textarea.value !== nextText) {
       textarea.value = nextText
-      restoreAnchors(anchors, res.remapAnchor)
+      restoreAnchors(anchors)
     }
     return { chunks: res.chunks }
   }
@@ -814,6 +758,8 @@ export function bindTextarea(
     const res = client.applyLocalText(textarea.value, chunkSize)
     if (res.chunks.length > 0) {
       opts.onLocalChunks?.(res.chunks)
+    }
+    if (res.ops.length > 0) {
       opts.persistence?.save(client)
     }
   }
@@ -827,6 +773,8 @@ export function bindTextarea(
     const res = client.applyLocalText(textarea.value, chunkSize)
     if (res.chunks.length > 0) {
       opts.onLocalChunks?.(res.chunks)
+    }
+    if (res.ops.length > 0) {
       opts.persistence?.save(client)
     }
     flushPendingAfterComposition()
@@ -850,6 +798,8 @@ export function bindTextarea(
     }
     if (res.chunks.length > 0) {
       opts.onLocalChunks?.(res.chunks)
+    }
+    if (res.ops.length > 0) {
       opts.persistence?.save(client)
     }
   }

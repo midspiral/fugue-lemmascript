@@ -2,9 +2,9 @@
  * Negative-Control Mutation Suite for `specs/sync_protocol.qnt`.
  *
  * Proves that NONE of our exhaustive TLC invariants in `ProtocolSafetyInv` are
- * vacuous: injects 8 real historical protocol bugs from Chorus, Cocount, and PR review
- * into temporary copies of `specs/sync_protocol.qnt` and verifies that TLC finds a
- * genuine counterexample for EVERY SINGLE MUTANT!
+ * vacuous: injects 6 real protocol bugs into temporary copies of
+ * `specs/sync_protocol.qnt` and verifies that TLC finds a genuine counterexample
+ * for EVERY SINGLE MUTANT!
  */
 
 import { execFileSync } from "node:child_process"
@@ -18,65 +18,51 @@ const baseSource = readFileSync(SPEC_PATH, "utf8")
 
 const MUTANTS = [
   {
-    name: "M1: Clone restores original tab's replicaId (Chorus Bug #1)",
-    expectedInvariant: "UniqueActiveReplicasInv / PairwiseCompatibleInv",
-    target: '      // NEVER restore replicaId from storage!\n      clientReplica\' = clientReplica.set("c", 0),',
+    name: "M1: Clone/second editor restores original instance's replicaId instead of minting fresh ID",
+    expectedInvariant: "UniqueClientReplicasInv / PairwiseCompatibleInv",
+    target:
+      '      // Fresh client instance ALWAYS mints a brand-new immutable replicaId (never restores "b"\'s)!\n      clientReplica\' = clientReplica.set("c", 4),',
     replacement:
       '      // MUTANT M1: restore original tab replicaId from storage!\n      clientReplica\' = clientReplica.set("c", clientReplica.get("b")),',
   },
   {
-    name: "M2: Connected edits skip unsyncedOps -> lost on silent drop (Chorus Bug #2)",
-    expectedInvariant: "NoLostLiveEditsInv",
-    target:
-      '      // Record into unsyncedOps EVEN WHILE CONNECTED so silent drops never lose in-flight edits!\n      clientUnsynced\' = clientUnsynced.set(c, clientUnsynced.get(c).append(op)),',
-    replacement:
-      '      // MUTANT M2: only buffer unsyncedOps while offline!\n      clientUnsynced\' = if (isOnline) clientUnsynced else clientUnsynced.set(c, clientUnsynced.get(c).append(op)),',
-  },
-  {
-    name: "M3: Reload-before-ack omits server-ID dedup in onWelcome (Chorus Bug #5)",
+    name: "M2: Reconnect remaps unacked ops to new IDs (breaks idempotence on persistBatch / half-open reload)",
     expectedInvariant: "NoDoubledIntentsOnServerInv",
     target:
-      '        if (op.id.replica != PROVISIONAL and opInSet(op, srv)) acc\n        else acc.append(op)',
+      '    // Dafny Theorem 18 (`ExportDeltaConverges`): export exact ops missing from serverSyncState\n    val toSend = merged.exclude(serverOps)',
     replacement:
-      '        // MUTANT M3: never deduplicate server-assigned IDs on welcome!\n        acc.append(op)',
+      '    // MUTANT M2: remap unacked ops to new counter IDs on welcome!\n    val toSend = merged.exclude(serverOps).map(op => { id: { replica: clientReplica.get(c), counter: op.id.counter + 10 }, deps: op.deps, intent: op.intent, ch: op.ch })',
   },
   {
-    name: "M4: Live cloned tab keeps duplicate unsyncedOps without Web Lock drop (Chorus Bug #6)",
-    expectedInvariant: "NoDoubledIntentsOnServerInv",
-    target:
-      '      // Web Lock detects original tab "b" is alive -> drop duplicate unsynced ops!\n      clientUnsynced\' = clientUnsynced.set("c", List()),',
-    replacement:
-      '      // MUTANT M4: clone keeps original tab unsyncedOps!\n      clientUnsynced\' = clientUnsynced.set("c", clientUnsynced.get("b")),',
-  },
-  {
-    name: "M5: Rejected client keeps replicaId and resets counter (Chorus Bug #4)",
+    name: "M3: Rejected client resets clientCounter to 0 on same replicaId (ID reuse!)",
     expectedInvariant: "PairwiseCompatibleInv",
-    target:
-      '        clientConnected\' = clientConnected.set(c, false),\n        clientReplica\' = clientReplica.set(c, 0),\n        clientCounter\' = clientCounter.set(c, 0),',
+    target: '        // NEVER reset clientCounter on rejection!\n        clientCounter\' = clientCounter,',
     replacement:
-      '        // MUTANT M5: stay connected with same replicaId & counter 0 after rejection!\n        clientConnected\' = clientConnected,\n        clientReplica\' = clientReplica,\n        clientCounter\' = clientCounter.set(c, 0),',
+      '        // MUTANT M3: reset counter to 0 after rejection!\n        clientCounter\' = clientCounter.set(c, 0),',
   },
   {
-    name: "M6a: handleHello skips write queue while persistBatch is in-flight (Review Bug #1a)",
-    expectedInvariant: "NoDoubledIntentsOnServerInv",
-    target: '    // Queued behind any active `persistBatch` write!\n    persistingOps.length() == 0,',
-    replacement: '    // MUTANT M6a: hello does NOT wait for active persistBatch!\n    true,',
+    name: "M4: Failed persistBatch mutates serverOps anyway before 1011 close",
+    expectedInvariant: "SyncedClientMatchesServerInv / NoDoubledIntentsOnServerInv",
+    target:
+      '      // Save failed: room doc NOT mutated, transport closes socket (1011) -> client resends on reconnect!\n      serverOps\' = serverOps,',
+    replacement:
+      '      // MUTANT M4: mutate serverOps even when persistBatch throws (and drop ack)!\n      serverOps\' = serverOps.union(persistingOps),',
   },
   {
-    name: "M6b: handleHello does not fence previousReplicaId on half-open socket (Review Bug #1b)",
-    expectedInvariant: "NoDoubledIntentsOnServerInv",
+    name: "M5: connectAndWelcome skips DVV exportDelta -> offline/unpersisted edits stranded",
+    expectedInvariant: "SyncedClientMatchesServerInv",
     target:
-      '      // Fence `prevRep` so half-open old socket packets can NEVER be accepted after welcome!\n      activeServerReplicas\' = activeServerReplicas.exclude(Set(prevRep)).union(Set(rid)),',
+      '    // Dafny Theorem 18 (`ExportDeltaConverges`): export exact ops missing from serverSyncState\n    val toSend = merged.exclude(serverOps)',
     replacement:
-      '      // MUTANT M6b: leave previous socket replica active in server!\n      activeServerReplicas\' = activeServerReplicas.union(Set(rid)),',
+      '    // MUTANT M5: skip DVV exportDelta on welcome (marks local offline ops as synced without sending!)\n    val toSend = Set()',
   },
   {
-    name: "M7: Room restart resets nextReplicaId from persisted ops only (Review Bug #2)",
-    expectedInvariant: "PairwiseCompatibleInv / NoLostLiveEditsInv",
+    name: "M6: Server skips RBAC canWrite check -> read-only viewer commits unauthorized op",
+    expectedInvariant: "NoUnauthorizedCommitInv",
     target:
-      '      // Persisted `nextReplicaId` (or fresh room epoch) NEVER recycles previously issued IDs!\n      nextReplicaId\' = nextReplicaId,',
+      '    // RBAC `canWrite` check + Dafny-verified `applyOpBatchChecked` conflict check\n    val allowed = serverWriteAllowed.get(c) and noConflictingIds(batch, serverOps)',
     replacement:
-      '      // MUTANT M7: fromOpBatches resets nextReplicaId to maxSeenInServerOps + 1!\n      nextReplicaId\' = maxReplicaIn(serverOps) + 1,',
+      '    // MUTANT M6: omit serverWriteAllowed RBAC check!\n    val allowed = noConflictingIds(batch, serverOps)',
   },
 ]
 

@@ -2,12 +2,13 @@
  * `fugue-lemmascript` — Formally Verified Local-First Fugue Text CRDT in TypeScript.
  *
  * Exports:
- *   - `src/fugue.ts`:    Dafny-verified Fugue CRDT tree core (17,215 VCs, 0 errors, 0 axioms)
+ *   - `src/fugue.ts`:    Dafny-verified Fugue CRDT tree core (15,345 VCs, 0 errors, 0 axioms)
  *   - `src/doc.ts`:      `FugueDoc` high-level collaborative document (delta sync, causal buffer,
  *                        tombstone-safe cursor anchors, single-press local undo/redo, JSON persistence)
  *   - `src/validate.ts`: Strict untrusted JSON parsers (`parseFugueOp`, `parseSyncState`,
  *                        `isSingleCodePoint`) and `chunkOps`
- *   - `src/sync.ts`:     Transport-agnostic `SyncClient` & `SyncRoom` (TLC-verified protocol)
+ *   - `src/sync.ts`:     Minimal DVV-delegating `SyncClient` & `SyncRoom` (immutable 52-bit CSPRNG
+ *                        replica IDs; TLC-verified over 4.31M distinct states)
  */
 
 export * from "./fugue.js"

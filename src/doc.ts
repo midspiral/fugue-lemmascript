@@ -1,20 +1,24 @@
 /**
  * `FugueDoc` — Ergonomic Local-First Collaborative Text Document
- * backed by the Dafny-verified Fugue CRDT core (`src/fugue.ts`, 17,215 VCs, 0 errors, 0 axioms).
+ * backed by the Dafny-verified Fugue CRDT core (`src/fugue.ts`, 15,345 VCs, 0 errors, 0 axioms).
  *
- * Every core CRDT operation runs Dafny-verified executable TypeScript directly from
+ * Core CRDT operations execute Dafny-verified executable TypeScript directly from
  * `src/fugue.ts`:
  *   - `buildChildIndex` / `traverseTreeWithIndex` / `visibleOrderFast` / `renderFromOrderFast`
  *     (O(N log N) child index + O(N) explicit-stack DFS, proved equal to `traverseTree` / `renderText`)
  *   - `planInsertFast` (proved equal to `planInsert`), `createAnchorFromVisible` (unconditional round-trip),
  *     `resolveAnchorFast` (proved equal to `resolveAnchor`)
  *   - `canApplyOpFast` / `applyOpFast` / `applyOpBatchChecked` / `binaryFindNode` / `binaryFindInsertPos`
- *   - `computeVerifiedSyncState` / `exportDeltaVerified` (exact DVV membership & complete delta sync)
- *   - `remapUnsyncedOps` / `remapUndoStack` (op-level & undo/redo ID remapping)
+ *     for single ops and batches up to 32 ops
+ *   - `computeVerifiedSyncState` / `exportDeltaVerified` (exact DVV membership & end-to-end convergence)
+ *   - `remapUndoStack` (stale-ID elimination for batches up to 128 IDs)
  *
- * `FugueDoc` adds the thin stateful shell: layout caching, `subscribe` notifications,
- * causal pending buffer, Dotted Version Vector delta sync, atomic single-press undo/redo,
- * legacy-safe code-point `applyTextDiff`, and JSON snapshot persistence.
+ * What stays outside Dafny in this TypeScript shell (covered by differential tests,
+ * 3-replica chaos fuzzing, 600-run undo fuzzing, and Quint MBT):
+ *   - Layout caching, `subscribe` notifications, causal pending buffer, `applyTextDiff`, JSON persistence
+ *   - Equivalent O((N + M) log(N + M)) Map-indexed fast paths for large batches (`> 32` ops) in
+ *     `applyRemoteOps` / `applyBatchChecked`, Set-accelerated `exportDelta`, and Map-backed undo
+ *     remapping (`> 128` IDs).
  */
 
 import {

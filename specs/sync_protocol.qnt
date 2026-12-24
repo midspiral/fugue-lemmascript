@@ -1,66 +1,64 @@
-// Exhaustive finite-state protocol specification for `SyncClient` <-> `SyncRoom`
-// in `fugue-lemmascript` (`src/sync.ts`).
+// Exhaustive finite-state protocol specification for minimal DVV-delegating
+// `SyncClient` <-> `SyncRoom` (`src/sync.ts`).
 //
 // Finite model bounds (explicitly documented):
-//   - 3 client slots ("a", "b", "c": 2 concurrent users + 1 cloned/reloaded tab)
+//   - 3 client instances ("a", "b", "c": 2 users + 1 live clone / second editor / reloaded tab)
+//   - Immutable unique client replica IDs (a=2, b=3, c=4; models 52-bit CSPRNG IDs)
 //   - Up to 2 logical insert edits (`MAX_INTENTS = 2`; inserts only, no deletes)
-//   - Up to 4 issued replica IDs (`2..5`), up to 1 room restart (`MAX_RESTARTS = 1`)
+//   - Up to 1 room restart (`MAX_RESTARTS = 1`)
 //
-// Models every real-world edge case discovered in Chorus, Cocount & PR review:
-//   1. Pre-welcome / offline edits under PROVISIONAL replica ID -> op-level remap
-//   2. Live tab duplication with Web Lock (`dropUnsyncedOps`) -> per-tab draft storage, no doubling
-//   3. Tab reload before server `ack` (`reloadTabBeforeAck`) -> no lost edits, no doubling
-//   4. Silent network drop with half-open old sockets -> late packets fenced by `previousReplicaId`
-//   5. In-flight async `persistBatch` racing with reconnect -> `handleHelloAsync` waits on write queue
-//   6. Room restart / DO eviction -> persisted `nextReplicaId` / fresh room epoch prevents ID reuse
-//   7. Write permission revocation & server rejection -> rollback + fresh replica ID on reconnect
+// Models ALL real-world hazards WITHOUT over-optimistic transport assumptions:
+//   1. Pre-welcome / offline edits (immutable client-minted IDs, never remapped)
+//   2. Reconnect & `hello` racing with an IN-FLIGHT async `persistBatch` (sync `handleHello`!)
+//   3. Half-open old sockets delivering late packets AFTER BOTH silent drops AND tab reloads
+//   4. Live cloned tab & two live editors on one page sharing localStorage (NO Web Locks!)
+//   5. Room restart / DO eviction dropping uncommitted writes (NO server replica counter!)
+//   6. Read-only viewer RBAC revocation, server rejection & monotonic counter floor
 //
 // Verified THREE ways:
 //   - Exhaustively over 100% of reachable states via TLC (`npm run quint:verify`)
-//   - Mutation-tested (`npm run test:mutate`) proving TLC catches 8/8 real protocol bugs
+//   - Mutation-tested (`npm run test:mutate`) proving TLC catches 6/6 real protocol bugs
 //   - Replayed losslessly against real `SyncClient` + `SyncRoom` over 400 MBT traces (`npm run test:sync-mbt`)
 
 module sync_protocol {
   type OpId = { replica: int, counter: int }
-  type WireOp = { id: OpId, intent: int, ch: str }
+  type WireOp = { id: OpId, deps: Set[OpId], intent: int, ch: str }
+  type StalePacket = { sender: str, op: WireOp }
 
   pure val CLIENTS: Set[str] = Set("a", "b", "c")
-  pure val PROVISIONAL: int = 999
   pure val MAX_INTENTS: int = 2
-  pure val MAX_REPLICA_ID: int = 5
   pure val MAX_RESTARTS: int = 1
 
   // ── State Variables ───────────────────────────────────────────────────────
   var serverOps: Set[WireOp]
-  var nextReplicaId: int
   var restartsLeft: int
   var serverWriteAllowed: str -> bool
-  // Active server-side sessions tracked by replicaId (allows half-open old sockets!)
-  var activeServerReplicas: Set[int]
-  var serverConnectedReplica: str -> int
 
   // In-flight async DB write (models `handleOpsAsync` awaiting `persistBatch`)
   var persistingClient: str
-  var persistingOps: List[WireOp]
+  var persistingOps: Set[WireOp]
+  var persistingUnauthorized: bool
 
-  // Stale packets still on the wire from half-open old sockets after silent drop
-  var staleWireOps: Set[WireOp]
+  // Stale packets still on the wire from half-open old sockets (after silent drop OR reload!)
+  var staleWireOps: Set[StalePacket]
 
+  // Client state: ONE op set (`clientOps`) + monotonic `clientCounter` + immutable `clientReplica`
   var clientAlive: str -> bool
   var clientConnected: str -> bool
   var clientReplica: str -> int
   var clientCounter: str -> int
-  var clientCommitted: str -> Set[WireOp]
-  var clientUnsynced: str -> List[WireOp]
+  var clientOps: str -> Set[WireOp]
+  var clientUnacked: str -> Set[WireOp]
 
-  var inFlightToServer: str -> List[WireOp]
+  var inFlightToServer: str -> Set[WireOp]
   var inFlightAck: str -> Set[OpId]
   var inFlightBroadcast: str -> Set[WireOp]
 
-  // Ghost state for exact safety & non-duplication invariants
+  // Ghost state for exact safety, RBAC, and non-duplication invariants
   var allMintedOps: Set[WireOp]
   var ackedIntents: Set[int]
   var rejectedIntents: Set[int]
+  var unauthorizedCommits: Set[WireOp]
   var nextIntent: int
 
   // ── Pure Helpers ──────────────────────────────────────────────────────────
@@ -70,51 +68,8 @@ module sync_protocol {
     else if (i == 2) "B"
     else "C"
 
-  pure def opInSet(op: WireOp, s: Set[WireOp]): bool =
-    s.exists(x => x.id == op.id)
-
-  pure def listToSet(xs: List[WireOp]): Set[WireOp] =
-    xs.foldl(Set(), (acc, x) => acc.union(Set(x)))
-
-  pure def maxReplicaIn(ops: Set[WireOp]): int =
-    ops.fold(1, (acc, op) => if (op.id.replica > acc) op.id.replica else acc)
-
-  pure def remapList(xs: List[WireOp], newReplica: int): List[WireOp] =
-    xs.foldl(
-      List(),
-      (acc, op) => acc.append({ id: { replica: newReplica, counter: acc.length() + 1 }, intent: op.intent, ch: op.ch })
-    )
-
-  pure def filterNotInServer(xs: List[WireOp], srv: Set[WireOp]): List[WireOp] =
-    xs.foldl(
-      List(),
-      (acc, op) =>
-        if (op.id.replica != PROVISIONAL and opInSet(op, srv)) acc
-        else acc.append(op)
-    )
-
-  pure def filterInServer(xs: List[WireOp], srv: Set[WireOp]): Set[WireOp] =
-    xs.foldl(
-      Set(),
-      (acc, op) =>
-        if (op.id.replica != PROVISIONAL and opInSet(op, srv)) acc.union(Set(op))
-        else acc
-    )
-
-  pure def filterNotAcked(xs: List[WireOp], acks: Set[OpId]): List[WireOp] =
-    xs.foldl(
-      List(),
-      (acc, op) => if (acks.contains(op.id)) acc else acc.append(op)
-    )
-
-  pure def filterAcked(xs: List[WireOp], acks: Set[OpId]): Set[WireOp] =
-    xs.foldl(
-      Set(),
-      (acc, op) => if (acks.contains(op.id)) acc.union(Set(op)) else acc
-    )
-
-  pure def noConflictingIds(batch: List[WireOp], srv: Set[WireOp]): bool =
-    listToSet(batch).forall(op =>
+  pure def noConflictingIds(batch: Set[WireOp], srv: Set[WireOp]): bool =
+    batch.forall(op =>
       srv.forall(s => s.id == op.id implies (s.intent == op.intent and s.ch == op.ch))
     )
 
@@ -122,282 +77,256 @@ module sync_protocol {
 
   action init = all {
     serverOps' = Set(),
-    nextReplicaId' = 2,
     restartsLeft' = MAX_RESTARTS,
     serverWriteAllowed' = Map("a" -> true, "b" -> true, "c" -> true),
-    activeServerReplicas' = Set(),
-    serverConnectedReplica' = Map("a" -> 0, "b" -> 0, "c" -> 0),
 
     persistingClient' = "",
-    persistingOps' = List(),
+    persistingOps' = Set(),
+    persistingUnauthorized' = false,
     staleWireOps' = Set(),
 
     clientAlive' = Map("a" -> true, "b" -> true, "c" -> false),
     clientConnected' = Map("a" -> false, "b" -> false, "c" -> false),
-    clientReplica' = Map("a" -> 0, "b" -> 0, "c" -> 0),
+    clientReplica' = Map("a" -> 2, "b" -> 3, "c" -> 0),
     clientCounter' = Map("a" -> 0, "b" -> 0, "c" -> 0),
-    clientCommitted' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
-    clientUnsynced' = Map("a" -> List(), "b" -> List(), "c" -> List()),
+    clientOps' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
+    clientUnacked' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
 
-    inFlightToServer' = Map("a" -> List(), "b" -> List(), "c" -> List()),
+    inFlightToServer' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
     inFlightAck' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
     inFlightBroadcast' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
 
     allMintedOps' = Set(),
     ackedIntents' = Set(),
     rejectedIntents' = Set(),
+    unauthorizedCommits' = Set(),
     nextIntent' = 1,
   }
 
   // ── Actions ───────────────────────────────────────────────────────────────
 
-  // 1. Local edit (offline under PROVISIONAL if never welcomed, or under assigned replicaId)
+  // 1. Local edit (online OR offline): always mints under client's permanent immutable replicaId!
   action localType(c: str): bool = all {
     clientAlive.get(c),
     nextIntent <= MAX_INTENTS,
-    val hasAssigned = clientReplica.get(c) > 0
-    val isOnline = clientConnected.get(c) and hasAssigned
-    val rep = if (hasAssigned) clientReplica.get(c) else PROVISIONAL
+    val rep = clientReplica.get(c)
     val cnt = clientCounter.get(c) + 1
     val ch = intentChar(nextIntent)
-    val op: WireOp = { id: { replica: rep, counter: cnt }, intent: nextIntent, ch: ch }
+    val deps = clientOps.get(c).map(o => o.id)
+    val op: WireOp = { id: { replica: rep, counter: cnt }, deps: deps, intent: nextIntent, ch: ch }
     all {
       clientCounter' = clientCounter.set(c, cnt),
-      // Record into unsyncedOps EVEN WHILE CONNECTED so silent drops never lose in-flight edits!
-      clientUnsynced' = clientUnsynced.set(c, clientUnsynced.get(c).append(op)),
-      inFlightToServer' = if (isOnline) inFlightToServer.set(c, inFlightToServer.get(c).append(op)) else inFlightToServer,
-      allMintedOps' = if (hasAssigned) allMintedOps.union(Set(op)) else allMintedOps,
+      clientOps' = clientOps.set(c, clientOps.get(c).union(Set(op))),
+      clientUnacked' = clientUnacked.set(c, clientUnacked.get(c).union(Set(op))),
+      inFlightToServer' = if (clientConnected.get(c)) inFlightToServer.set(c, inFlightToServer.get(c).union(Set(op))) else inFlightToServer,
+      allMintedOps' = allMintedOps.union(Set(op)),
       nextIntent' = nextIntent + 1,
       serverOps' = serverOps,
-      nextReplicaId' = nextReplicaId,
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
-      activeServerReplicas' = activeServerReplicas,
-      serverConnectedReplica' = serverConnectedReplica,
       persistingClient' = persistingClient,
       persistingOps' = persistingOps,
+      persistingUnauthorized' = persistingUnauthorized,
       staleWireOps' = staleWireOps,
       clientAlive' = clientAlive,
       clientConnected' = clientConnected,
       clientReplica' = clientReplica,
-      clientCommitted' = clientCommitted,
       inFlightAck' = inFlightAck,
       inFlightBroadcast' = inFlightBroadcast,
       ackedIntents' = ackedIntents,
       rejectedIntents' = rejectedIntents,
+      unauthorizedCommits' = unauthorizedCommits,
     }
   }
 
-  // 2. Connect to SyncRoom & receive `welcome` via queued `handleHelloAsync`:
-  //    - Waits for any in-flight `persistBatch` to finish (`persistingOps.length() == 0`)
-  //    - Fences `previousReplicaId = clientReplica.get(c)` from `activeServerReplicas`
-  //    - Allocates strictly fresh monotonic `rid = nextReplicaId`
+  // 2. Connect to SyncRoom & run DVV handshake (`hello` <-> `welcome`):
+  //    - Allowed EVEN WHILE `persistingOps` IS IN FLIGHT (sync `handleHello`!)
+  //    - Never remaps ops; sends exact DVV delta `clientOps.exclude(serverOps)`
+  //    - Old un-delivered packets remain live in `staleWireOps` (half-open sockets!)
   action connectAndWelcome(c: str): bool = all {
     clientAlive.get(c),
     not(clientConnected.get(c)),
-    // Queued behind any active `persistBatch` write!
-    persistingOps.length() == 0,
-    nextReplicaId <= MAX_REPLICA_ID,
-    val rid = nextReplicaId
-    val prevRep = clientReplica.get(c)
-    val unsynced = clientUnsynced.get(c)
-    // Reload-before-ack dedup: promote any non-provisional op already committed on server
-    val confirmed = filterInServer(unsynced, serverOps)
-    val stillUnsynced = filterNotInServer(unsynced, serverOps)
-    val remapped = remapList(stillUnsynced, rid)
-    val nextCommitted = clientCommitted.get(c).union(confirmed).union(serverOps)
-    // Any un-delivered packets from `c`'s old socket remain on the wire as stale packets!
-    val oldWire = listToSet(inFlightToServer.get(c))
+    val merged = clientOps.get(c).union(serverOps)
+    // Dafny Theorem 18 (`ExportDeltaConverges`): export exact ops missing from serverSyncState
+    val toSend = merged.exclude(serverOps)
+    val oldWire = inFlightToServer.get(c).map(op => { sender: c, op: op })
     all {
-      nextReplicaId' = nextReplicaId + 1,
-      // Fence `prevRep` so half-open old socket packets can NEVER be accepted after welcome!
-      activeServerReplicas' = activeServerReplicas.exclude(Set(prevRep)).union(Set(rid)),
-      serverConnectedReplica' = serverConnectedReplica.set(c, rid),
       staleWireOps' = staleWireOps.union(oldWire),
       clientConnected' = clientConnected.set(c, true),
-      clientReplica' = clientReplica.set(c, rid),
-      clientCounter' = clientCounter.set(c, remapped.length()),
-      clientCommitted' = clientCommitted.set(c, nextCommitted),
-      clientUnsynced' = clientUnsynced.set(c, remapped),
-      inFlightToServer' = inFlightToServer.set(c, remapped),
+      clientOps' = clientOps.set(c, merged),
+      clientUnacked' = clientUnacked.set(c, toSend),
+      inFlightToServer' = inFlightToServer.set(c, toSend),
       inFlightAck' = inFlightAck.set(c, Set()),
       inFlightBroadcast' = inFlightBroadcast.set(c, Set()),
-      allMintedOps' = allMintedOps.union(listToSet(remapped)),
       serverOps' = serverOps,
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
       persistingClient' = persistingClient,
       persistingOps' = persistingOps,
+      persistingUnauthorized' = persistingUnauthorized,
       clientAlive' = clientAlive,
+      clientReplica' = clientReplica,
+      clientCounter' = clientCounter,
+      allMintedOps' = allMintedOps,
       ackedIntents' = ackedIntents,
       rejectedIntents' = rejectedIntents,
+      unauthorizedCommits' = unauthorizedCommits,
       nextIntent' = nextIntent,
     }
   }
 
-  // 3a. Server begins processing in-flight ops batch from client `c` (`handleOpsAsync` starts `persistBatch`)
+  // 3a. Server begins processing in-flight ops batch from client `c` (`handleOpsAsync`)
   action serverStartPersist(c: str): bool = all {
-    persistingOps.length() == 0,
-    inFlightToServer.get(c).length() > 0,
-    serverConnectedReplica.get(c) > 0,
-    activeServerReplicas.contains(serverConnectedReplica.get(c)),
+    persistingOps.size() == 0,
+    clientConnected.get(c),
+    inFlightToServer.get(c).size() > 0,
     val batch = inFlightToServer.get(c)
-    val batchSet = listToSet(batch)
-    val ownerOk = batchSet.forall(op => op.id.replica == serverConnectedReplica.get(c))
-    val allowed = serverWriteAllowed.get(c) and ownerOk and noConflictingIds(batch, serverOps)
+    // RBAC `canWrite` check + Dafny-verified `applyOpBatchChecked` conflict check
+    val allowed = serverWriteAllowed.get(c) and noConflictingIds(batch, serverOps)
     if (allowed) all {
       persistingClient' = c,
       persistingOps' = batch,
-      inFlightToServer' = inFlightToServer.set(c, List()),
+      persistingUnauthorized' = not(serverWriteAllowed.get(c)),
+      inFlightToServer' = inFlightToServer.set(c, Set()),
       serverOps' = serverOps,
-      nextReplicaId' = nextReplicaId,
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
-      activeServerReplicas' = activeServerReplicas,
-      serverConnectedReplica' = serverConnectedReplica,
       staleWireOps' = staleWireOps,
       clientAlive' = clientAlive,
       clientConnected' = clientConnected,
       clientReplica' = clientReplica,
       clientCounter' = clientCounter,
-      clientCommitted' = clientCommitted,
-      clientUnsynced' = clientUnsynced,
+      clientOps' = clientOps,
+      clientUnacked' = clientUnacked,
       inFlightAck' = inFlightAck,
       inFlightBroadcast' = inFlightBroadcast,
       allMintedOps' = allMintedOps,
       ackedIntents' = ackedIntents,
       rejectedIntents' = rejectedIntents,
+      unauthorizedCommits' = unauthorizedCommits,
       nextIntent' = nextIntent,
     } else {
-      // Rejected: rollback client to canonical `serverOps` and clear `clientReplica` -> fresh ID on reconnect!
-      val rolledBack = listToSet(clientUnsynced.get(c)).map(op => op.intent)
-      val oldRid = serverConnectedReplica.get(c)
+      // Permanent policy rejection: roll back client to `serverOps`, PRESERVE monotonic counter floor!
+      val rolledBack = clientUnacked.get(c).map(op => op.intent)
       all {
         serverOps' = serverOps,
-        nextReplicaId' = nextReplicaId,
         restartsLeft' = restartsLeft,
         serverWriteAllowed' = serverWriteAllowed,
-        activeServerReplicas' = activeServerReplicas.exclude(Set(oldRid)),
-        serverConnectedReplica' = serverConnectedReplica.set(c, 0),
         persistingClient' = persistingClient,
         persistingOps' = persistingOps,
+        persistingUnauthorized' = persistingUnauthorized,
         staleWireOps' = staleWireOps,
         clientAlive' = clientAlive,
-        clientConnected' = clientConnected.set(c, false),
-        clientReplica' = clientReplica.set(c, 0),
-        clientCounter' = clientCounter.set(c, 0),
-        clientCommitted' = clientCommitted.set(c, serverOps),
-        clientUnsynced' = clientUnsynced.set(c, List()),
-        inFlightToServer' = inFlightToServer.set(c, List()),
+        clientConnected' = clientConnected,
+        clientReplica' = clientReplica,
+        // NEVER reset clientCounter on rejection!
+        clientCounter' = clientCounter,
+        clientOps' = clientOps.set(c, serverOps),
+        clientUnacked' = clientUnacked.set(c, Set()),
+        inFlightToServer' = inFlightToServer.set(c, Set()),
         inFlightAck' = inFlightAck.set(c, Set()),
         inFlightBroadcast' = inFlightBroadcast.set(c, Set()),
         allMintedOps' = allMintedOps,
         ackedIntents' = ackedIntents,
         rejectedIntents' = rejectedIntents.union(rolledBack),
+        unauthorizedCommits' = unauthorizedCommits,
         nextIntent' = nextIntent,
       }
     }
   }
 
-  // 3b. In-flight `persistBatch` finishes (either DB commit succeeds OR DB write fails -> 1011 close!)
+  // 3b. In-flight `persistBatch` finishes (commit succeeds or idempotent no-op, OR DB write fails -> 1011 close!)
   action serverFinishPersist(commitOk: bool): bool = all {
-    persistingOps.length() > 0,
+    persistingOps.size() > 0,
     val c = persistingClient
-    val batchSet = listToSet(persistingOps)
-    if (commitOk) all {
-      serverOps' = serverOps.union(batchSet),
+    val newlyApplied = persistingOps.exclude(serverOps)
+    if (commitOk or newlyApplied.size() == 0) all {
+      serverOps' = serverOps.union(persistingOps),
       persistingClient' = "",
-      persistingOps' = List(),
-      inFlightAck' = if (clientConnected.get(c)) inFlightAck.set(c, inFlightAck.get(c).union(batchSet.map(op => op.id))) else inFlightAck,
+      persistingOps' = Set(),
+      persistingUnauthorized' = false,
+      inFlightAck' = if (clientConnected.get(c)) inFlightAck.set(c, inFlightAck.get(c).union(persistingOps.map(op => op.id))) else inFlightAck,
       inFlightBroadcast' = CLIENTS.mapBy(o =>
-        if (o != c and clientConnected.get(o)) inFlightBroadcast.get(o).union(batchSet)
+        if (o != c and clientConnected.get(o)) inFlightBroadcast.get(o).union(newlyApplied)
         else inFlightBroadcast.get(o)
       ),
-      ackedIntents' = ackedIntents.union(batchSet.map(op => op.intent)),
-      nextReplicaId' = nextReplicaId,
+      ackedIntents' = ackedIntents.union(persistingOps.map(op => op.intent)),
+      unauthorizedCommits' = if (persistingUnauthorized) unauthorizedCommits.union(newlyApplied) else unauthorizedCommits,
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
-      activeServerReplicas' = activeServerReplicas,
-      serverConnectedReplica' = serverConnectedReplica,
       staleWireOps' = staleWireOps,
       clientAlive' = clientAlive,
       clientConnected' = clientConnected,
       clientReplica' = clientReplica,
       clientCounter' = clientCounter,
-      clientCommitted' = clientCommitted,
-      clientUnsynced' = clientUnsynced,
+      clientOps' = clientOps,
+      clientUnacked' = clientUnacked,
       inFlightToServer' = inFlightToServer,
       allMintedOps' = allMintedOps,
       rejectedIntents' = rejectedIntents,
       nextIntent' = nextIntent,
     } else all {
-      // Save failed: room doc NOT mutated, transport closes socket (1011) -> client disconnects & resends on reconnect!
+      // Save failed: room doc NOT mutated, transport closes socket (1011) -> client resends on reconnect!
+      serverOps' = serverOps,
       persistingClient' = "",
-      persistingOps' = List(),
-      activeServerReplicas' = activeServerReplicas.exclude(Set(serverConnectedReplica.get(c))),
-      serverConnectedReplica' = serverConnectedReplica.set(c, 0),
+      persistingOps' = Set(),
+      persistingUnauthorized' = false,
       clientConnected' = clientConnected.set(c, false),
-      inFlightToServer' = inFlightToServer.set(c, List()),
+      inFlightToServer' = inFlightToServer.set(c, Set()),
       inFlightAck' = inFlightAck.set(c, Set()),
       inFlightBroadcast' = inFlightBroadcast.set(c, Set()),
-      serverOps' = serverOps,
-      nextReplicaId' = nextReplicaId,
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
       staleWireOps' = staleWireOps,
       clientAlive' = clientAlive,
       clientReplica' = clientReplica,
       clientCounter' = clientCounter,
-      clientCommitted' = clientCommitted,
-      clientUnsynced' = clientUnsynced,
+      clientOps' = clientOps,
+      clientUnacked' = clientUnacked,
       allMintedOps' = allMintedOps,
       ackedIntents' = ackedIntents,
       rejectedIntents' = rejectedIntents,
+      unauthorizedCommits' = unauthorizedCommits,
       nextIntent' = nextIntent,
     }
   }
 
-  // 3c. Late packet from a half-open old socket arrives at the server!
-  //     Accepted ONLY if its replica is STILL in `activeServerReplicas`, causally ready, and write-allowed!
-  action serverDeliverStaleOp(op: WireOp): bool = all {
-    staleWireOps.contains(op),
-    persistingOps.length() == 0,
-    val causalOk =
-      op.id.counter == 1 or
-      serverOps.exists(x => x.id.replica == op.id.replica and x.id.counter == op.id.counter - 1)
-    val ownerAllowed = CLIENTS.forall(c =>
-      (serverConnectedReplica.get(c) == op.id.replica) implies serverWriteAllowed.get(c)
-    )
-    val stillActive =
-      activeServerReplicas.contains(op.id.replica) and
-      ownerAllowed and
+  // 3c. Late packet from ANY half-open old socket (after silent drop OR tab reload!) arrives at server.
+  //     NO fencing needed: Dafny `ApplyOpIdempotent` handles duplicates cleanly!
+  action serverDeliverStaleOp(pkt: StalePacket): bool = all {
+    staleWireOps.contains(pkt),
+    persistingOps.size() == 0,
+    val op = pkt.op
+    val causalOk = op.deps.subseteq(serverOps.map(x => x.id))
+    val allowed =
+      serverWriteAllowed.get(pkt.sender) and
       causalOk and
-      noConflictingIds(List(op), serverOps)
+      noConflictingIds(Set(op), serverOps)
+    val isNew = not(serverOps.contains(op))
     all {
-      staleWireOps' = staleWireOps.exclude(Set(op)),
-      serverOps' = if (stillActive) serverOps.union(Set(op)) else serverOps,
-      inFlightBroadcast' = if (stillActive) CLIENTS.mapBy(o =>
+      staleWireOps' = staleWireOps.exclude(Set(pkt)),
+      serverOps' = if (allowed) serverOps.union(Set(op)) else serverOps,
+      inFlightBroadcast' = if (allowed and isNew) CLIENTS.mapBy(o =>
         if (clientConnected.get(o)) inFlightBroadcast.get(o).union(Set(op))
         else inFlightBroadcast.get(o)
       ) else inFlightBroadcast,
-      ackedIntents' = if (stillActive) ackedIntents.union(Set(op.intent)) else ackedIntents,
-      nextReplicaId' = nextReplicaId,
+      ackedIntents' = if (allowed) ackedIntents.union(Set(op.intent)) else ackedIntents,
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
-      activeServerReplicas' = activeServerReplicas,
-      serverConnectedReplica' = serverConnectedReplica,
       persistingClient' = persistingClient,
       persistingOps' = persistingOps,
+      persistingUnauthorized' = persistingUnauthorized,
       clientAlive' = clientAlive,
       clientConnected' = clientConnected,
       clientReplica' = clientReplica,
       clientCounter' = clientCounter,
-      clientCommitted' = clientCommitted,
-      clientUnsynced' = clientUnsynced,
+      clientOps' = clientOps,
+      clientUnacked' = clientUnacked,
       inFlightToServer' = inFlightToServer,
       inFlightAck' = inFlightAck,
       allMintedOps' = allMintedOps,
       rejectedIntents' = rejectedIntents,
+      unauthorizedCommits' = unauthorizedCommits,
       nextIntent' = nextIntent,
     }
   }
@@ -408,30 +337,27 @@ module sync_protocol {
     clientConnected.get(c),
     inFlightAck.get(c).size() > 0,
     val acks = inFlightAck.get(c)
-    val confirmed = filterAcked(clientUnsynced.get(c), acks)
-    val remaining = filterNotAcked(clientUnsynced.get(c), acks)
     all {
-      clientCommitted' = clientCommitted.set(c, clientCommitted.get(c).union(confirmed)),
-      clientUnsynced' = clientUnsynced.set(c, remaining),
+      clientUnacked' = clientUnacked.set(c, clientUnacked.get(c).filter(op => not(acks.contains(op.id)))),
       inFlightAck' = inFlightAck.set(c, Set()),
       serverOps' = serverOps,
-      nextReplicaId' = nextReplicaId,
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
-      activeServerReplicas' = activeServerReplicas,
-      serverConnectedReplica' = serverConnectedReplica,
       persistingClient' = persistingClient,
       persistingOps' = persistingOps,
+      persistingUnauthorized' = persistingUnauthorized,
       staleWireOps' = staleWireOps,
       clientAlive' = clientAlive,
       clientConnected' = clientConnected,
       clientReplica' = clientReplica,
       clientCounter' = clientCounter,
+      clientOps' = clientOps,
       inFlightToServer' = inFlightToServer,
       inFlightBroadcast' = inFlightBroadcast,
       allMintedOps' = allMintedOps,
       ackedIntents' = ackedIntents,
       rejectedIntents' = rejectedIntents,
+      unauthorizedCommits' = unauthorizedCommits,
       nextIntent' = nextIntent,
     }
   }
@@ -441,78 +367,74 @@ module sync_protocol {
     clientAlive.get(c),
     clientConnected.get(c),
     inFlightBroadcast.get(c).size() > 0,
+    val incoming = inFlightBroadcast.get(c)
+    val incomingIds = incoming.map(op => op.id)
     all {
-      clientCommitted' = clientCommitted.set(c, clientCommitted.get(c).union(inFlightBroadcast.get(c))),
+      clientOps' = clientOps.set(c, clientOps.get(c).union(incoming)),
+      clientUnacked' = clientUnacked.set(c, clientUnacked.get(c).filter(op => not(incomingIds.contains(op.id)))),
       inFlightBroadcast' = inFlightBroadcast.set(c, Set()),
       serverOps' = serverOps,
-      nextReplicaId' = nextReplicaId,
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
-      activeServerReplicas' = activeServerReplicas,
-      serverConnectedReplica' = serverConnectedReplica,
       persistingClient' = persistingClient,
       persistingOps' = persistingOps,
+      persistingUnauthorized' = persistingUnauthorized,
       staleWireOps' = staleWireOps,
       clientAlive' = clientAlive,
       clientConnected' = clientConnected,
       clientReplica' = clientReplica,
       clientCounter' = clientCounter,
-      clientUnsynced' = clientUnsynced,
       inFlightToServer' = inFlightToServer,
       inFlightAck' = inFlightAck,
       allMintedOps' = allMintedOps,
       ackedIntents' = ackedIntents,
       rejectedIntents' = rejectedIntents,
+      unauthorizedCommits' = unauthorizedCommits,
       nextIntent' = nextIntent,
     }
   }
 
-  // 6. Silent network drop (old socket may remain half-open on server, keeping packets on wire!)
+  // 6. Silent network drop (old socket may remain half-open on server, keeping packets in `staleWireOps`)
   action silentDrop(c: str, dropInFlight: bool): bool = all {
     clientAlive.get(c),
     clientConnected.get(c),
-    val oldWire = listToSet(inFlightToServer.get(c))
     all {
       clientConnected' = clientConnected.set(c, false),
-      inFlightToServer' = inFlightToServer.set(c, List()),
-      staleWireOps' = if (dropInFlight) staleWireOps else staleWireOps.union(oldWire),
+      inFlightToServer' = inFlightToServer.set(c, Set()),
+      staleWireOps' = if (dropInFlight) staleWireOps else staleWireOps.union(inFlightToServer.get(c).map(op => { sender: c, op: op })),
       inFlightAck' = inFlightAck.set(c, Set()),
       inFlightBroadcast' = inFlightBroadcast.set(c, Set()),
       serverOps' = serverOps,
-      nextReplicaId' = nextReplicaId,
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
-      activeServerReplicas' = activeServerReplicas,
-      serverConnectedReplica' = serverConnectedReplica,
       persistingClient' = persistingClient,
       persistingOps' = persistingOps,
+      persistingUnauthorized' = persistingUnauthorized,
       clientAlive' = clientAlive,
       clientReplica' = clientReplica,
       clientCounter' = clientCounter,
-      clientCommitted' = clientCommitted,
-      clientUnsynced' = clientUnsynced,
+      clientOps' = clientOps,
+      clientUnacked' = clientUnacked,
       allMintedOps' = allMintedOps,
       ackedIntents' = ackedIntents,
       rejectedIntents' = rejectedIntents,
+      unauthorizedCommits' = unauthorizedCommits,
       nextIntent' = nextIntent,
     }
   }
 
   // 7. Room restart / DO eviction: drops live sockets & uncommitted persistBatch,
-  //    reloads ONLY persisted `serverOps` AND keeps persisted `nextReplicaId` (or fresh room epoch)!
+  //    reloads ONLY persisted `serverOps` (NO server replica counter needed!)
   action roomRestart: bool = all {
     restartsLeft > 0,
     all {
       restartsLeft' = restartsLeft - 1,
-      // Persisted `nextReplicaId` (or fresh room epoch) NEVER recycles previously issued IDs!
-      nextReplicaId' = nextReplicaId,
-      activeServerReplicas' = Set(),
-      serverConnectedReplica' = Map("a" -> 0, "b" -> 0, "c" -> 0),
       persistingClient' = "",
-      persistingOps' = List(),
+      persistingOps' = Set(),
+      persistingUnauthorized' = false,
       staleWireOps' = Set(),
       clientConnected' = Map("a" -> false, "b" -> false, "c" -> false),
-      inFlightToServer' = Map("a" -> List(), "b" -> List(), "c" -> List()),
+      inFlightToServer' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
       inFlightAck' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
       inFlightBroadcast' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),
       serverOps' = serverOps,
@@ -520,104 +442,103 @@ module sync_protocol {
       clientAlive' = clientAlive,
       clientReplica' = clientReplica,
       clientCounter' = clientCounter,
-      clientCommitted' = clientCommitted,
-      clientUnsynced' = clientUnsynced,
+      clientOps' = clientOps,
+      clientUnacked' = clientUnacked,
       allMintedOps' = allMintedOps,
       ackedIntents' = ackedIntents,
       rejectedIntents' = rejectedIntents,
+      unauthorizedCommits' = unauthorizedCommits,
       nextIntent' = nextIntent,
     }
   }
 
-  // 8. Live tab duplication ("b" -> "c"): storage copied, NEVER replicaId; Web Lock drops duplicate unsynced ops!
+  // 8. Live tab clone OR second editor on the same page ("b" -> "c"):
+  //    NO Web Locks! "c" loads ALL of "b"'s ops (including unacked draft with immutable IDs!)
+  //    and mints any NEW edits under its own fresh client replica ID (4).
   action cloneLiveTab: bool = all {
     clientAlive.get("b"),
     not(clientAlive.get("c")),
     all {
       clientAlive' = clientAlive.set("c", true),
       clientConnected' = clientConnected.set("c", false),
-      // NEVER restore replicaId from storage!
-      clientReplica' = clientReplica.set("c", 0),
+      // Fresh client instance ALWAYS mints a brand-new immutable replicaId (never restores "b"'s)!
+      clientReplica' = clientReplica.set("c", 4),
       clientCounter' = clientCounter.set("c", 0),
-      clientCommitted' = clientCommitted.set("c", clientCommitted.get("b")),
-      // Web Lock detects original tab "b" is alive -> drop duplicate unsynced ops!
-      clientUnsynced' = clientUnsynced.set("c", List()),
-      inFlightToServer' = inFlightToServer.set("c", List()),
+      clientOps' = clientOps.set("c", clientOps.get("b")),
+      clientUnacked' = clientUnacked.set("c", clientUnacked.get("b")),
+      inFlightToServer' = inFlightToServer.set("c", Set()),
       inFlightAck' = inFlightAck.set("c", Set()),
       inFlightBroadcast' = inFlightBroadcast.set("c", Set()),
       serverOps' = serverOps,
-      nextReplicaId' = nextReplicaId,
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
-      activeServerReplicas' = activeServerReplicas,
-      serverConnectedReplica' = serverConnectedReplica,
       persistingClient' = persistingClient,
       persistingOps' = persistingOps,
+      persistingUnauthorized' = persistingUnauthorized,
       staleWireOps' = staleWireOps,
       allMintedOps' = allMintedOps,
       ackedIntents' = ackedIntents,
       rejectedIntents' = rejectedIntents,
+      unauthorizedCommits' = unauthorizedCommits,
       nextIntent' = nextIntent,
     }
   }
 
-  // 9. Reload tab ("b" closes -> "c" loads from per-tab storage before ack arrives!)
+  // 9. Reload tab before ack ("b" closes -> "c" loads ALL saved ops with immutable IDs):
+  //    CRITICAL: "b"'s old socket may STILL be half-open on the server (`staleWireOps` KEPT)!
   action reloadTabBeforeAck: bool = all {
     clientAlive.get("b"),
     not(clientAlive.get("c")),
-    val oldRid = serverConnectedReplica.get("b")
     all {
       clientAlive' = clientAlive.set("b", false).set("c", true),
       clientConnected' = clientConnected.set("b", false).set("c", false),
-      activeServerReplicas' = activeServerReplicas.exclude(Set(oldRid)),
-      serverConnectedReplica' = serverConnectedReplica.set("b", 0),
-      // NEVER restore replicaId from storage; new tab starts provisional (0)
-      clientReplica' = clientReplica.set("b", 0).set("c", 0),
-      clientCounter' = clientCounter.set("b", 0).set("c", clientUnsynced.get("b").length()),
-      clientCommitted' = clientCommitted.set("c", clientCommitted.get("b")),
-      // Original tab closed (Web Lock released) -> new tab keeps unsyncedOps (with their original IDs!)
-      clientUnsynced' = clientUnsynced.set("b", List()).set("c", clientUnsynced.get("b")),
-      inFlightToServer' = inFlightToServer.set("b", List()).set("c", List()),
+      // Keep "b"'s un-delivered in-flight packets alive as half-open stale wire ops!
+      staleWireOps' = staleWireOps.union(inFlightToServer.get("b").map(op => { sender: "b", op: op })),
+      // Fresh reloaded tab ALWAYS mints a brand-new immutable replicaId (4) for new edits!
+      clientReplica' = clientReplica.set("c", 4),
+      clientCounter' = clientCounter.set("c", 0),
+      clientOps' = clientOps.set("c", clientOps.get("b")),
+      clientUnacked' = clientUnacked.set("b", Set()).set("c", clientUnacked.get("b")),
+      inFlightToServer' = inFlightToServer.set("b", Set()).set("c", Set()),
       inFlightAck' = inFlightAck.set("b", Set()).set("c", Set()),
       inFlightBroadcast' = inFlightBroadcast.set("b", Set()).set("c", Set()),
       serverOps' = serverOps,
-      nextReplicaId' = nextReplicaId,
       restartsLeft' = restartsLeft,
       serverWriteAllowed' = serverWriteAllowed,
       persistingClient' = persistingClient,
       persistingOps' = persistingOps,
-      staleWireOps' = staleWireOps,
+      persistingUnauthorized' = persistingUnauthorized,
       allMintedOps' = allMintedOps,
       ackedIntents' = ackedIntents,
       rejectedIntents' = rejectedIntents,
+      unauthorizedCommits' = unauthorizedCommits,
       nextIntent' = nextIntent,
     }
   }
 
-  // 10. Toggle write access on client "b" (models viewer revocation -> rejection -> fresh reconnect)
+  // 10. Toggle write access on client "b" (models viewer revocation / RBAC)
   action toggleWriteAccess: bool = all {
     clientAlive.get("b"),
     serverWriteAllowed' = serverWriteAllowed.set("b", not(serverWriteAllowed.get("b"))),
     serverOps' = serverOps,
-    nextReplicaId' = nextReplicaId,
     restartsLeft' = restartsLeft,
-    activeServerReplicas' = activeServerReplicas,
-    serverConnectedReplica' = serverConnectedReplica,
     persistingClient' = persistingClient,
     persistingOps' = persistingOps,
+    persistingUnauthorized' = persistingUnauthorized,
     staleWireOps' = staleWireOps,
     clientAlive' = clientAlive,
     clientConnected' = clientConnected,
     clientReplica' = clientReplica,
     clientCounter' = clientCounter,
-    clientCommitted' = clientCommitted,
-    clientUnsynced' = clientUnsynced,
+    clientOps' = clientOps,
+    clientUnacked' = clientUnacked,
     inFlightToServer' = inFlightToServer,
     inFlightAck' = inFlightAck,
     inFlightBroadcast' = inFlightBroadcast,
     allMintedOps' = allMintedOps,
     ackedIntents' = ackedIntents,
     rejectedIntents' = rejectedIntents,
+    unauthorizedCommits' = unauthorizedCommits,
     nextIntent' = nextIntent,
   }
 
@@ -632,8 +553,8 @@ module sync_protocol {
     serverFinishPersist(commitOk),
     all {
       staleWireOps.size() > 0,
-      nondet op = staleWireOps.oneOf()
-      serverDeliverStaleOp(op),
+      nondet pkt = staleWireOps.oneOf()
+      serverDeliverStaleOp(pkt),
     },
     nondet c = CLIENTS.oneOf()
     deliverAck(c),
@@ -650,14 +571,13 @@ module sync_protocol {
 
   // ── Non-Vacuous Safety Invariants (Checked Exhaustively by TLC) ───────────
 
-  val UniqueActiveReplicasInv: bool =
+  val UniqueClientReplicasInv: bool =
     CLIENTS.forall(c1 =>
       CLIENTS.forall(c2 =>
-        (c1 != c2 and clientConnected.get(c1) and clientConnected.get(c2)) implies
+        (c1 != c2 and clientAlive.get(c1) and clientAlive.get(c2)) implies
           (clientReplica.get(c1) > 0 and clientReplica.get(c1) != clientReplica.get(c2))
       )
-    ) and
-    CLIENTS.forall(c => clientReplica.get(c) < nextReplicaId)
+    )
 
   val PairwiseCompatibleInv: bool =
     allMintedOps.forall(o1 =>
@@ -676,12 +596,10 @@ module sync_protocol {
 
   val NoDoubledIntentsOnClientInv: bool =
     CLIENTS.forall(c =>
-      clientAlive.get(c) implies {
-        val allClientOps = clientCommitted.get(c).union(listToSet(clientUnsynced.get(c)))
-        allClientOps.forall(o1 =>
-          allClientOps.forall(o2 => o1.intent == o2.intent implies o1.id == o2.id)
+      clientAlive.get(c) implies
+        clientOps.get(c).forall(o1 =>
+          clientOps.get(c).forall(o2 => o1.intent == o2.intent implies o1.id == o2.id)
         )
-      }
     )
 
   val NoLostLiveEditsInv: bool =
@@ -689,27 +607,31 @@ module sync_protocol {
       rejectedIntents.contains(i) or
       serverOps.exists(op => op.intent == i) or
       CLIENTS.exists(c =>
-        clientAlive.get(c) and listToSet(clientUnsynced.get(c)).exists(op => op.intent == i)
+        clientAlive.get(c) and clientOps.get(c).exists(op => op.intent == i)
       )
     )
+
+  val NoUnauthorizedCommitInv: bool =
+    unauthorizedCommits.size() == 0
 
   val SyncedClientMatchesServerInv: bool =
     CLIENTS.forall(c =>
       (clientAlive.get(c) and
        clientConnected.get(c) and
-       clientUnsynced.get(c).length() == 0 and
-       inFlightToServer.get(c).length() == 0 and
+       clientUnacked.get(c).size() == 0 and
+       inFlightToServer.get(c).size() == 0 and
        inFlightBroadcast.get(c).size() == 0) implies
-        clientCommitted.get(c) == serverOps
+        clientOps.get(c) == serverOps
     )
 
   val ProtocolSafetyInv: bool = all {
-    UniqueActiveReplicasInv,
+    UniqueClientReplicasInv,
     PairwiseCompatibleInv,
     NoLostCommittedOpsInv,
     NoDoubledIntentsOnServerInv,
     NoDoubledIntentsOnClientInv,
     NoLostLiveEditsInv,
+    NoUnauthorizedCommitInv,
     SyncedClientMatchesServerInv,
   }
 }

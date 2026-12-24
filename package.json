@@ -19,6 +19,7 @@
     "src/index.ts",
     "src/fugue.ts",
     "src/doc.ts",
+    "src/validate.ts",
     "dist",
     "LICENSE",
     "README.md"

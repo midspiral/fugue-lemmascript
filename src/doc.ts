@@ -1,6 +1,6 @@
 /**
  * `FugueDoc` — Ergonomic Local-First Collaborative Text Document
- * backed by the Dafny-verified Fugue CRDT core (`src/fugue.ts`, 8,105 VCs, 0 axioms).
+ * backed by the Dafny-verified Fugue CRDT core (`src/fugue.ts`, 11,865 VCs, 0 axioms).
  *
  * Every core CRDT operation runs Dafny-verified executable TypeScript directly from
  * `src/fugue.ts`:
@@ -8,21 +8,25 @@
  *     (O(N log N) child index + O(N) explicit-stack DFS, proved equal to `traverseTree` / `renderText`)
  *   - `planInsertFast` (proved equal to `planInsert`), `createAnchorFromVisible` (unconditional round-trip),
  *     `resolveAnchorFast` (proved equal to `resolveAnchor`)
- *   - `canApplyOpFast` / `applyOpFast` / `binaryFindNode` / `binaryFindInsertPos`
- *   - `remapUndoStack` (stack-safe iterative ID remapping eliminating stale tombstoned IDs)
+ *   - `canApplyOpFast` / `applyOpFast` / `applyOpBatchChecked` / `binaryFindNode` / `binaryFindInsertPos`
+ *   - `computeVerifiedSyncState` / `exportDeltaVerified` (exact DVV membership & complete delta sync)
+ *   - `remapUnsyncedOps` / `remapUndoStack` (op-level & undo/redo ID remapping)
  *
  * `FugueDoc` adds the thin stateful shell: layout caching, `subscribe` notifications,
- * causal pending buffer, Dotted Version Vector delta sync, atomic local undo/redo,
+ * causal pending buffer, Dotted Version Vector delta sync, atomic single-press undo/redo,
  * legacy-safe code-point `applyTextDiff`, and JSON snapshot persistence.
  */
 
 import {
+  applyOpBatchChecked,
   applyOpFast,
   binaryFindInsertPos,
   binaryFindNode,
   buildChildIndex,
   canApplyOpFast,
+  computeVerifiedSyncState,
   createAnchorFromVisible,
+  exportDeltaVerified as coreExportDeltaVerified,
   idEq,
   idLess,
   makeInitialTree,
@@ -40,7 +44,9 @@ import {
   type FugueNode,
   type FugueOp,
   type UndoEntry,
+  type VerifiedSyncState,
 } from "./fugue.js"
+import { toWireSyncState } from "./validate.js"
 
 export type { ChildIndex, CursorAnchor, UndoEntry }
 
@@ -119,6 +125,17 @@ function remapStackFast(
   return out
 }
 
+function remapGroupedStackFast(
+  stack: UndoEntry[][],
+  oldIds: FugueId[],
+  newIds: FugueId[],
+): UndoEntry[][] {
+  if (stack.length === 0 || oldIds.length === 0 || oldIds.length !== newIds.length) {
+    return stack
+  }
+  return stack.map((group) => remapStackFast(group, oldIds, newIds))
+}
+
 export class FugueDoc {
   readonly replicaId: number
   private nodes: FugueNode[]
@@ -127,8 +144,8 @@ export class FugueDoc {
   private pendingKeys = new Set<string>()
   private opHistory: FugueOp[] = []
   private opHistoryKeys = new Set<string>()
-  private undoStack: UndoEntry[] = []
-  private redoStack: UndoEntry[] = []
+  private undoStack: UndoEntry[][] = []
+  private redoStack: UndoEntry[][] = []
   private listeners = new Set<(doc: FugueDoc) => void>()
 
   // Lazily computed from Dafny-verified `buildChildIndex` + `traverseTreeWithIndex` + `visibleOrderFast`
@@ -328,12 +345,14 @@ export class FugueDoc {
     }
     this.invalidateCache()
     if (recordUndo) {
-      this.undoStack.push({
-        kind: "insert",
-        ids: prepared.ids,
-        values: units,
-        anchor: prepared.anchor,
-      })
+      this.undoStack.push([
+        {
+          kind: "insert",
+          ids: prepared.ids,
+          values: units,
+          anchor: prepared.anchor,
+        },
+      ])
       this.redoStack = []
     }
     this.notify()
@@ -342,9 +361,23 @@ export class FugueDoc {
 
   /** Delete `count` visible nodes starting at `index`. */
   delete(index: number, count = 1, recordUndo = true): FugueOp[] {
+    const res = this.deleteInternal(index, count)
+    if (res.ops.length === 0) return []
+    if (recordUndo && res.entry) {
+      this.undoStack.push([res.entry])
+      this.redoStack = []
+    }
+    this.notify()
+    return res.ops
+  }
+
+  private deleteInternal(
+    index: number,
+    count: number,
+  ): { ops: FugueOp[]; entry: UndoEntry | null } {
     const layout = this.ensureLayout()
     const len = layout.vis.length
-    if (index < 0 || index >= len || count <= 0) return []
+    if (index < 0 || index >= len || count <= 0) return { ops: [], entry: null }
     const actualCount = Math.min(count, len - index)
 
     const anchor = createAnchorFromVisible(this.nodes, layout.vis, index, "right")
@@ -382,14 +415,44 @@ export class FugueDoc {
     }
 
     this.invalidateCache()
-    if (recordUndo && ops.length > 0) {
-      this.undoStack.push({ kind: "delete", ids, values, anchor })
+    return { ops, entry: { kind: "delete", ids, values, anchor } }
+  }
+
+  /**
+   * Atomically replace `deleteCount` visible nodes at `index` with `text`.
+   * Records a single compound undo entry so Cmd/Ctrl+Z restores the replaced
+   * selection in ONE press with no empty intermediate state.
+   */
+  replace(index: number, deleteCount: number, text: string, recordUndo = true): FugueOp[] {
+    const units = Array.from(text)
+    if (deleteCount <= 0 && units.length === 0) return []
+    if (deleteCount <= 0) return this.insert(index, text, recordUndo)
+    if (units.length === 0) return this.delete(index, deleteCount, recordUndo)
+
+    const delRes = this.deleteInternal(index, deleteCount)
+    const prepared = this.prepareInsert(index, units)
+    this.nodes = prepared.nextNodes
+    this.counter = prepared.nextCounter
+    for (const op of prepared.ops) {
+      this.recordOp(op)
+    }
+    this.invalidateCache()
+
+    if (recordUndo) {
+      const group: UndoEntry[] = []
+      if (delRes.entry) group.push(delRes.entry)
+      group.push({
+        kind: "insert",
+        ids: prepared.ids,
+        values: units,
+        anchor: prepared.anchor,
+      })
+      this.undoStack.push(group)
       this.redoStack = []
     }
-    if (ops.length > 0) {
-      this.notify()
-    }
-    return ops
+    const allOps = [...delRes.ops, ...prepared.ops]
+    if (allOps.length > 0) this.notify()
+    return allOps
   }
 
   /**
@@ -470,35 +533,50 @@ export class FugueDoc {
     return { applied, pending: this.pending.length }
   }
 
-  /** Compact Dotted Version Vector sync summary (contiguous `vv` + out-of-order `dots` + `deleted`). */
-  getSyncState(): SyncState {
-    const byReplica = new Map<number, number[]>()
-    const deleted: string[] = []
-    for (let i = 1; i < this.nodes.length; i++) {
-      const n = this.nodes[i]
-      let arr = byReplica.get(n.id.replica)
-      if (!arr) {
-        arr = []
-        byReplica.set(n.id.replica, arr)
+  /**
+   * Atomically validate and apply a causally ordered batch of ops via Dafny-verified
+   * `applyOpBatchChecked`. Rejects the entire batch without mutating `this` if any op
+   * has a missing causal parent, invalid ID, left-of-root insert, or conflicting ID
+   * (zero orphan buffering — ideal for authoritative servers / `SyncRoom`).
+   */
+  applyBatchChecked(ops: FugueOp[]): { ok: boolean; applied: FugueOp[] } {
+    const res = applyOpBatchChecked(this.nodes, ops)
+    if (!res.ok) return { ok: false, applied: [] }
+    const newlyApplied: FugueOp[] = []
+    for (const op of ops) {
+      const key = opKey(op)
+      if (!this.opHistoryKeys.has(key)) {
+        newlyApplied.push(op)
+        this.recordOp(op)
       }
-      arr.push(n.id.counter)
-      if (n.deleted) deleted.push(idKey(n.id))
+      if (op.tag === "insert" && op.id.replica === this.replicaId) {
+        this.counter = Math.max(this.counter, op.id.counter)
+      }
     }
+    this.nodes = res.nodes
+    if (newlyApplied.length > 0) {
+      this.invalidateCache()
+      this.notify()
+    }
+    return { ok: true, applied: newlyApplied }
+  }
 
-    const vv: Record<number, number> = {}
-    const dots: string[] = []
-    for (const [replica, counters] of byReplica) {
-      let prefix = 0
-      for (const c of counters) {
-        if (c === prefix + 1) {
-          prefix = c
-        } else if (c > prefix + 1) {
-          dots.push(`${replica}:${c}`)
-        }
-      }
-      if (prefix > 0) vv[replica] = prefix
-    }
-    return { vv, dots, deleted }
+  /** Dafny-verified Dotted Version Vector summary (`computeVerifiedSyncState`, Theorem 15a). */
+  getVerifiedSyncState(): VerifiedSyncState {
+    return computeVerifiedSyncState(this.nodes)
+  }
+
+  /** Compact wire Dotted Version Vector sync summary (backed by Dafny-verified `computeVerifiedSyncState`). */
+  getSyncState(): SyncState {
+    return toWireSyncState(computeVerifiedSyncState(this.nodes))
+  }
+
+  /**
+   * Export only the operations missing from a Dafny-verified `VerifiedSyncState`
+   * using Dafny-verified `exportDeltaVerified` (Theorem 15b).
+   */
+  exportDeltaVerified(remoteState: VerifiedSyncState): FugueOp[] {
+    return coreExportDeltaVerified(this.opHistory, remoteState)
   }
 
   /**
@@ -537,18 +615,24 @@ export class FugueDoc {
     return this.redoStack.length > 0
   }
 
-  /**
-   * Atomic, stack-safe local-only collaborative Undo:
-   *   - Undoing an insert deletes those node IDs (tombstones).
-   *   - Undoing a delete prepares the re-insertion and remaps all stale IDs across both
-   *     stacks BEFORE mutating `this.nodes`, so `undo()` never leaves partial local state.
-   */
-  undo(): FugueOp[] {
-    if (this.undoStack.length === 0) return []
-    const entry = this.undoStack[this.undoStack.length - 1]
-    const restUndo = this.undoStack.slice(0, -1)
+  private applyInverseEntry(
+    entry: UndoEntry,
+    mode: "undo" | "redo",
+    otherUndo: UndoEntry[][],
+    otherRedo: UndoEntry[][],
+    extraEntries: UndoEntry[],
+  ): {
+    ops: FugueOp[]
+    inverse: UndoEntry
+    nextUndo: UndoEntry[][]
+    nextRedo: UndoEntry[][]
+    nextExtra: UndoEntry[]
+  } {
+    const isDeleteAction =
+      (mode === "undo" && entry.kind === "insert") ||
+      (mode === "redo" && entry.kind === "delete")
 
-    if (entry.kind === "insert") {
+    if (isDeleteAction) {
       const ops: FugueOp[] = []
       const nextNodes = this.nodes.slice()
       for (const id of entry.ids) {
@@ -570,18 +654,22 @@ export class FugueDoc {
       }
       this.nodes = nextNodes
       for (const op of ops) this.recordOp(op)
-      this.undoStack = restUndo
-      this.redoStack = [...this.redoStack, entry]
       this.invalidateCache()
-      if (ops.length > 0) this.notify()
-      return ops
+      return {
+        ops,
+        inverse: entry,
+        nextUndo: otherUndo,
+        nextRedo: otherRedo,
+        nextExtra: extraEntries,
+      }
     }
 
-    // Prepare re-insertion + stack remapping BEFORE mutating `this`
+    // Re-insert using left-neighbor "right" anchor and remap all stale IDs atomically
     const pos = this.resolveAnchor(entry.anchor)
     const prepared = this.prepareInsert(pos, entry.values)
-    const nextUndo = remapStackFast(restUndo, entry.ids, prepared.ids)
-    const nextRedoBase = remapStackFast(this.redoStack, entry.ids, prepared.ids)
+    const nextUndo = remapGroupedStackFast(otherUndo, entry.ids, prepared.ids)
+    const nextRedo = remapGroupedStackFast(otherRedo, entry.ids, prepared.ids)
+    const nextExtra = remapStackFast(extraEntries, entry.ids, prepared.ids)
     const remappedAnchor: CursorAnchor = {
       id:
         prepared.ids.length === entry.ids.length
@@ -590,90 +678,88 @@ export class FugueDoc {
       bias: entry.anchor.bias,
     }
 
-    // Commit atomically
     this.nodes = prepared.nextNodes
     this.counter = prepared.nextCounter
     for (const op of prepared.ops) this.recordOp(op)
-    this.undoStack = nextUndo
-    this.redoStack = [
-      ...nextRedoBase,
-      {
-        kind: "delete",
+    this.invalidateCache()
+    return {
+      ops: prepared.ops,
+      inverse: {
+        kind: entry.kind,
         ids: prepared.ids,
         values: entry.values,
         anchor: remappedAnchor,
       },
-    ]
-    this.invalidateCache()
-    if (prepared.ops.length > 0) this.notify()
-    return prepared.ops
+      nextUndo,
+      nextRedo,
+      nextExtra,
+    }
+  }
+
+  /**
+   * Atomic, stack-safe local-only collaborative Undo:
+   *   - Undoing an insert deletes those node IDs (tombstones).
+   *   - Undoing a delete re-inserts at its left-neighbor `"right"` anchor (Theorem 16)
+   *     and remaps stale IDs across both stacks.
+   *   - Undoing a `replace` (e.g. from `applyTextDiff`) reverses insert + delete in ONE press.
+   */
+  undo(): FugueOp[] {
+    if (this.undoStack.length === 0) return []
+    const group = this.undoStack[this.undoStack.length - 1]
+    let nextUndo = this.undoStack.slice(0, -1)
+    let nextRedo = this.redoStack
+    let remaining = group.slice()
+    const inverseReversed: UndoEntry[] = []
+    const allOps: FugueOp[] = []
+
+    while (remaining.length > 0) {
+      const entry = remaining[remaining.length - 1]
+      const tail = remaining.slice(0, -1)
+      const step = this.applyInverseEntry(entry, "undo", nextUndo, nextRedo, [
+        ...tail,
+        ...inverseReversed,
+      ])
+      allOps.push(...step.ops)
+      nextUndo = step.nextUndo
+      nextRedo = step.nextRedo
+      remaining = step.nextExtra.slice(0, tail.length)
+      inverseReversed.splice(0, inverseReversed.length, ...step.nextExtra.slice(tail.length), step.inverse)
+    }
+
+    this.undoStack = nextUndo
+    this.redoStack = [...nextRedo, inverseReversed.reverse()]
+    if (allOps.length > 0) this.notify()
+    return allOps
   }
 
   /** Atomic, stack-safe local-only collaborative Redo. */
   redo(): FugueOp[] {
     if (this.redoStack.length === 0) return []
-    const entry = this.redoStack[this.redoStack.length - 1]
-    const restRedo = this.redoStack.slice(0, -1)
+    const group = this.redoStack[this.redoStack.length - 1]
+    let nextUndo = this.undoStack
+    let nextRedo = this.redoStack.slice(0, -1)
+    let remaining = group.slice()
+    const inverseForward: UndoEntry[] = []
+    const allOps: FugueOp[] = []
 
-    if (entry.kind === "insert") {
-      // Prepare re-insertion + stack remapping BEFORE mutating `this`
-      const pos = this.resolveAnchor(entry.anchor)
-      const prepared = this.prepareInsert(pos, entry.values)
-      const nextUndoBase = remapStackFast(this.undoStack, entry.ids, prepared.ids)
-      const nextRedo = remapStackFast(restRedo, entry.ids, prepared.ids)
-      const remappedAnchor: CursorAnchor = {
-        id:
-          prepared.ids.length === entry.ids.length
-            ? remapIdFast(entry.anchor.id, entry.ids, prepared.ids)
-            : entry.anchor.id,
-        bias: entry.anchor.bias,
-      }
-
-      // Commit atomically
-      this.nodes = prepared.nextNodes
-      this.counter = prepared.nextCounter
-      for (const op of prepared.ops) this.recordOp(op)
-      this.undoStack = [
-        ...nextUndoBase,
-        {
-          kind: "insert",
-          ids: prepared.ids,
-          values: entry.values,
-          anchor: remappedAnchor,
-        },
-      ]
-      this.redoStack = nextRedo
-      this.invalidateCache()
-      if (prepared.ops.length > 0) this.notify()
-      return prepared.ops
+    while (remaining.length > 0) {
+      const entry = remaining[0]
+      const tail = remaining.slice(1)
+      const step = this.applyInverseEntry(entry, "redo", nextUndo, nextRedo, [
+        ...tail,
+        ...inverseForward,
+      ])
+      allOps.push(...step.ops)
+      nextUndo = step.nextUndo
+      nextRedo = step.nextRedo
+      remaining = step.nextExtra.slice(0, tail.length)
+      inverseForward.splice(0, inverseForward.length, ...step.nextExtra.slice(tail.length), step.inverse)
     }
 
-    const ops: FugueOp[] = []
-    const nextNodes = this.nodes.slice()
-    for (const id of entry.ids) {
-      const idx = binaryFindNode(nextNodes, id)
-      if (idx >= 0) {
-        const cur = nextNodes[idx]
-        const op: FugueOp = { tag: "delete", target: id }
-        if (!cur.deleted) {
-          nextNodes[idx] = {
-            id: cur.id,
-            parent: cur.parent,
-            side: cur.side,
-            value: cur.value,
-            deleted: true,
-          }
-        }
-        ops.push(op)
-      }
-    }
-    this.nodes = nextNodes
-    for (const op of ops) this.recordOp(op)
-    this.undoStack = [...this.undoStack, entry]
-    this.redoStack = restRedo
-    this.invalidateCache()
-    if (ops.length > 0) this.notify()
-    return ops
+    this.undoStack = [...nextUndo, inverseForward]
+    this.redoStack = nextRedo
+    if (allOps.length > 0) this.notify()
+    return allOps
   }
 
   /** Serialize document state cleanly to JSON for localStorage / IndexedDB / disk. */
@@ -818,14 +904,7 @@ export function applyTextDiff(doc: FugueDoc, nextText: string): FugueOp[] {
     }
   }
 
-  const ops: FugueOp[] = []
   const delCount = prevEnd - start
-  if (delCount > 0) {
-    ops.push(...doc.delete(start, delCount))
-  }
   const insText = nextText.slice(nextStart, nextEnd)
-  if (insText.length > 0) {
-    ops.push(...doc.insert(start, insText))
-  }
-  return ops
+  return doc.replace(start, delCount, insText)
 }

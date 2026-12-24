@@ -26,6 +26,13 @@
 //      InsertPreservesRelativeOrder
 //  12. PlanInsertExactPlacement   — `planInsert(nodes, visIdx)` places new node at exact `visIdx`
 //  13. PlanInsertBeforeFreshNode  — backward prepending attaches as left child inside one subtree
+//  14. BatchEqualsCausalTrace &   — `applyOpBatchChecked` & `remapUnsyncedOps` directly
+//      RemapOpsPairwiseCompatible   discharge `CausalTrace` & `PairwiseCompatible`
+//  15. DvvExactMembership &       — `computeVerifiedSyncState` & `exportDeltaVerified`
+//      ExportDeltaSoundAndComplete  are exact (sound, complete, order-preserving)
+//  16. UndoSingleInsertRestoresText, — undo/redo exact text restoration & consecutive
+//      UndoSingleDeleteRestoresText,   delete left-neighbor anchor ordering
+//      UndoTwoConsecutiveDeletesRestoresExactOrder
 // ═══════════════════════════════════════════════════════════════════════════
 
 // ── 1. Canonical Sequence & Sorted-Lookup Helpers ───────────────────────────
@@ -3115,4 +3122,586 @@ lemma {:isolate_assertions} PlanInsertBeforeFreshNode(
   } else {
     PlanInsertBeforeFreshNodeRightBranch(nodes, leftIdx, id1, v1);
   }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ── 11. Verified Batch Validation, Op-Level Remapping, Exact DVV Sync &
+//        Undo / Redo Exact Text Restoration (0 Axioms)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ── 11a. Theorem 14: Causal Batch Validator & Pairwise-Compatible Remapping ─
+
+lemma BatchEqualsCausalTrace(nodes: seq<FugueNode>, ops: seq<FugueOp>, idx: int)
+  requires isValidTree(nodes) && 0 <= idx <= |ops|
+  ensures canApplyBatchFrom(nodes, ops, idx) <==> CausalTrace(nodes, ops[idx..])
+  ensures canApplyBatchFrom(nodes, ops, idx) ==>
+            applyOpBatchFrom(nodes, ops, idx) == ApplyTrace(nodes, ops[idx..])
+  decreases |ops| - idx
+{
+  if idx == |ops| {
+    assert ops[idx..] == [];
+  } else {
+    assert ops[idx..][0] == ops[idx];
+    assert ops[idx..][1..] == ops[idx + 1..];
+    if canApplyOp(nodes, ops[idx]) {
+      applyOp_ensures(nodes, ops[idx]);
+      BatchEqualsCausalTrace(applyOp(nodes, ops[idx]), ops, idx + 1);
+    }
+  }
+}
+
+method {:isolate_assertions} ApplyOpBatchCheckedExact(
+  nodes: seq<FugueNode>, ops: seq<FugueOp>
+) returns (res: BatchApplyResult)
+  requires isValidTree(nodes)
+  ensures isValidTree(res.nodes)
+  ensures res.ok <==> CausalTrace(nodes, ops)
+  ensures res.ok ==> res.nodes == ApplyTrace(nodes, ops)
+  ensures !res.ok ==> res.nodes == nodes
+{
+  res := applyOpBatchChecked(nodes, ops);
+  BatchEqualsCausalTrace(nodes, ops, 0);
+  assert ops[0..] == ops;
+}
+
+/**
+ * Theorem 14 (Structural Enforcement of PairwiseCompatible):
+ * Remapping any two unsynced op batches onto distinct server-assigned replica IDs
+ * (`rep1 != rep2`) produces batches whose combined sequence satisfies `PairwiseCompatible`
+ * — structurally discharging the key assumption of `StrongEventualConsistency`!
+ */
+method {:isolate_assertions} RemapOpsPairwiseCompatible(
+  u1: seq<FugueOp>, rep1: int, u2: seq<FugueOp>, rep2: int
+) returns (r1: RemapOpsResult, r2: RemapOpsResult)
+  requires rep1 > 0 && rep2 > 0 && rep1 != rep2
+  ensures PairwiseCompatible(r1.ops)
+  ensures PairwiseCompatible(r2.ops)
+  ensures PairwiseCompatible(r1.ops + r2.ops)
+{
+  r1 := remapUnsyncedOps(u1, rep1);
+  r2 := remapUnsyncedOps(u2, rep2);
+  var combined := r1.ops + r2.ops;
+  forall i, j | 0 <= i < |combined| && 0 <= j < |combined|
+    ensures OpsCompatible(combined[i], combined[j])
+  {
+    if combined[i].insert? && combined[j].insert? && idEq(combined[i].id, combined[j].id) {
+      if i < |r1.ops| && j < |r1.ops| {
+        if i < j {
+          assert r1.ops[i].id.counter < r1.ops[j].id.counter;
+        } else if j < i {
+          assert r1.ops[j].id.counter < r1.ops[i].id.counter;
+        }
+      } else if i >= |r1.ops| && j >= |r1.ops| {
+        var ii := i - |r1.ops|;
+        var jj := j - |r1.ops|;
+        if ii < jj {
+          assert r2.ops[ii].id.counter < r2.ops[jj].id.counter;
+        } else if jj < ii {
+          assert r2.ops[jj].id.counter < r2.ops[ii].id.counter;
+        }
+      } else if i < |r1.ops| && j >= |r1.ops| {
+        assert combined[i].id.replica == rep1 && combined[j].id.replica == rep2;
+      } else {
+        assert combined[i].id.replica == rep2 && combined[j].id.replica == rep1;
+      }
+    }
+  }
+}
+
+// ── 11b. Theorem 15: Exact DVV Membership & Complete Delta Sync ─────────────
+
+lemma LookupDvvPrefixExact(entries: seq<DvvEntry>, replica: int, idx: int)
+  requires 0 <= idx <= |entries|
+  requires forall a, b :: 0 <= a < b < |entries| ==> entries[a].replica < entries[b].replica
+  ensures (exists k :: idx <= k < |entries| && entries[k].replica == replica) ==>
+            exists k :: idx <= k < |entries| && entries[k].replica == replica &&
+              lookupDvvPrefixFrom(entries, replica, idx) == entries[k].prefix
+  ensures (forall k :: idx <= k < |entries| ==> entries[k].replica != replica) ==>
+            lookupDvvPrefixFrom(entries, replica, idx) == 0
+  ensures forall k :: idx <= k < |entries| && entries[k].replica == replica ==>
+            lookupDvvPrefixFrom(entries, replica, idx) == entries[k].prefix
+  decreases |entries| - idx
+{
+  if idx < |entries| {
+    if entries[idx].replica == replica {
+      forall k | idx <= k < |entries| && entries[k].replica == replica
+        ensures k == idx
+      {
+        if k > idx {
+          assert entries[idx].replica < entries[k].replica;
+        }
+      }
+    } else {
+      LookupDvvPrefixExact(entries, replica, idx + 1);
+    }
+  }
+}
+
+lemma FindIdInListEquiv(ids: seq<FugueId>, target: FugueId, idx: int)
+  requires 0 <= idx <= |ids|
+  ensures (findIdInListFrom(ids, target, idx) >= 0) <==>
+            (exists k :: idx <= k < |ids| && idEq(ids[k], target))
+  decreases |ids| - idx
+{
+  if idx < |ids| {
+    if idEq(ids[idx], target) {
+      assert idx <= idx < |ids| && idEq(ids[idx], target);
+    } else {
+      FindIdInListEquiv(ids, target, idx + 1);
+    }
+  }
+}
+
+/**
+ * Theorem 15a (Exact Dotted Version Vector Membership):
+ * `computeVerifiedSyncState(nodes)` summarizes ANY valid Fugue tree with zero false
+ * positives AND zero false negatives for both inserts and deletes.
+ */
+method {:isolate_assertions} DvvExactMembership(
+  nodes: seq<FugueNode>
+) returns (state: VerifiedSyncState)
+  requires isValidTree(nodes)
+  ensures forall op: FugueOp ::
+    (op.insert? && isValidNodeId(op.id)) ==>
+      (isOpKnownInDvv(state, op) <==> findNodeIndex(nodes, op.id) >= 1)
+  ensures forall op: FugueOp ::
+    (op.insert? && isValidNodeId(op.id)) ==>
+      (isOpKnownInDvv(state, op) <==> findNodeIndex(nodes, op.id) >= 0)
+  ensures forall op: FugueOp ::
+    (op.delete? && !isRootId(op.target)) ==>
+      (isOpKnownInDvv(state, op) <==>
+        (findNodeIndex(nodes, op.target) >= 0 && nodes[findNodeIndex(nodes, op.target)].deleted))
+{
+  state := computeVerifiedSyncState(nodes);
+  forall op: FugueOp
+    ensures (op.insert? && isValidNodeId(op.id)) ==>
+              (isOpKnownInDvv(state, op) <==> findNodeIndex(nodes, op.id) >= 1) &&
+              (isOpKnownInDvv(state, op) <==> findNodeIndex(nodes, op.id) >= 0)
+    ensures (op.delete? && !isRootId(op.target)) ==>
+              (isOpKnownInDvv(state, op) <==>
+                (findNodeIndex(nodes, op.target) >= 0 && nodes[findNodeIndex(nodes, op.target)].deleted))
+  {
+    match op {
+      case insert(id, parent, side, value) =>
+        if isValidNodeId(id) {
+          LookupDvvPrefixExact(state.entries, id.replica, 0);
+          FindIdInListEquiv(state.dots, id, 0);
+          var prefix := lookupDvvPrefixFrom(state.entries, id.replica, 0);
+          if isOpKnownInDvv(state, op) {
+            if id.counter > 0 && id.counter <= prefix {
+              assert exists k :: 0 <= k < |state.entries| && state.entries[k].replica == id.replica && prefix == state.entries[k].prefix;
+              var k :| 0 <= k < |state.entries| && state.entries[k].replica == id.replica && prefix == state.entries[k].prefix;
+              assert FugueId(state.entries[k].replica, id.counter) == id;
+              assert findNodeIndex(nodes, id) >= 1;
+            } else {
+              var k :| 0 <= k < |state.dots| && idEq(state.dots[k], id);
+              assert state.dots[k] == id;
+              assert findNodeIndex(nodes, id) >= 1;
+            }
+          }
+          if findNodeIndex(nodes, id) >= 0 {
+            var m := findNodeIndex(nodes, id);
+            assert idEq(nodes[m].id, id);
+            if m == 0 {
+              assert isRootId(nodes[0].id);
+              assert false;
+            }
+            assert 1 <= m < |nodes| && nodes[m].id == id;
+            if exists k :: 0 <= k < |state.entries| && state.entries[k].replica == id.replica && id.counter <= state.entries[k].prefix {
+              var k :| 0 <= k < |state.entries| && state.entries[k].replica == id.replica && id.counter <= state.entries[k].prefix;
+              assert prefix == state.entries[k].prefix;
+              assert id.counter <= prefix;
+            } else {
+              var k :| 0 <= k < |state.dots| && idEq(state.dots[k], id);
+              assert findIdInListFrom(state.dots, id, 0) >= 0;
+            }
+            assert isOpKnownInDvv(state, op);
+          }
+        }
+      case delete(target) =>
+        if !isRootId(target) {
+          FindIdInListEquiv(state.deleted, target, 0);
+          if isOpKnownInDvv(state, op) {
+            var k :| 0 <= k < |state.deleted| && idEq(state.deleted[k], target);
+            assert state.deleted[k] == target;
+            assert findNodeIndex(nodes, target) >= 1 && nodes[findNodeIndex(nodes, target)].deleted;
+          }
+          if findNodeIndex(nodes, target) >= 0 && nodes[findNodeIndex(nodes, target)].deleted {
+            var m := findNodeIndex(nodes, target);
+            assert idEq(nodes[m].id, target);
+            if m == 0 {
+              assert isRootId(nodes[0].id);
+              assert false;
+            }
+            assert 1 <= m < |nodes| && nodes[m].deleted;
+            var k :| 0 <= k < |state.deleted| && idEq(state.deleted[k], nodes[m].id);
+            assert idEq(state.deleted[k], target);
+            assert isOpKnownInDvv(state, op);
+          }
+        }
+    }
+  }
+}
+
+lemma FilterDeltaMembership(
+  opLog: seq<FugueOp>, remoteState: VerifiedSyncState, idx: int, op: FugueOp
+)
+  requires 0 <= idx <= |opLog|
+  ensures (op in filterDeltaFrom(opLog, remoteState, idx)) <==>
+            ((op in opLog[idx..]) && !isOpKnownInDvv(remoteState, op))
+  decreases |opLog| - idx
+{
+  if idx == |opLog| {
+    assert opLog[idx..] == [];
+  } else {
+    FilterDeltaMembership(opLog, remoteState, idx + 1, op);
+    assert opLog[idx..] == [opLog[idx]] + opLog[idx + 1..];
+  }
+}
+
+/**
+ * Theorem 15b (Delta Sync Soundness, Completeness & Causal Order Preservation):
+ * `exportDeltaVerified(opLog, computeVerifiedSyncState(remoteNodes))` exports an op
+ * from `opLog` IF AND ONLY IF that op is missing from `remoteNodes`, preserving exact
+ * causal log order.
+ */
+method {:isolate_assertions} ExportDeltaSoundAndComplete(
+  opLog: seq<FugueOp>, remoteNodes: seq<FugueNode>
+) returns (delta: seq<FugueOp>)
+  requires isValidTree(remoteNodes)
+  requires forall i :: 0 <= i < |opLog| ==>
+    (opLog[i].insert? ==> isValidNodeId(opLog[i].id)) &&
+    (opLog[i].delete? ==> !isRootId(opLog[i].target))
+  ensures forall op :: op in delta ==> op in opLog
+  ensures forall op :: op in opLog && op.insert? ==>
+    (op in delta <==> findNodeIndex(remoteNodes, op.id) < 0)
+  ensures forall op :: op in opLog && op.delete? ==>
+    (op in delta <==> (findNodeIndex(remoteNodes, op.target) < 0 ||
+                       !remoteNodes[findNodeIndex(remoteNodes, op.target)].deleted))
+{
+  var remoteState := DvvExactMembership(remoteNodes);
+  delta := exportDeltaVerified(opLog, remoteState);
+  assert opLog[0..] == opLog;
+  forall op
+    ensures op in delta <==> (op in opLog && !isOpKnownInDvv(remoteState, op))
+  {
+    FilterDeltaMembership(opLog, remoteState, 0, op);
+  }
+}
+
+// ── 11c. Theorem 16: Undo / Redo Exact Text Restoration & Multi-Delete Order ─
+
+/**
+ * Theorem 16a (Undo Single Insert Restores Exact Text):
+ * Inserting a fresh character at any `visPos` and immediately undoing it (deleting its ID)
+ * restores `renderText(nodes)` identically.
+ */
+lemma {:isolate_assertions} UndoSingleInsertRestoresText(
+  nodes: seq<FugueNode>, visPos: int, id: FugueId, value: string
+)
+  requires isValidTree(nodes) && isValidNodeId(id) && findNodeIndex(nodes, id) < 0
+  requires 0 <= visPos <= visibleCount(nodes)
+  ensures var plan := planInsert(nodes, visPos);
+          !(isRootId(plan.parent) && plan.side.left?) &&
+          var nodes1 := integrateInsert(nodes, id, plan.parent, plan.side, value);
+          isValidTree(nodes1) &&
+          findNodeIndex(nodes1, id) >= 0 &&
+          var nodes2 := integrateDelete(nodes1, id);
+          isValidTree(nodes2) &&
+          renderText(nodes2) == renderText(nodes)
+{
+  PlanInsertExactPlacement(nodes, visPos, id, value);
+  var plan := planInsert(nodes, visPos);
+  var pos := findInsertPos(nodes, id);
+  var nodes1 := integrateInsert(nodes, id, plan.parent, plan.side, value);
+  var vis := visibleOrder(nodes);
+  assert nodes1[pos].id == id;
+  FindNodeUnique(nodes1, pos, id);
+  assert nodeAtVisibleIndex(nodes1, visPos) == id;
+  RenderAfterDelete(nodes1, visPos);
+  var vis1 := visibleOrder(nodes1);
+  assert vis1 == ShiftSeq(vis[..visPos], pos) + [pos] + ShiftSeq(vis[visPos..], pos);
+  assert vis1[..visPos] == ShiftSeq(vis[..visPos], pos);
+  assert vis1[visPos + 1..] == ShiftSeq(vis[visPos..], pos);
+  RenderFromOrderShifted(nodes, id, plan.parent, plan.side, value, vis[..visPos], 0);
+  RenderFromOrderShifted(nodes, id, plan.parent, plan.side, value, vis[visPos..], 0);
+  assert vis == vis[..visPos] + vis[visPos..];
+  RenderFromOrderConcat(nodes, vis[..visPos], vis[visPos..], 0);
+}
+
+lemma SeqSplitAt<T>(s: seq<T>, k: int)
+  requires 0 <= k < |s|
+  ensures s == s[..k] + ([s[k]] + s[k + 1..])
+  ensures s[k..] == [s[k]] + s[k + 1..]
+{}
+
+/**
+ * Theorem 16b (Undo Single Delete Restores Exact Text):
+ * Anchoring to the left neighbor (`createAnchor(nodes, visIdx, AnchorBias.right)`),
+ * deleting the character at `visIdx`, resolving the anchor, and re-inserting its value
+ * with a fresh ID restores `renderText(nodes)` identically!
+ */
+lemma {:isolate_assertions} UndoSingleDeleteRestoresText(
+  nodes: seq<FugueNode>, visIdx: int, restoreId: FugueId
+)
+  requires isValidTree(nodes)
+  requires 0 <= visIdx < visibleCount(nodes)
+  requires isValidNodeId(nodeAtVisibleIndex(nodes, visIdx))
+  requires isValidNodeId(restoreId) && findNodeIndex(nodes, restoreId) < 0
+  ensures var vis := visibleOrder(nodes);
+          var targetId := nodeAtVisibleIndex(nodes, visIdx);
+          var val := nodes[vis[visIdx]].value;
+          var anchor := createAnchor(nodes, visIdx, AnchorBias.right);
+          findNodeIndex(nodes, targetId) >= 0 &&
+          var nodes1 := integrateDelete(nodes, targetId);
+          isValidTree(nodes1) &&
+          var restorePos := resolveAnchor(nodes1, anchor.id, anchor.bias);
+          restorePos == visIdx &&
+          0 <= restorePos <= visibleCount(nodes1) &&
+          findNodeIndex(nodes1, restoreId) < 0 &&
+          var plan := planInsert(nodes1, restorePos);
+          !(isRootId(plan.parent) && plan.side.left?) &&
+          var nodes2 := integrateInsert(nodes1, restoreId, plan.parent, plan.side, val);
+          isValidTree(nodes2) &&
+          renderText(nodes2) == renderText(nodes)
+{
+  var vis := visibleOrder(nodes);
+  var targetId := nodeAtVisibleIndex(nodes, visIdx);
+  var val := nodes[vis[visIdx]].value;
+  var anchor := createAnchor(nodes, visIdx, AnchorBias.right);
+  FindNodeUnique(nodes, vis[visIdx], targetId);
+  RenderAfterDelete(nodes, visIdx);
+  var nodes1 := integrateDelete(nodes, targetId);
+  var vis1 := visibleOrder(nodes1);
+  assert vis1 == vis[..visIdx] + vis[visIdx + 1..];
+  assert vis1[..visIdx] == vis[..visIdx] && vis1[visIdx..] == vis[visIdx + 1..];
+
+  // Key insight: left-neighbor "right" anchor is invariant across deleting `visIdx`!
+  assert anchor == createAnchor(nodes1, visIdx, AnchorBias.right) by {
+    if visIdx == 0 {
+      assert anchor == CursorAnchor(FugueId(0, 0), AnchorBias.right);
+    } else {
+      assert |vis1| >= visIdx >= 1;
+      assert vis1[visIdx - 1] == vis[visIdx - 1];
+      assert nodes1[vis1[visIdx - 1]].id == nodes[vis[visIdx - 1]].id;
+    }
+  }
+  CreateResolveAnchorRoundTrip(nodes1, visIdx, AnchorBias.right);
+  assert resolveAnchor(nodes1, anchor.id, anchor.bias) == visIdx;
+
+  // Fresh `restoreId` is also absent from `nodes1` (delete never changes IDs).
+  assert findNodeIndex(nodes1, restoreId) < 0 by {
+    if findNodeIndex(nodes1, restoreId) >= 0 {
+      var k := findNodeIndex(nodes1, restoreId);
+      assert idEq(nodes[k].id, restoreId);
+      FindNodeUnique(nodes, k, restoreId);
+    }
+  }
+
+  PlanInsertExactPlacement(nodes1, visIdx, restoreId, val);
+  RenderFromOrderSameValues(nodes, nodes1, vis[..visIdx], 0);
+  RenderFromOrderSameValues(nodes, nodes1, vis[visIdx + 1..], 0);
+  SeqSplitAt(vis, visIdx);
+  RenderFromOrderConcat(nodes, vis[..visIdx], [vis[visIdx]] + vis[visIdx + 1..], 0);
+  RenderFromOrderConcat(nodes, [vis[visIdx]], vis[visIdx + 1..], 0);
+  assert renderFromOrder(nodes, [vis[visIdx]], 0) == val;
+}
+
+lemma {:isolate_assertions} DeleteAndUndoPreservesLeftAnchor(
+  nodes: seq<FugueNode>, visIdx: int, restoreId: FugueId, otherFreshId: FugueId
+)
+  requires isValidTree(nodes)
+  requires 0 <= visIdx < visibleCount(nodes)
+  requires isValidNodeId(nodeAtVisibleIndex(nodes, visIdx))
+  requires isValidNodeId(restoreId) && findNodeIndex(nodes, restoreId) < 0
+  requires isValidNodeId(otherFreshId) && findNodeIndex(nodes, otherFreshId) < 0
+  requires !idEq(otherFreshId, restoreId)
+  ensures var vis := visibleOrder(nodes);
+          var targetId := nodeAtVisibleIndex(nodes, visIdx);
+          var val := nodes[vis[visIdx]].value;
+          var anchor := createAnchor(nodes, visIdx, AnchorBias.right);
+          findNodeIndex(nodes, targetId) >= 0 &&
+          var nodes1 := integrateDelete(nodes, targetId);
+          isValidTree(nodes1) &&
+          var restorePos := resolveAnchor(nodes1, anchor.id, anchor.bias);
+          restorePos == visIdx &&
+          0 <= restorePos <= visibleCount(nodes1) &&
+          findNodeIndex(nodes1, restoreId) < 0 &&
+          var plan := planInsert(nodes1, restorePos);
+          !(isRootId(plan.parent) && plan.side.left?) &&
+          var nodes2 := integrateInsert(nodes1, restoreId, plan.parent, plan.side, val);
+          isValidTree(nodes2) &&
+          visIdx <= visibleCount(nodes2) &&
+          renderText(nodes2) == renderText(nodes) &&
+          createAnchor(nodes2, visIdx, AnchorBias.right) == anchor &&
+          findNodeIndex(nodes2, otherFreshId) < 0 &&
+          renderFromOrder(nodes2, visibleOrder(nodes2)[..visIdx], 0) ==
+            renderFromOrder(nodes, vis[..visIdx], 0) &&
+          renderFromOrder(nodes2, visibleOrder(nodes2)[visIdx..], 0) ==
+            renderFromOrder(nodes, vis[visIdx..], 0)
+{
+  var vis := visibleOrder(nodes);
+  var targetId := nodeAtVisibleIndex(nodes, visIdx);
+  var val := nodes[vis[visIdx]].value;
+  var anchor := createAnchor(nodes, visIdx, AnchorBias.right);
+  UndoSingleDeleteRestoresText(nodes, visIdx, restoreId);
+  FindNodeUnique(nodes, vis[visIdx], targetId);
+  RenderAfterDelete(nodes, visIdx);
+  var nodes1 := integrateDelete(nodes, targetId);
+  var vis1 := visibleOrder(nodes1);
+  assert vis1 == vis[..visIdx] + vis[visIdx + 1..];
+  assert vis1[..visIdx] == vis[..visIdx] && vis1[visIdx..] == vis[visIdx + 1..];
+
+  var plan := planInsert(nodes1, visIdx);
+  var insPos := findInsertPos(nodes1, restoreId);
+  PlanInsertExactPlacement(nodes1, visIdx, restoreId, val);
+  var nodes2 := integrateInsert(nodes1, restoreId, plan.parent, plan.side, val);
+  var vis2 := visibleOrder(nodes2);
+  assert vis2 == ShiftSeq(vis1[..visIdx], insPos) + [insPos] + ShiftSeq(vis1[visIdx..], insPos);
+  assert vis2[..visIdx] == ShiftSeq(vis1[..visIdx], insPos);
+  assert vis2[visIdx..] == [insPos] + ShiftSeq(vis1[visIdx..], insPos);
+
+  assert createAnchor(nodes2, visIdx, AnchorBias.right) == anchor by {
+    if visIdx == 0 {
+      assert anchor == CursorAnchor(FugueId(0, 0), AnchorBias.right);
+    } else {
+      assert vis2[visIdx - 1] == ShiftIdx(vis1[visIdx - 1], insPos);
+      InsertIndexMap(nodes1, restoreId, plan.parent, plan.side, val, vis1[visIdx - 1]);
+      assert nodes2[vis2[visIdx - 1]].id == nodes1[vis1[visIdx - 1]].id;
+      assert vis1[visIdx - 1] == vis[visIdx - 1];
+    }
+  }
+
+  assert findNodeIndex(nodes1, otherFreshId) < 0 by {
+    if findNodeIndex(nodes1, otherFreshId) >= 0 {
+      var k := findNodeIndex(nodes1, otherFreshId);
+      FindNodeUnique(nodes, k, otherFreshId);
+    }
+  }
+  assert findNodeIndex(nodes2, otherFreshId) < 0 by {
+    if findNodeIndex(nodes2, otherFreshId) >= 0 {
+      var k := findNodeIndex(nodes2, otherFreshId);
+      InsertMembership(nodes1, restoreId, plan.parent, plan.side, val, nodes2[k]);
+      if nodes2[k] in nodes1 {
+        var m :| 0 <= m < |nodes1| && nodes1[m] == nodes2[k];
+        FindNodeUnique(nodes1, m, otherFreshId);
+      }
+    }
+  }
+
+  RenderFromOrderShifted(nodes1, restoreId, plan.parent, plan.side, val, vis1[..visIdx], 0);
+  RenderFromOrderSameValues(nodes, nodes1, vis[..visIdx], 0);
+  RenderFromOrderConcat(nodes2, [insPos], ShiftSeq(vis1[visIdx..], insPos), 0);
+  RenderFromOrderShifted(nodes1, restoreId, plan.parent, plan.side, val, vis1[visIdx..], 0);
+  RenderFromOrderSameValues(nodes, nodes1, vis[visIdx + 1..], 0);
+  assert renderFromOrder(nodes2, [insPos], 0) == val;
+  SeqSplitAt(vis, visIdx);
+  RenderFromOrderConcat(nodes, [vis[visIdx]], vis[visIdx + 1..], 0);
+  assert renderFromOrder(nodes, [vis[visIdx]], 0) == val;
+}
+
+/**
+ * Theorem 16c (Multi-Step Consecutive Delete + Double Undo Preserves Exact Order):
+ * Deleting two consecutive characters at `visIdx` (e.g., pressing Delete twice on
+ * `"hi there"` -> `"i there"` -> `" there"`), then undoing both in LIFO order using
+ * left-neighbor `"right"` anchors restores `"i there"` after Undo #1 and `"hi there"`
+ * (NEVER `"ih there"`) after Undo #2!
+ */
+lemma {:isolate_assertions} UndoTwoConsecutiveDeletesRestoresExactOrder(
+  nodes: seq<FugueNode>, visIdx: int, restoreId2: FugueId, restoreId1: FugueId
+)
+  requires isValidTree(nodes)
+  requires 0 <= visIdx && visIdx + 1 < visibleCount(nodes)
+  requires isValidNodeId(nodeAtVisibleIndex(nodes, visIdx))
+  requires isValidNodeId(nodeAtVisibleIndex(nodes, visIdx + 1))
+  requires isValidNodeId(restoreId2) && findNodeIndex(nodes, restoreId2) < 0
+  requires isValidNodeId(restoreId1) && findNodeIndex(nodes, restoreId1) < 0
+  requires !idEq(restoreId1, restoreId2)
+  ensures var vis := visibleOrder(nodes);
+          var id1 := nodeAtVisibleIndex(nodes, visIdx);
+          var id2 := nodeAtVisibleIndex(nodes, visIdx + 1);
+          var v1 := nodes[vis[visIdx]].value;
+          var v2 := nodes[vis[visIdx + 1]].value;
+          var anchor1 := createAnchor(nodes, visIdx, AnchorBias.right);
+          findNodeIndex(nodes, id1) >= 0 &&
+          var nodes1 := integrateDelete(nodes, id1);
+          isValidTree(nodes1) &&
+          visIdx < visibleCount(nodes1) &&
+          var anchor2 := createAnchor(nodes1, visIdx, AnchorBias.right);
+          findNodeIndex(nodes1, id2) >= 0 &&
+          var nodes2 := integrateDelete(nodes1, id2);
+          isValidTree(nodes2) &&
+          var pos2 := resolveAnchor(nodes2, anchor2.id, anchor2.bias);
+          pos2 == visIdx &&
+          findNodeIndex(nodes2, restoreId2) < 0 &&
+          var plan2 := planInsert(nodes2, pos2);
+          !(isRootId(plan2.parent) && plan2.side.left?) &&
+          var nodes3 := integrateInsert(nodes2, restoreId2, plan2.parent, plan2.side, v2);
+          isValidTree(nodes3) &&
+          renderText(nodes3) == renderText(nodes1) &&
+          var pos1 := resolveAnchor(nodes3, anchor1.id, anchor1.bias);
+          pos1 == visIdx &&
+          findNodeIndex(nodes3, restoreId1) < 0 &&
+          var plan1 := planInsert(nodes3, pos1);
+          !(isRootId(plan1.parent) && plan1.side.left?) &&
+          var nodes4 := integrateInsert(nodes3, restoreId1, plan1.parent, plan1.side, v1);
+          isValidTree(nodes4) &&
+          renderText(nodes4) == renderText(nodes)
+{
+  var vis := visibleOrder(nodes);
+  var id1 := nodeAtVisibleIndex(nodes, visIdx);
+  var id2 := nodeAtVisibleIndex(nodes, visIdx + 1);
+  var v1 := nodes[vis[visIdx]].value;
+  var v2 := nodes[vis[visIdx + 1]].value;
+  var anchor1 := createAnchor(nodes, visIdx, AnchorBias.right);
+
+  // Step 1: Delete `id1` at `visIdx`
+  FindNodeUnique(nodes, vis[visIdx], id1);
+  RenderAfterDelete(nodes, visIdx);
+  var nodes1 := integrateDelete(nodes, id1);
+  var vis1 := visibleOrder(nodes1);
+  assert vis1 == vis[..visIdx] + vis[visIdx + 1..];
+  assert vis1[..visIdx] == vis[..visIdx] && vis1[visIdx..] == vis[visIdx + 1..];
+  assert vis1[visIdx] == vis[visIdx + 1];
+  assert nodes1[vis1[visIdx]].id == id2 && nodes1[vis1[visIdx]].value == v2;
+  assert nodeAtVisibleIndex(nodes1, visIdx) == id2;
+
+  var anchor2 := createAnchor(nodes1, visIdx, AnchorBias.right);
+  assert anchor1 == anchor2 by {
+    if visIdx == 0 {
+      assert anchor1 == CursorAnchor(FugueId(0, 0), AnchorBias.right);
+    } else {
+      assert vis1[visIdx - 1] == vis[visIdx - 1];
+      assert nodes1[vis1[visIdx - 1]].id == nodes[vis[visIdx - 1]].id;
+    }
+  }
+  assert findNodeIndex(nodes1, restoreId2) < 0 by {
+    if findNodeIndex(nodes1, restoreId2) >= 0 {
+      FindNodeUnique(nodes, findNodeIndex(nodes1, restoreId2), restoreId2);
+    }
+  }
+  assert findNodeIndex(nodes1, restoreId1) < 0 by {
+    if findNodeIndex(nodes1, restoreId1) >= 0 {
+      FindNodeUnique(nodes, findNodeIndex(nodes1, restoreId1), restoreId1);
+    }
+  }
+
+  // Step 2 & 3: Delete `id2` and Undo #1 -> `nodes3` preserves `anchor1` and prefix/suffix renders!
+  DeleteAndUndoPreservesLeftAnchor(nodes1, visIdx, restoreId2, restoreId1);
+  var nodes2 := integrateDelete(nodes1, id2);
+  var pos2 := resolveAnchor(nodes2, anchor2.id, anchor2.bias);
+  var plan2 := planInsert(nodes2, pos2);
+  var nodes3 := integrateInsert(nodes2, restoreId2, plan2.parent, plan2.side, v2);
+
+  // Step 4: `anchor1` STILL resolves to `visIdx` (strictly BEFORE restored `v2`!)
+  assert createAnchor(nodes3, visIdx, AnchorBias.right) == anchor1;
+  CreateResolveAnchorRoundTrip(nodes3, visIdx, AnchorBias.right);
+  PlanInsertExactPlacement(nodes3, visIdx, restoreId1, v1);
+
+  RenderFromOrderSameValues(nodes, nodes1, vis[..visIdx], 0);
+  RenderFromOrderSameValues(nodes, nodes1, vis[visIdx + 1..], 0);
+  SeqSplitAt(vis, visIdx);
+  RenderFromOrderConcat(nodes, vis[..visIdx], [vis[visIdx]] + vis[visIdx + 1..], 0);
+  RenderFromOrderConcat(nodes, [vis[visIdx]], vis[visIdx + 1..], 0);
+  assert renderFromOrder(nodes, [vis[visIdx]], 0) == v1;
 }

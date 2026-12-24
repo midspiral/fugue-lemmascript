@@ -31,6 +31,12 @@ datatype InsertPlan = InsertPlan(parent: FugueId, side: Side)
 
 datatype ChildIndex = ChildIndex(lefts: seq<seq<int>>, rights: seq<seq<int>>)
 
+datatype BatchApplyResult = BatchApplyResult(ok: bool, nodes: seq<FugueNode>)
+
+datatype DvvEntry = DvvEntry(replica: int, prefix: int)
+
+datatype VerifiedSyncState = VerifiedSyncState(entries: seq<DvvEntry>, dots: seq<FugueId>, deleted: seq<FugueId>)
+
 function isRootId(id: FugueId): bool
 {
   ((id.replica == 0) && (id.counter == 0))
@@ -415,6 +421,71 @@ function integrateInsert(nodes: seq<FugueNode>, id: FugueId, parent: FugueId, si
     ((nodes[0..pos] + [newNode]) + nodes[pos..])
 }
 
+lemma {:isolate_assertions} InsertParentsExist(
+  nodes: seq<FugueNode>, res: seq<FugueNode>, pos: int, newNode: FugueNode, parent: FugueId
+)
+  requires isValidTree(nodes)
+  requires 1 <= pos <= |nodes|
+  requires findNodeIndex(nodes, parent) >= 0
+  requires newNode.parent == parent
+  requires res == (nodes[0..pos] + [newNode]) + nodes[pos..]
+  requires strictlySortedById(res)
+  ensures parentsExist(res)
+{
+  forall k: int | 1 <= k < |res|
+    ensures findNodeIndex(res, res[k].parent) >= 0
+  {
+    if k == pos {
+      var p := findNodeIndex(nodes, parent);
+      var pm := if p < pos then p else p + 1;
+      assert res[pm] == nodes[p];
+      assert idEq(res[pm].id, parent);
+    } else {
+      var oldK := if k < pos then k else k - 1;
+      assert res[k] == nodes[oldK];
+      var p := findNodeIndex(nodes, nodes[oldK].parent);
+      var pm := if p < pos then p else p + 1;
+      assert res[pm] == nodes[p];
+      assert idEq(res[pm].id, res[k].parent);
+    }
+  }
+}
+
+lemma {:isolate_assertions} InsertAllReachRoot(
+  nodes: seq<FugueNode>, res: seq<FugueNode>, pos: int, newNode: FugueNode, parent: FugueId
+)
+  requires isValidTree(nodes)
+  requires 1 <= pos <= |nodes|
+  requires findNodeIndex(nodes, parent) >= 0
+  requires newNode.parent == parent
+  requires res == (nodes[0..pos] + [newNode]) + nodes[pos..]
+  requires strictlySortedById(res)
+  requires parentsExist(res)
+  ensures allReachRootFrom(res, 0)
+{
+  allReachRootFrom_ensures(nodes, 0);
+  forall k: int | 0 <= k < |res|
+    ensures reachesRoot(res, k, |res|)
+  {
+    if k == pos {
+      var p := findNodeIndex(nodes, parent);
+      var pm := if p < pos then p else p + 1;
+      assert res[pm] == nodes[p];
+      assert idEq(res[pm].id, parent);
+      assert findNodeIndex(res, res[pos].parent) == pm;
+      ValidTreeReachesRoot(nodes, p);
+      InsertPreservesReachesRoot(nodes, res, pos, newNode, p, |nodes|);
+      assert reachesRoot(res, pm, |nodes|);
+    } else {
+      var oldK := if k < pos then k else k - 1;
+      ValidTreeReachesRoot(nodes, oldK);
+      InsertPreservesReachesRoot(nodes, res, pos, newNode, oldK, |nodes|);
+      ReachesRootMono(res, k, |nodes|, |res|);
+    }
+  }
+  allReachRootFrom_ensures(res, 0);
+}
+
 lemma integrateInsert_ensures(nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string)
   requires isValidTree(nodes)
   requires isValidNodeId(id)
@@ -436,6 +507,7 @@ lemma integrateInsert_ensures(nodes: seq<FugueNode>, id: FugueId, parent: FugueI
   assert pos >= 1;
   assert res[0] == nodes[0];
   assert strictlySortedById(res);
+  assert {:split_here} true;
   forall k: int | 1 <= k < |res|
     ensures !(isRootId(res[k].parent) && res[k].side.left?)
   {
@@ -449,40 +521,10 @@ lemma integrateInsert_ensures(nodes: seq<FugueNode>, id: FugueId, parent: FugueI
   assert noLeftRootChildrenFrom(res, 0);
   assert idEq(res[pos].id, id);
   assert findNodeIndex(res, id) == pos;
-  forall k: int | 1 <= k < |res|
-    ensures findNodeIndex(res, res[k].parent) >= 0
-  {
-    if k == pos {
-      var p := findNodeIndex(nodes, parent);
-      var pm := if p < pos then p else p + 1;
-      assert idEq(res[pm].id, parent);
-    } else {
-      var oldK := if k < pos then k else k - 1;
-      var p := findNodeIndex(nodes, nodes[oldK].parent);
-      var pm := if p < pos then p else p + 1;
-      assert idEq(res[pm].id, res[k].parent);
-    }
-  }
-  assert parentsExist(res);
-  allReachRootFrom_ensures(nodes, 0);
-  forall k: int | 0 <= k < |res|
-    ensures reachesRoot(res, k, |res|)
-  {
-    if k == pos {
-      var p := findNodeIndex(nodes, parent);
-      var pm := if p < pos then p else p + 1;
-      assert findNodeIndex(res, res[pos].parent) == pm;
-      ValidTreeReachesRoot(nodes, p);
-      InsertPreservesReachesRoot(nodes, res, pos, newNode, p, |nodes|);
-      assert reachesRoot(res, pm, |nodes|);
-    } else {
-      var oldK := if k < pos then k else k - 1;
-      ValidTreeReachesRoot(nodes, oldK);
-      InsertPreservesReachesRoot(nodes, res, pos, newNode, oldK, |nodes|);
-      ReachesRootMono(res, k, |nodes|, |res|);
-    }
-  }
-  allReachRootFrom_ensures(res, 0);
+  assert {:split_here} true;
+  InsertParentsExist(nodes, res, pos, newNode, parent);
+  assert {:split_here} true;
+  InsertAllReachRoot(nodes, res, pos, newNode, parent);
 }
 
 function integrateDelete(nodes: seq<FugueNode>, target: FugueId): seq<FugueNode>
@@ -499,21 +541,16 @@ function integrateDelete(nodes: seq<FugueNode>, target: FugueId): seq<FugueNode>
     ((nodes[0..idx] + [updated]) + nodes[(idx + 1)..])
 }
 
-lemma integrateDelete_ensures(nodes: seq<FugueNode>, target: FugueId)
+lemma {:isolate_assertions} DeletePreservesTreeProps(
+  nodes: seq<FugueNode>, res: seq<FugueNode>, idx: int
+)
   requires isValidTree(nodes)
-  requires isValidNodeId(target)
-  requires (findNodeIndex(nodes, target) >= 0)
-  ensures isValidTree(integrateDelete(nodes, target))
-  ensures (|integrateDelete(nodes, target)| == |nodes|)
-  ensures integrateDelete(nodes, target)[findNodeIndex(nodes, target)].deleted
+  requires 1 <= idx < |nodes|
+  requires res == (nodes[0..idx] + [FugueNode(nodes[idx].id, nodes[idx].parent, nodes[idx].side, nodes[idx].value, true)]) + nodes[(idx + 1)..]
+  ensures isValidTree(res)
+  ensures |res| == |nodes|
+  ensures res[idx].deleted
 {
-  var res := integrateDelete(nodes, target);
-  var idx := findNodeIndex(nodes, target);
-  if nodes[idx].deleted {
-    return;
-  }
-  assert idx >= 1;
-  assert res == (nodes[0..idx] + [FugueNode(nodes[idx].id, nodes[idx].parent, nodes[idx].side, nodes[idx].value, true)]) + nodes[(idx + 1)..];
   forall i | 0 <= i < |nodes|
     ensures res[i].id == nodes[i].id && res[i].parent == nodes[i].parent && res[i].side == nodes[i].side
   {
@@ -549,6 +586,23 @@ lemma integrateDelete_ensures(nodes: seq<FugueNode>, target: FugueId)
     DeletePreservesReachesRoot(nodes, res, k, |nodes|);
   }
   allReachRootFrom_ensures(res, 0);
+}
+
+lemma integrateDelete_ensures(nodes: seq<FugueNode>, target: FugueId)
+  requires isValidTree(nodes)
+  requires isValidNodeId(target)
+  requires (findNodeIndex(nodes, target) >= 0)
+  ensures isValidTree(integrateDelete(nodes, target))
+  ensures (|integrateDelete(nodes, target)| == |nodes|)
+  ensures integrateDelete(nodes, target)[findNodeIndex(nodes, target)].deleted
+{
+  var res := integrateDelete(nodes, target);
+  var idx := findNodeIndex(nodes, target);
+  if nodes[idx].deleted {
+    return;
+  }
+  assert idx >= 1;
+  DeletePreservesTreeProps(nodes, res, idx);
 }
 
 function applyOp(nodes: seq<FugueNode>, op: FugueOp): seq<FugueNode>
@@ -852,6 +906,80 @@ function remapId(id: FugueId, oldIds: seq<FugueId>, newIds: seq<FugueId>): (res:
     newIds[k]
   else
     id
+}
+
+function canApplyBatchFrom(nodes: seq<FugueNode>, ops: seq<FugueOp>, idx: int): bool
+  requires isValidTree(nodes)
+  requires (0 <= idx)
+  requires (idx <= |ops|)
+  decreases (|ops| - idx)
+{
+  if (idx < |ops|) then
+    if !(canApplyOp(nodes, ops[idx])) then
+      false
+    else
+      applyOp_ensures(nodes, ops[idx]);
+      var next := applyOp(nodes, ops[idx]);
+      canApplyBatchFrom(next, ops, (idx + 1))
+  else
+    true
+}
+
+function applyOpBatchFrom(nodes: seq<FugueNode>, ops: seq<FugueOp>, idx: int): (res: seq<FugueNode>)
+  requires isValidTree(nodes)
+  requires (0 <= idx)
+  requires (idx <= |ops|)
+  requires canApplyBatchFrom(nodes, ops, idx)
+  ensures isValidTree(res)
+  decreases (|ops| - idx)
+{
+  if (idx == |ops|) then
+    nodes
+  else
+    applyOp_ensures(nodes, ops[idx]);
+    var next := applyOp(nodes, ops[idx]);
+    applyOpBatchFrom(next, ops, (idx + 1))
+}
+
+function lookupDvvPrefixFrom(entries: seq<DvvEntry>, replica: int, idx: int): int
+  requires (0 <= idx)
+  requires (idx <= |entries|)
+  decreases (|entries| - idx)
+{
+  if (idx == |entries|) then
+    0
+  else
+    if (entries[idx].replica == replica) then
+      entries[idx].prefix
+    else
+      lookupDvvPrefixFrom(entries, replica, (idx + 1))
+}
+
+function isOpKnownInDvv(state: VerifiedSyncState, op: FugueOp): bool
+{
+  match op {
+    case insert(i_op_id, i_op_parent, i_op_side, i_op_value) =>
+      var prefix := lookupDvvPrefixFrom(state.entries, i_op_id.replica, 0);
+      (((i_op_id.counter > 0) && (i_op_id.counter <= prefix)) || (findIdInListFrom(state.dots, i_op_id, 0) >= 0))
+    case delete(i_op_target) =>
+      (findIdInListFrom(state.deleted, i_op_target, 0) >= 0)
+  }
+}
+
+function filterDeltaFrom(opLog: seq<FugueOp>, remoteState: VerifiedSyncState, idx: int): (res: seq<FugueOp>)
+  requires (0 <= idx)
+  requires (idx <= |opLog|)
+  ensures forall k: int :: ((0 <= k) ==> (k < |res|) ==> !(isOpKnownInDvv(remoteState, res[k])))
+  decreases (|opLog| - idx)
+{
+  if (idx == |opLog|) then
+    []
+  else
+    var rest := filterDeltaFrom(opLog, remoteState, (idx + 1));
+    if !(isOpKnownInDvv(remoteState, opLog[idx])) then
+      ([opLog[idx]] + rest)
+    else
+      rest
 }
 
 method binaryFindNode(nodes: seq<FugueNode>, target: FugueId) returns (res: int)
@@ -1335,13 +1463,13 @@ lemma EvalStackPop(nodes: seq<FugueNode>, s: seq<int>)
   reveal StackWeight();
 }
 
-lemma PushChildStep(nodes: seq<FugueNode>, frame: int, cs: seq<int>, k: int, ff: nat, prev: seq<int>, base: seq<int>)
+lemma {:isolate_assertions} PushChildStep(nodes: seq<FugueNode>, frame: int, cs: seq<int>, k: int, ff: nat, prev: seq<int>, base: seq<int>)
   requires isValidTree(nodes) && 0 <= frame < |nodes| && ff == FrameFuel(nodes, frame)
   requires |cs| <= |nodes| && 0 <= k < |cs|
   requires forall m :: 0 <= m < |cs| ==> 1 <= cs[m] < |nodes| && idEq(nodes[cs[m]].parent, nodes[frame].id)
   requires forall m :: 0 <= m < |prev| ==> ValidFrame(nodes, prev[m])
   requires forall m :: 0 <= m < |base| ==> ValidFrame(nodes, base[m])
-  requires ff >= 2
+  requires ff >= 1
   requires EvalStack(nodes, prev) == traverseChildren(nodes, cs, k + 1, ff - 1) + EvalStack(nodes, base)
   requires StackWeight(nodes, prev) == 2 * |traverseChildren(nodes, cs, k + 1, ff - 1)| + StackWeight(nodes, base)
   ensures ValidFrame(nodes, cs[k])
@@ -1354,6 +1482,23 @@ lemma PushChildStep(nodes: seq<FugueNode>, frame: int, cs: seq<int>, k: int, ff:
   TraverseChildrenStep(nodes, cs, k, ff - 1);
   var h, t, b := EvalFrame(nodes, cs[k]), traverseChildren(nodes, cs, k + 1, ff - 1), EvalStack(nodes, base);
   assert h + (t + b) == (h + t) + b;
+}
+
+lemma {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0, 0} {:fuel strictlySortedFrom, 0, 0} {:fuel traverseTree, 0, 0} EmitFrameStep(
+  nodes: seq<FugueNode>, frame: int, out: seq<int>, restStack: seq<int>, oldStack: seq<int>, oldWeight: nat
+)
+  requires isValidTree(nodes) && ValidFrame(nodes, frame) && frame < 0
+  requires forall m :: 0 <= m < |oldStack| ==> ValidFrame(nodes, oldStack[m])
+  requires forall m :: 0 <= m < |restStack| ==> ValidFrame(nodes, restStack[m])
+  requires EvalStack(nodes, oldStack) == EvalFrame(nodes, frame) + EvalStack(nodes, restStack)
+  requires oldWeight == FrameWeight(nodes, frame) + StackWeight(nodes, restStack)
+  requires out + EvalStack(nodes, oldStack) == traverseTree(nodes)
+  ensures (out + [(-frame) - 1]) + EvalStack(nodes, restStack) == traverseTree(nodes)
+  ensures StackWeight(nodes, restStack) == oldWeight - 1
+{
+  EvalFrameEmit(nodes, frame);
+  assert (out + [(-frame) - 1]) + EvalStack(nodes, restStack) ==
+         out + ([(-frame) - 1] + EvalStack(nodes, restStack));
 }
 
 lemma ExpandJoinStep(
@@ -1385,6 +1530,54 @@ lemma ExpandJoinStep(
   assert lSeq + ([frame] + (rSeq + tail)) == ((lSeq + [frame]) + rSeq) + tail;
 }
 
+lemma PushEmitMid(nodes: seq<FugueNode>, frame: int, afterR: seq<int>, afterMid: seq<int>)
+  requires isValidTree(nodes) && 0 <= frame < |nodes|
+  requires forall m :: 0 <= m < |afterR| ==> ValidFrame(nodes, afterR[m])
+  requires afterMid == afterR + [-(frame + 1)]
+  ensures ValidFrame(nodes, -(frame + 1))
+  ensures forall m :: 0 <= m < |afterMid| ==> ValidFrame(nodes, afterMid[m])
+  ensures EvalStack(nodes, afterMid) == [frame] + EvalStack(nodes, afterR)
+  ensures StackWeight(nodes, afterMid) == 1 + StackWeight(nodes, afterR)
+{
+  EvalFrameEmit(nodes, -(frame + 1));
+  EvalStackPush(nodes, afterR, -(frame + 1));
+}
+
+lemma PrepareSideChildrenLoop(nodes: seq<FugueNode>, frame: int, cs: seq<int>, side: Side, ff: nat)
+  requires isValidTree(nodes) && 0 <= frame < |nodes| && ff == FrameFuel(nodes, frame) && ff >= 1
+  requires cs == collectSideChildren(nodes, nodes[frame].id, side)
+  ensures |cs| <= |nodes|
+  ensures forall m :: 0 <= m < |cs| ==> 1 <= cs[m] < |nodes| && idEq(nodes[cs[m]].parent, nodes[frame].id)
+  ensures traverseChildren(nodes, cs, |cs|, ff - 1) == []
+{}
+
+lemma {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0, 0} {:fuel strictlySortedFrom, 0, 0} LeftmostDescendantStep(nodes: seq<FugueNode>, cur: int, fuel: nat, lefts: seq<int>)
+  requires isValidTree(nodes) && 0 <= cur < |nodes| && fuel > 0
+  requires lefts == collectSideChildren(nodes, nodes[cur].id, Side.left) && |lefts| > 0
+  ensures 0 <= lefts[0] < |nodes|
+  ensures leftmostDescendant(nodes, cur, fuel) == leftmostDescendant(nodes, lefts[0], fuel - 1)
+{}
+
+lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0, 0} {:fuel strictlySortedFrom, 0, 0} LeftmostDescendantDone(
+  nodes: seq<FugueNode>, index: ChildIndex, vis: seq<int>, visIdx: int, leftIdx: int, rights0: int, cur: int, fuel: nat
+)
+  requires isValidTree(nodes)
+  requires |index.lefts| == |nodes| && |index.rights| == |nodes|
+  requires forall p: int :: 0 <= p < |nodes| ==> index.lefts[p] == collectSideChildren(nodes, nodes[p].id, Side.left)
+  requires forall p: int :: 0 <= p < |nodes| ==> index.rights[p] == collectSideChildren(nodes, nodes[p].id, Side.right)
+  requires vis == visibleOrder(nodes) && 0 <= visIdx <= |vis|
+  requires leftIdx == (if visIdx == 0 then 0 else vis[visIdx - 1])
+  requires |index.rights[leftIdx]| > 0 && index.rights[leftIdx][0] == rights0
+  requires 0 <= rights0 < |nodes| && 0 <= cur < |nodes|
+  requires fuel == 0 || |index.lefts[cur]| == 0
+  requires leftmostDescendant(nodes, cur, fuel) == leftmostDescendant(nodes, rights0, |nodes|)
+  ensures InsertPlan(nodes[cur].id, Side.left) == planInsert(nodes, visIdx)
+{
+  assert index.rights[leftIdx] == collectSideChildren(nodes, nodes[leftIdx].id, Side.right);
+  assert index.lefts[cur] == collectSideChildren(nodes, nodes[cur].id, Side.left);
+  assert leftmostDescendant(nodes, cur, fuel) == cur;
+}
+
 method traverseTreeWithIndex(nodes: seq<FugueNode>, index: ChildIndex) returns (res: seq<int>)
   requires isValidTree(nodes)
   requires (|index.lefts| == |nodes|)
@@ -1413,18 +1606,15 @@ method traverseTreeWithIndex(nodes: seq<FugueNode>, index: ChildIndex) returns (
     ghost var restStack := stack;
     assert restStack == oldStack[..|oldStack| - 1];
     if (frame < 0) {
-      EvalFrameEmit(nodes, frame);
+      EmitFrameStep(nodes, frame, out, stack, oldStack, oldWeight);
       out := (out + [((-(frame)) - 1)]);
-      assert out + EvalStack(nodes, stack) == traverseTree(nodes);
-      assert StackWeight(nodes, stack) == oldWeight - 1;
     } else {
+      assert {:split_here} true;
       EvalFrameExpand(nodes, frame);
       ghost var ff := FrameFuel(nodes, frame);
       var r := index.rights[frame];
       var j := |r|;
-      assert r == collectSideChildren(nodes, nodes[frame].id, Side.right);
-      assert forall m :: 0 <= m < |r| ==> 1 <= r[m] < |nodes| && idEq(nodes[r[m]].parent, nodes[frame].id);
-      assert traverseChildren(nodes, r, |r|, ff - 1) == [];
+      PrepareSideChildrenLoop(nodes, frame, r, Side.right, ff);
       assert {:split_here} true;
       while (j > 0)
         invariant (0 <= j)
@@ -1435,25 +1625,17 @@ method traverseTreeWithIndex(nodes: seq<FugueNode>, index: ChildIndex) returns (
         decreases j
       {
         j := (j - 1);
-        EvalFrameChildNode(nodes, frame, r[j]);
         PushChildStep(nodes, frame, r, j, ff, stack, restStack);
         stack := (stack + [r[j]]);
       }
       assert {:split_here} true;
       ghost var afterR := stack;
-      ghost var rSeq := traverseChildren(nodes, r, 0, ff - 1);
-      EvalFrameEmit(nodes, -(frame + 1));
-      EvalStackPush(nodes, afterR, -(frame + 1));
       stack := (stack + [(-((frame + 1)))]);
       ghost var afterMid := stack;
-      assert EvalStack(nodes, afterMid) == [frame] + EvalStack(nodes, afterR);
-      assert StackWeight(nodes, afterMid) == 1 + StackWeight(nodes, afterR);
-      assert {:split_here} true;
+      PushEmitMid(nodes, frame, afterR, afterMid);
       var l := index.lefts[frame];
       var k := |l|;
-      assert l == collectSideChildren(nodes, nodes[frame].id, Side.left);
-      assert forall m :: 0 <= m < |l| ==> 1 <= l[m] < |nodes| && idEq(nodes[l[m]].parent, nodes[frame].id);
-      assert traverseChildren(nodes, l, |l|, ff - 1) == [];
+      PrepareSideChildrenLoop(nodes, frame, l, Side.left, ff);
       assert {:split_here} true;
       while (k > 0)
         invariant (0 <= k)
@@ -1464,15 +1646,11 @@ method traverseTreeWithIndex(nodes: seq<FugueNode>, index: ChildIndex) returns (
         decreases k
       {
         k := (k - 1);
-        EvalFrameChildNode(nodes, frame, l[k]);
         PushChildStep(nodes, frame, l, k, ff, stack, afterMid);
         stack := (stack + [l[k]]);
       }
       assert {:split_here} true;
       ExpandJoinStep(nodes, frame, ff, l, r, stack, afterMid, afterR, restStack, oldWeight);
-      assert {:split_here} true;
-      assert EvalStack(nodes, stack) == EvalStack(nodes, oldStack);
-      assert StackWeight(nodes, stack) < oldWeight;
     }
   }
   EvalStackEmpty(nodes);
@@ -1579,16 +1757,445 @@ method planInsertFast(nodes: seq<FugueNode>, index: ChildIndex, vis: seq<int>, v
   }
   var cur := rights[0];
   var fuel := |nodes|;
+  ghost var target := leftmostDescendant(nodes, rights[0], |nodes|);
+  assert 0 <= cur < |nodes|;
+  assert {:split_here} true;
   while ((fuel > 0) && (|index.lefts[cur]| > 0))
     invariant (0 <= cur)
     invariant (cur < |nodes|)
     invariant (0 <= fuel)
     invariant (fuel <= |nodes|)
     invariant (leftmostDescendant(nodes, cur, fuel) == leftmostDescendant(nodes, rights[0], |nodes|))
+    invariant leftmostDescendant(nodes, cur, fuel) == target
     decreases fuel
   {
+    ghost var nextCur := index.lefts[cur][0];
+    ghost var nextFuel := fuel - 1;
+    assert index.lefts[cur] == collectSideChildren(nodes, nodes[cur].id, Side.left);
+    LeftmostDescendantStep(nodes, cur, fuel, index.lefts[cur]);
+    assert leftmostDescendant(nodes, nextCur, nextFuel) == target;
     cur := index.lefts[cur][0];
     fuel := (fuel - 1);
+    assert cur == nextCur && fuel == nextFuel;
   }
+  assert {:split_here} true;
+  LeftmostDescendantDone(nodes, index, vis, visIdx, leftIdx, rights[0], cur, fuel);
+  assert {:split_here} true;
   return InsertPlan(nodes[cur].id, Side.left);
+}
+
+method applyOpBatchChecked(nodes: seq<FugueNode>, ops: seq<FugueOp>) returns (res: BatchApplyResult)
+  requires isValidTree(nodes)
+  ensures isValidTree(res.nodes)
+  ensures (res.ok == canApplyBatchFrom(nodes, ops, 0))
+  ensures (res.ok ==> (res.nodes == applyOpBatchFrom(nodes, ops, 0)))
+  ensures (!(res.ok) ==> (res.nodes == nodes))
+{
+  var cur := nodes;
+  var i := 0;
+  while (i < |ops|)
+    invariant (0 <= i)
+    invariant (i <= |ops|)
+    invariant isValidTree(cur)
+    invariant (canApplyBatchFrom(nodes, ops, 0) == canApplyBatchFrom(cur, ops, i))
+    invariant (canApplyBatchFrom(cur, ops, i) ==> (applyOpBatchFrom(nodes, ops, 0) == applyOpBatchFrom(cur, ops, i)))
+    decreases (|ops| - i)
+  {
+    var i_t23 := canApplyOpFast(cur, ops[i]);
+    if !(i_t23) {
+      return BatchApplyResult(false, nodes);
+    }
+    applyOp_ensures(cur, ops[i]);
+    cur := applyOpFast(cur, ops[i]);
+    i := (i + 1);
+  }
+  return BatchApplyResult(true, cur);
+}
+
+method lookupDvvPrefix(entries: seq<DvvEntry>, replica: int) returns (res: int)
+  ensures (res == lookupDvvPrefixFrom(entries, replica, 0))
+{
+  var i := 0;
+  while (i < |entries|)
+    invariant (0 <= i)
+    invariant (i <= |entries|)
+    invariant (lookupDvvPrefixFrom(entries, replica, i) == lookupDvvPrefixFrom(entries, replica, 0))
+    decreases (|entries| - i)
+  {
+    if (entries[i].replica == replica) {
+      return entries[i].prefix;
+    }
+    i := (i + 1);
+  }
+  return 0;
+}
+
+method isOpKnownInDvvFast(state: VerifiedSyncState, op: FugueOp) returns (res: bool)
+  ensures (res == isOpKnownInDvv(state, op))
+{
+  match op {
+    case insert(_, _, _, _) =>
+      var i_t24 := lookupDvvPrefix(state.entries, op.id.replica);
+      var prefix := i_t24;
+      if ((op.id.counter > 0) && (op.id.counter <= prefix)) {
+        return true;
+      }
+      var i_t25 := findIdIndex(state.dots, op.id);
+      return (i_t25 >= 0);
+    case delete(_) =>
+      var i_t26 := findIdIndex(state.deleted, op.target);
+      return (i_t26 >= 0);
+  }
+}
+
+ghost predicate {:opaque} IdInNodes(nodes: seq<FugueNode>, id: FugueId)
+  requires isValidTree(nodes)
+{
+  findNodeIndex(nodes, id) >= 1
+}
+
+ghost predicate {:opaque} DeletedInNodes(nodes: seq<FugueNode>, id: FugueId)
+  requires isValidTree(nodes)
+{
+  findNodeIndex(nodes, id) >= 1 && nodes[findNodeIndex(nodes, id)].deleted
+}
+
+ghost predicate {:opaque} InIdList(ids: seq<FugueId>, target: FugueId)
+{
+  exists k: int :: 0 <= k < |ids| && idEq(ids[k], target)
+}
+
+ghost predicate {:opaque} CoveredByDvv(entries: seq<DvvEntry>, dots: seq<FugueId>, id: FugueId)
+{
+  (exists k: int :: 0 <= k < |entries| && entries[k].replica == id.replica && id.counter <= entries[k].prefix) ||
+  (exists k: int :: 0 <= k < |dots| && idEq(dots[k], id))
+}
+
+lemma IdInNodesAt(nodes: seq<FugueNode>, i: int)
+  requires isValidTree(nodes)
+  requires 1 <= i < |nodes|
+  ensures IdInNodes(nodes, nodes[i].id)
+  ensures nodes[i].deleted ==> DeletedInNodes(nodes, nodes[i].id)
+{
+  var idx := findNodeIndex(nodes, nodes[i].id);
+  assert idx >= 0;
+  if idx < i {
+    assert idLess(nodes[idx].id, nodes[i].id);
+  } else if idx > i {
+    assert idLess(nodes[i].id, nodes[idx].id);
+  }
+  assert idx == i;
+  reveal IdInNodes();
+  reveal DeletedInNodes();
+}
+
+lemma IdInNodesElim(nodes: seq<FugueNode>, id: FugueId)
+  requires isValidTree(nodes)
+  requires IdInNodes(nodes, id)
+  ensures findNodeIndex(nodes, id) >= 1
+{
+  reveal IdInNodes();
+}
+
+lemma DeletedInNodesElim(nodes: seq<FugueNode>, id: FugueId)
+  requires isValidTree(nodes)
+  requires DeletedInNodes(nodes, id)
+  ensures findNodeIndex(nodes, id) >= 1 && nodes[findNodeIndex(nodes, id)].deleted
+{
+  reveal DeletedInNodes();
+}
+
+lemma InIdListAppend(ids: seq<FugueId>, x: FugueId)
+  ensures InIdList(ids + [x], x)
+  ensures forall t: FugueId :: InIdList(ids, t) ==> InIdList(ids + [x], t)
+{
+  reveal InIdList();
+  assert idEq((ids + [x])[|ids|], x);
+  forall t | InIdList(ids, t)
+    ensures InIdList(ids + [x], t)
+  {
+    var k :| 0 <= k < |ids| && idEq(ids[k], t);
+    assert idEq((ids + [x])[k], t);
+  }
+}
+
+lemma InIdListElim(ids: seq<FugueId>, t: FugueId)
+  requires InIdList(ids, t)
+  ensures exists k: int :: 0 <= k < |ids| && idEq(ids[k], t)
+{
+  reveal InIdList();
+}
+
+lemma CoveredByDvvAppendEntry(entries: seq<DvvEntry>, dots: seq<FugueId>, r: int, p: int)
+  ensures forall t: FugueId :: CoveredByDvv(entries, dots, t) ==> CoveredByDvv(entries + [DvvEntry(r, p)], dots, t)
+  ensures forall t: FugueId :: t.replica == r && t.counter <= p ==> CoveredByDvv(entries + [DvvEntry(r, p)], dots, t)
+{
+  reveal CoveredByDvv();
+  var entries' := entries + [DvvEntry(r, p)];
+  forall t | CoveredByDvv(entries, dots, t)
+    ensures CoveredByDvv(entries', dots, t)
+  {
+    if exists k: int :: 0 <= k < |entries| && entries[k].replica == t.replica && t.counter <= entries[k].prefix {
+      var k :| 0 <= k < |entries| && entries[k].replica == t.replica && t.counter <= entries[k].prefix;
+      assert entries'[k] == entries[k];
+    }
+  }
+  forall t: FugueId | t.replica == r && t.counter <= p
+    ensures CoveredByDvv(entries', dots, t)
+  {
+    assert entries'[|entries|].replica == r && t.counter <= entries'[|entries|].prefix;
+  }
+}
+
+lemma CoveredByDvvAppendDot(entries: seq<DvvEntry>, dots: seq<FugueId>, d: FugueId)
+  ensures CoveredByDvv(entries, dots + [d], d)
+  ensures forall t: FugueId :: CoveredByDvv(entries, dots, t) ==> CoveredByDvv(entries, dots + [d], t)
+{
+  reveal CoveredByDvv();
+  var dots' := dots + [d];
+  assert idEq(dots'[|dots|], d);
+  forall t | CoveredByDvv(entries, dots, t)
+    ensures CoveredByDvv(entries, dots', t)
+  {
+    if exists k: int :: 0 <= k < |dots| && idEq(dots[k], t) {
+      var k :| 0 <= k < |dots| && idEq(dots[k], t);
+      assert idEq(dots'[k], t);
+    }
+  }
+}
+
+lemma CoveredByDvvElim(entries: seq<DvvEntry>, dots: seq<FugueId>, id: FugueId)
+  requires CoveredByDvv(entries, dots, id)
+  ensures (exists k: int :: 0 <= k < |entries| && entries[k].replica == id.replica && id.counter <= entries[k].prefix) ||
+          (exists k: int :: 0 <= k < |dots| && idEq(dots[k], id))
+{
+  reveal CoveredByDvv();
+}
+
+ghost predicate DvvDeletedInv(nodes: seq<FugueNode>, i: int, deleted: seq<FugueId>)
+  requires isValidTree(nodes) && 1 <= i <= |nodes|
+{
+  (forall k: int :: 0 <= k < |deleted| ==> DeletedInNodes(nodes, deleted[k])) &&
+  (forall m: int :: 1 <= m < i && nodes[m].deleted ==> InIdList(deleted, nodes[m].id))
+}
+
+ghost predicate DvvInsertInv(
+  nodes: seq<FugueNode>, i: int, entries: seq<DvvEntry>, dots: seq<FugueId>,
+  curReplica: int, curPrefix: int, lastReplicaIdx: int
+)
+  requires isValidTree(nodes) && 1 <= i <= |nodes|
+{
+  curReplica >= 0 && curPrefix >= 0 &&
+  (curReplica == 0 ==> curPrefix == 0 && |entries| == 0) &&
+  (curReplica > 0 ==> 1 <= lastReplicaIdx < i && nodes[lastReplicaIdx].id.replica == curReplica) &&
+  (forall a: int, b: int :: 0 <= a < b < |entries| ==> entries[a].replica < entries[b].replica) &&
+  (forall k: int :: 0 <= k < |entries| ==> entries[k].replica > 0 && entries[k].prefix > 0) &&
+  (curReplica > 0 ==> forall k: int :: 0 <= k < |entries| ==> entries[k].replica < curReplica) &&
+  (forall k: int, c: int :: 0 <= k < |entries| && 1 <= c <= entries[k].prefix ==> IdInNodes(nodes, FugueId(entries[k].replica, c))) &&
+  (forall c: int :: 1 <= c <= curPrefix ==> IdInNodes(nodes, FugueId(curReplica, c))) &&
+  (forall k: int :: 0 <= k < |dots| ==> dots[k].replica > 0 && dots[k].counter > 0 && IdInNodes(nodes, dots[k])) &&
+  (forall m: int :: 1 <= m < i && nodes[m].id.replica > 0 && nodes[m].id.counter > 0 ==>
+    CoveredByDvv(entries, dots, nodes[m].id) || (nodes[m].id.replica == curReplica && nodes[m].id.counter <= curPrefix))
+}
+
+lemma {:isolate_assertions} DvvStepDeleted(
+  nodes: seq<FugueNode>, i: int, deleted0: seq<FugueId>, deleted1: seq<FugueId>
+)
+  requires isValidTree(nodes) && 1 <= i < |nodes|
+  requires DvvDeletedInv(nodes, i, deleted0)
+  requires deleted1 == (if nodes[i].deleted then deleted0 + [nodes[i].id] else deleted0)
+  ensures DvvDeletedInv(nodes, i + 1, deleted1)
+{
+  IdInNodesAt(nodes, i);
+  if nodes[i].deleted {
+    InIdListAppend(deleted0, nodes[i].id);
+  }
+}
+
+lemma {:isolate_assertions} DvvStepInsertSkip(
+  nodes: seq<FugueNode>, i: int, entries: seq<DvvEntry>, dots: seq<FugueId>,
+  curReplica: int, curPrefix: int, lastReplicaIdx: int
+)
+  requires isValidTree(nodes) && 1 <= i < |nodes|
+  requires !(nodes[i].id.replica > 0 && nodes[i].id.counter > 0)
+  requires DvvInsertInv(nodes, i, entries, dots, curReplica, curPrefix, lastReplicaIdx)
+  ensures DvvInsertInv(nodes, i + 1, entries, dots, curReplica, curPrefix, lastReplicaIdx)
+{}
+
+lemma {:isolate_assertions} {:fuel reachesRoot, 0, 0} {:fuel allReachRootFrom, 0, 0} {:fuel strictlySortedFrom, 0, 0} DvvStepInsertActive(
+  nodes: seq<FugueNode>, i: int,
+  entries0: seq<DvvEntry>, dots0: seq<FugueId>, curRep0: int, curPref0: int, lastIdx0: int,
+  entries1: seq<DvvEntry>, dots1: seq<FugueId>, curRep1: int, curPref1: int, lastIdx1: int
+)
+  requires isValidTree(nodes) && 1 <= i < |nodes|
+  requires nodes[i].id.replica > 0 && nodes[i].id.counter > 0
+  requires DvvInsertInv(nodes, i, entries0, dots0, curRep0, curPref0, lastIdx0)
+  requires var n := nodes[i];
+           var switched := n.id.replica != curRep0;
+           entries1 == (if switched && curRep0 > 0 && curPref0 > 0 then entries0 + [DvvEntry(curRep0, curPref0)] else entries0) &&
+           curRep1 == (if switched then n.id.replica else curRep0) &&
+           lastIdx1 == (if switched then i else lastIdx0) &&
+           var basePref := if switched then 0 else curPref0;
+           curPref1 == (if n.id.counter == basePref + 1 then basePref + 1 else basePref) &&
+           dots1 == (if n.id.counter > basePref + 1 then dots0 + [n.id] else dots0)
+  ensures DvvInsertInv(nodes, i + 1, entries1, dots1, curRep1, curPref1, lastIdx1)
+{
+  var n := nodes[i];
+  IdInNodesAt(nodes, i);
+  if n.id.replica != curRep0 {
+    if curRep0 > 0 {
+      assert idLess(nodes[lastIdx0].id, nodes[i].id);
+      assert curRep0 < n.id.replica;
+    }
+    if curRep0 > 0 && curPref0 > 0 {
+      CoveredByDvvAppendEntry(entries0, dots0, curRep0, curPref0);
+    }
+  }
+  var basePref := if n.id.replica != curRep0 then 0 else curPref0;
+  if n.id.counter == basePref + 1 {
+    assert FugueId(curRep1, basePref + 1) == n.id;
+  } else if n.id.counter > basePref + 1 {
+    CoveredByDvvAppendDot(entries1, dots0, n.id);
+  }
+}
+
+lemma {:isolate_assertions} DvvFinish(
+  nodes: seq<FugueNode>,
+  entries0: seq<DvvEntry>, dots: seq<FugueId>, deleted: seq<FugueId>,
+  curReplica: int, curPrefix: int, lastReplicaIdx: int,
+  entries: seq<DvvEntry>
+)
+  requires isValidTree(nodes)
+  requires DvvDeletedInv(nodes, |nodes|, deleted)
+  requires DvvInsertInv(nodes, |nodes|, entries0, dots, curReplica, curPrefix, lastReplicaIdx)
+  requires entries == (if curReplica > 0 && curPrefix > 0 then entries0 + [DvvEntry(curReplica, curPrefix)] else entries0)
+  ensures forall a: int, b: int :: 0 <= a < b < |entries| ==> entries[a].replica < entries[b].replica
+  ensures forall k: int :: 0 <= k < |entries| ==> entries[k].replica > 0 && entries[k].prefix > 0
+  ensures forall k: int, c: int :: 0 <= k < |entries| && 1 <= c <= entries[k].prefix ==> findNodeIndex(nodes, FugueId(entries[k].replica, c)) >= 1
+  ensures forall k: int :: 0 <= k < |dots| ==> dots[k].replica > 0 && dots[k].counter > 0 && findNodeIndex(nodes, dots[k]) >= 1
+  ensures forall m: int :: 1 <= m < |nodes| && nodes[m].id.replica > 0 && nodes[m].id.counter > 0 ==>
+    (exists k: int :: 0 <= k < |entries| && entries[k].replica == nodes[m].id.replica && nodes[m].id.counter <= entries[k].prefix) ||
+    (exists k: int :: 0 <= k < |dots| && idEq(dots[k], nodes[m].id))
+  ensures forall k: int :: 0 <= k < |deleted| ==> findNodeIndex(nodes, deleted[k]) >= 1 && nodes[findNodeIndex(nodes, deleted[k])].deleted
+  ensures forall m: int :: 1 <= m < |nodes| && nodes[m].deleted ==> exists k: int :: 0 <= k < |deleted| && idEq(deleted[k], nodes[m].id)
+{
+  if curReplica > 0 && curPrefix > 0 {
+    CoveredByDvvAppendEntry(entries0, dots, curReplica, curPrefix);
+  }
+  forall k, c | 0 <= k < |entries| && 1 <= c <= entries[k].prefix
+    ensures findNodeIndex(nodes, FugueId(entries[k].replica, c)) >= 1
+  {
+    IdInNodesElim(nodes, FugueId(entries[k].replica, c));
+  }
+  forall k | 0 <= k < |dots|
+    ensures findNodeIndex(nodes, dots[k]) >= 1
+  {
+    IdInNodesElim(nodes, dots[k]);
+  }
+  forall k | 0 <= k < |deleted|
+    ensures findNodeIndex(nodes, deleted[k]) >= 1 && nodes[findNodeIndex(nodes, deleted[k])].deleted
+  {
+    DeletedInNodesElim(nodes, deleted[k]);
+  }
+  forall m | 1 <= m < |nodes| && nodes[m].id.replica > 0 && nodes[m].id.counter > 0
+    ensures (exists k: int :: 0 <= k < |entries| && entries[k].replica == nodes[m].id.replica && nodes[m].id.counter <= entries[k].prefix) ||
+            (exists k: int :: 0 <= k < |dots| && idEq(dots[k], nodes[m].id))
+  {
+    CoveredByDvvElim(entries, dots, nodes[m].id);
+  }
+  forall m | 1 <= m < |nodes| && nodes[m].deleted
+    ensures exists k: int :: 0 <= k < |deleted| && idEq(deleted[k], nodes[m].id)
+  {
+    InIdListElim(deleted, nodes[m].id);
+  }
+}
+
+method computeVerifiedSyncState(nodes: seq<FugueNode>) returns (res: VerifiedSyncState)
+  requires isValidTree(nodes)
+  ensures forall a: int, b: int :: ((0 <= a) ==> (a < b) ==> (b < |res.entries|) ==> (res.entries[a].replica < res.entries[b].replica))
+  ensures forall k: int :: ((0 <= k) ==> (k < |res.entries|) ==> ((res.entries[k].replica > 0) && (res.entries[k].prefix > 0)))
+  ensures forall k: int, c: int :: ((0 <= k) ==> (k < |res.entries|) ==> (1 <= c) ==> (c <= res.entries[k].prefix) ==> (findNodeIndex(nodes, FugueId(res.entries[k].replica, c)) >= 1))
+  ensures forall k: int :: ((0 <= k) ==> (k < |res.dots|) ==> (((res.dots[k].replica > 0) && (res.dots[k].counter > 0)) && (findNodeIndex(nodes, res.dots[k]) >= 1)))
+  ensures forall m: int :: ((1 <= m) ==> (m < |nodes|) ==> (nodes[m].id.replica > 0) ==> (nodes[m].id.counter > 0) ==> ((exists k: int :: ((((0 <= k) && (k < |res.entries|)) && (res.entries[k].replica == nodes[m].id.replica)) && (nodes[m].id.counter <= res.entries[k].prefix))) || exists k: int :: (((0 <= k) && (k < |res.dots|)) && idEq(res.dots[k], nodes[m].id))))
+  ensures forall k: int :: ((0 <= k) ==> (k < |res.deleted|) ==> ((findNodeIndex(nodes, res.deleted[k]) >= 1) && nodes[findNodeIndex(nodes, res.deleted[k])].deleted))
+  ensures forall m: int :: ((1 <= m) ==> (m < |nodes|) ==> nodes[m].deleted ==> exists k: int :: (((0 <= k) && (k < |res.deleted|)) && idEq(res.deleted[k], nodes[m].id)))
+{
+  var entries: seq<DvvEntry> := [];
+  var dots: seq<FugueId> := [];
+  var deleted: seq<FugueId> := [];
+  var i := 1;
+  var curReplica := 0;
+  var curPrefix := 0;
+  ghost var lastReplicaIdx := 0;
+  while (i < |nodes|)
+    invariant (1 <= i)
+    invariant (i <= |nodes|)
+    invariant (curReplica >= 0)
+    invariant (curPrefix >= 0)
+    invariant DvvDeletedInv(nodes, i, deleted)
+    invariant DvvInsertInv(nodes, i, entries, dots, curReplica, curPrefix, lastReplicaIdx)
+    decreases (|nodes| - i)
+  {
+    var n := nodes[i];
+    ghost var deleted0 := deleted;
+    if n.deleted {
+      deleted := (deleted + [n.id]);
+    }
+    DvvStepDeleted(nodes, i, deleted0, deleted);
+    ghost var entries0 := entries;
+    ghost var dots0 := dots;
+    ghost var curRep0 := curReplica;
+    ghost var curPref0 := curPrefix;
+    ghost var lastIdx0 := lastReplicaIdx;
+    if ((n.id.replica > 0) && (n.id.counter > 0)) {
+      if (n.id.replica != curReplica) {
+        if ((curReplica > 0) && (curPrefix > 0)) {
+          entries := (entries + [DvvEntry(curReplica, curPrefix)]);
+        }
+        curReplica := n.id.replica;
+        curPrefix := 0;
+        lastReplicaIdx := i;
+      }
+      if (n.id.counter == (curPrefix + 1)) {
+        curPrefix := (curPrefix + 1);
+      } else if (n.id.counter > (curPrefix + 1)) {
+        dots := (dots + [n.id]);
+      }
+      DvvStepInsertActive(nodes, i, entries0, dots0, curRep0, curPref0, lastIdx0, entries, dots, curReplica, curPrefix, lastReplicaIdx);
+    } else {
+      DvvStepInsertSkip(nodes, i, entries, dots, curReplica, curPrefix, lastReplicaIdx);
+    }
+    i := (i + 1);
+  }
+  ghost var entriesBeforeFinal := entries;
+  if ((curReplica > 0) && (curPrefix > 0)) {
+    entries := (entries + [DvvEntry(curReplica, curPrefix)]);
+  }
+  DvvFinish(nodes, entriesBeforeFinal, dots, deleted, curReplica, curPrefix, lastReplicaIdx, entries);
+  return VerifiedSyncState(entries, dots, deleted);
+}
+
+method exportDeltaVerified(opLog: seq<FugueOp>, remoteState: VerifiedSyncState) returns (res: seq<FugueOp>)
+  ensures (res == filterDeltaFrom(opLog, remoteState, 0))
+{
+  var out: seq<FugueOp> := [];
+  var i := 0;
+  while (i < |opLog|)
+    invariant (0 <= i)
+    invariant (i <= |opLog|)
+    invariant out + filterDeltaFrom(opLog, remoteState, i) == filterDeltaFrom(opLog, remoteState, 0)
+    decreases (|opLog| - i)
+  {
+    var op := opLog[i];
+    var i_t27 := isOpKnownInDvvFast(remoteState, op);
+    ghost var rest := filterDeltaFrom(opLog, remoteState, i + 1);
+    if !(i_t27) {
+      assert filterDeltaFrom(opLog, remoteState, i) == [op] + rest;
+      out := (out + [op]);
+    } else {
+      assert filterDeltaFrom(opLog, remoteState, i) == rest;
+    }
+    i := (i + 1);
+  }
+  return out;
 }

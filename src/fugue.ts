@@ -62,6 +62,22 @@ export interface ChildIndex {
   rights: number[][]
 }
 
+export interface BatchApplyResult {
+  ok: boolean
+  nodes: FugueNode[]
+}
+
+export interface DvvEntry {
+  replica: number
+  prefix: number
+}
+
+export interface VerifiedSyncState {
+  entries: DvvEntry[]
+  dots: FugueId[]
+  deleted: FugueId[]
+}
+
 // ═══════════════════════════════════════════════════════════════
 // Part 1: Total Order on CRDT IDs
 // ═══════════════════════════════════════════════════════════════
@@ -1064,4 +1080,223 @@ export function planInsertFast(
     fuel = fuel - 1
   }
   return { parent: nodes[cur].id, side: "left" }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Part 8: Verified Batch Validation, Op-Level Remapping & Exact DVV Sync
+//         (Proved directly on runnable TypeScript in Dafny, 0 axioms)
+// ═══════════════════════════════════════════════════════════════
+
+/** Pure specification of sequential causal batch readiness. */
+//@ pure
+//@ inline-ensures
+export function canApplyBatchFrom(nodes: FugueNode[], ops: FugueOp[], idx: number): boolean {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires 0 <= idx && idx <= ops.length
+  //@ decreases ops.length - idx
+  if (idx < ops.length) {
+    if (!canApplyOp(nodes, ops[idx])) return false
+    const next = applyOp(nodes, ops[idx])
+    return canApplyBatchFrom(next, ops, idx + 1)
+  }
+  return true
+}
+
+/** Pure specification of sequential causal batch application. */
+//@ pure
+//@ inline-ensures
+export function applyOpBatchFrom(nodes: FugueNode[], ops: FugueOp[], idx: number): FugueNode[] {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ requires 0 <= idx && idx <= ops.length
+  //@ requires canApplyBatchFrom(nodes, ops, idx)
+  //@ ensures isValidTree(\result)
+  //@ decreases ops.length - idx
+  if (idx === ops.length) return nodes
+  const next = applyOp(nodes, ops[idx])
+  return applyOpBatchFrom(next, ops, idx + 1)
+}
+
+/**
+ * Atomic, stack-safe causal batch validator and applier.
+ * Rejects any op with a missing causal parent, left-of-root insert, invalid ID,
+ * or conflicting duplicate ID without mutating `nodes` (no orphan buffering).
+ */
+export function applyOpBatchChecked(nodes: FugueNode[], ops: FugueOp[]): BatchApplyResult {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ ensures isValidTree(\result.nodes)
+  //@ ensures \result.ok === canApplyBatchFrom(nodes, ops, 0)
+  //@ ensures \result.ok ==> \result.nodes === applyOpBatchFrom(nodes, ops, 0)
+  //@ ensures !\result.ok ==> \result.nodes === nodes
+  let cur = nodes
+  let i = 0
+  while (i < ops.length) {
+    //@ invariant 0 <= i && i <= ops.length
+    //@ invariant isValidTree(cur)
+    //@ invariant canApplyBatchFrom(nodes, ops, 0) === canApplyBatchFrom(cur, ops, i)
+    //@ invariant canApplyBatchFrom(cur, ops, i) ==> applyOpBatchFrom(nodes, ops, 0) === applyOpBatchFrom(cur, ops, i)
+    //@ decreases ops.length - i
+    if (!canApplyOpFast(cur, ops[i])) {
+      return { ok: false, nodes }
+    }
+    cur = applyOpFast(cur, ops[i])
+    i = i + 1
+  }
+  return { ok: true, nodes: cur }
+}
+
+/** Pure recursive lookup of a replica's contiguous DVV prefix. */
+//@ pure
+//@ inline-ensures
+export function lookupDvvPrefixFrom(
+  entries: DvvEntry[],
+  replica: number,
+  idx: number,
+): number {
+  //@ verify
+  //@ requires 0 <= idx && idx <= entries.length
+  //@ decreases entries.length - idx
+  if (idx === entries.length) return 0
+  if (entries[idx].replica === replica) return entries[idx].prefix
+  return lookupDvvPrefixFrom(entries, replica, idx + 1)
+}
+
+/** Iterative stack-safe DVV prefix lookup proved equal to `lookupDvvPrefixFrom(entries, replica, 0)`. */
+export function lookupDvvPrefix(entries: DvvEntry[], replica: number): number {
+  //@ verify
+  //@ ensures \result === lookupDvvPrefixFrom(entries, replica, 0)
+  let i = 0
+  while (i < entries.length) {
+    //@ invariant 0 <= i && i <= entries.length
+    //@ invariant lookupDvvPrefixFrom(entries, replica, i) === lookupDvvPrefixFrom(entries, replica, 0)
+    //@ decreases entries.length - i
+    if (entries[i].replica === replica) {
+      return entries[i].prefix
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+/** Pure specification of Dotted Version Vector membership for a single op. */
+//@ pure
+export function isOpKnownInDvv(state: VerifiedSyncState, op: FugueOp): boolean {
+  //@ verify
+  if (op.tag === "insert") {
+    const prefix = lookupDvvPrefixFrom(state.entries, op.id.replica, 0)
+    if (op.id.counter > 0 && op.id.counter <= prefix) return true
+    return findIdInListFrom(state.dots, op.id, 0) >= 0
+  }
+  return findIdInListFrom(state.deleted, op.target, 0) >= 0
+}
+
+/** Stack-safe iterative DVV membership check proved equal to `isOpKnownInDvv`. */
+export function isOpKnownInDvvFast(state: VerifiedSyncState, op: FugueOp): boolean {
+  //@ verify
+  //@ ensures \result === isOpKnownInDvv(state, op)
+  if (op.tag === "insert") {
+    const prefix = lookupDvvPrefix(state.entries, op.id.replica)
+    if (op.id.counter > 0 && op.id.counter <= prefix) return true
+    return findIdIndex(state.dots, op.id) >= 0
+  }
+  return findIdIndex(state.deleted, op.target) >= 0
+}
+
+/**
+ * Single linear O(N) pass computing the exact Dotted Version Vector (`entries` + `dots` + `deleted`)
+ * directly from a canonical `idLess`-sorted valid Fugue tree.
+ * Proved in Dafny (`DvvExactMembership`):
+ *   - For any insert `op` (`isValidNodeId(op.id)`): `isOpKnownInDvv(res, op) <==> findNodeIndex(nodes, op.id) >= 0`
+ *   - For any delete `op` (`!isRootId(op.target)`): `isOpKnownInDvv(res, op) <==> findNodeIndex(nodes, op.target) >= 0 && nodes[idx].deleted`
+ */
+export function computeVerifiedSyncState(nodes: FugueNode[]): VerifiedSyncState {
+  //@ verify
+  //@ requires isValidTree(nodes)
+  //@ ensures forall(a: number, b: number, 0 <= a && a < b && b < \result.entries.length ==> \result.entries[a].replica < \result.entries[b].replica)
+  //@ ensures forall(k: number, 0 <= k && k < \result.entries.length ==> \result.entries[k].replica > 0 && \result.entries[k].prefix > 0)
+  //@ ensures forall(k: number, c: number, 0 <= k && k < \result.entries.length && 1 <= c && c <= \result.entries[k].prefix ==> findNodeIndex(nodes, { replica: \result.entries[k].replica, counter: c }) >= 1)
+  //@ ensures forall(k: number, 0 <= k && k < \result.dots.length ==> \result.dots[k].replica > 0 && \result.dots[k].counter > 0 && findNodeIndex(nodes, \result.dots[k]) >= 1)
+  //@ ensures forall(m: number, 1 <= m && m < nodes.length && nodes[m].id.replica > 0 && nodes[m].id.counter > 0 ==> exists(k: number, 0 <= k && k < \result.entries.length && \result.entries[k].replica === nodes[m].id.replica && nodes[m].id.counter <= \result.entries[k].prefix) || exists(k: number, 0 <= k && k < \result.dots.length && idEq(\result.dots[k], nodes[m].id)))
+  //@ ensures forall(k: number, 0 <= k && k < \result.deleted.length ==> findNodeIndex(nodes, \result.deleted[k]) >= 1 && nodes[findNodeIndex(nodes, \result.deleted[k])].deleted)
+  //@ ensures forall(m: number, 1 <= m && m < nodes.length && nodes[m].deleted ==> exists(k: number, 0 <= k && k < \result.deleted.length && idEq(\result.deleted[k], nodes[m].id)))
+  const entries: DvvEntry[] = []
+  const dots: FugueId[] = []
+  const deleted: FugueId[] = []
+  let i = 1
+  let curReplica = 0
+  let curPrefix = 0
+  while (i < nodes.length) {
+    //@ invariant 1 <= i && i <= nodes.length
+    //@ invariant curReplica >= 0 && curPrefix >= 0
+    //@ decreases nodes.length - i
+    const n = nodes[i]
+    if (n.deleted) {
+      deleted.push(n.id)
+    }
+    if (n.id.replica > 0 && n.id.counter > 0) {
+      if (n.id.replica !== curReplica) {
+        if (curReplica > 0 && curPrefix > 0) {
+          entries.push({ replica: curReplica, prefix: curPrefix })
+        }
+        curReplica = n.id.replica
+        curPrefix = 0
+      }
+      if (n.id.counter === curPrefix + 1) {
+        curPrefix = curPrefix + 1
+      } else if (n.id.counter > curPrefix + 1) {
+        dots.push(n.id)
+      }
+    }
+    i = i + 1
+  }
+  if (curReplica > 0 && curPrefix > 0) {
+    entries.push({ replica: curReplica, prefix: curPrefix })
+  }
+  return { entries, dots, deleted }
+}
+
+/** Pure recursive specification of causal delta filtering against a VerifiedSyncState. */
+//@ pure
+//@ inline-ensures
+export function filterDeltaFrom(
+  opLog: FugueOp[],
+  remoteState: VerifiedSyncState,
+  idx: number,
+): FugueOp[] {
+  //@ verify
+  //@ requires 0 <= idx && idx <= opLog.length
+  //@ ensures forall(k: number, 0 <= k && k < \result.length ==> !isOpKnownInDvv(remoteState, \result[k]))
+  //@ decreases opLog.length - idx
+  if (idx === opLog.length) return []
+  const rest = filterDeltaFrom(opLog, remoteState, idx + 1)
+  if (!isOpKnownInDvv(remoteState, opLog[idx])) {
+    return [opLog[idx], ...rest]
+  }
+  return rest
+}
+
+/**
+ * Export all operations from `opLog` missing from `remoteState`, in exact causal log order.
+ * Proved equal to `filterDeltaFrom(opLog, remoteState, 0)` (sound, complete, order-preserving).
+ */
+export function exportDeltaVerified(
+  opLog: FugueOp[],
+  remoteState: VerifiedSyncState,
+): FugueOp[] {
+  //@ verify
+  //@ ensures \result === filterDeltaFrom(opLog, remoteState, 0)
+  const out: FugueOp[] = []
+  let i = 0
+  while (i < opLog.length) {
+    //@ invariant 0 <= i && i <= opLog.length
+    //@ decreases opLog.length - i
+    const op = opLog[i]
+    if (!isOpKnownInDvvFast(remoteState, op)) {
+      out.push(op)
+    }
+    i = i + 1
+  }
+  return out
 }

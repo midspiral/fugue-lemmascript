@@ -1,11 +1,13 @@
 import { execFileSync } from "node:child_process"
-import { envWithLocalBins, resolveLscCli } from "./tooling.mjs"
+import { rmSync } from "node:fs"
+import { envWithLocalBins, resolveLscCli, resolveLsqCli } from "./tooling.mjs"
 
 const mode = process.argv[2] || "dafny"
 const env = envWithLocalBins()
 
 if (mode === "quint-run") {
   execFileSync("quint", ["typecheck", "specs/sync.qnt"], { stdio: "inherit", env })
+  execFileSync("quint", ["typecheck", "specs/sync_protocol.qnt"], { stdio: "inherit", env })
   execFileSync(
     "quint",
     ["test", "specs/sync.qnt", "--main=fugue_sync", "--backend=typescript", "--max-samples=20"],
@@ -31,8 +33,30 @@ if (mode === "quint-run") {
     ],
     { stdio: "inherit", env },
   )
+} else if (mode === "quint-verify") {
+  try {
+    execFileSync(
+      process.execPath,
+      [
+        resolveLsqCli(),
+        "verify",
+        "specs/sync_protocol.qnt",
+        "--invariant=ProtocolSafetyInv",
+        "--main=sync_protocol",
+        "--verifier=tlc",
+      ],
+      { stdio: "inherit", env },
+    )
+  } finally {
+    rmSync("_apalache-out", { recursive: true, force: true })
+  }
 } else {
-  execFileSync(process.execPath, [resolveLscCli(), "check", "--backend=" + mode, "src/fugue.ts"], {
+  const args = [resolveLscCli(), "check", "--backend=" + mode]
+  if (mode === "dafny" && process.env.DAFNY_SOLVER_PATH) {
+    args.push(`--extra-flags=--solver-path:${process.env.DAFNY_SOLVER_PATH}`)
+  }
+  args.push("src/fugue.ts")
+  execFileSync(process.execPath, args, {
     stdio: "inherit",
     env,
   })

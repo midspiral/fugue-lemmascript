@@ -11,9 +11,10 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  dafny:
+    name: Dafny Proofs (15,292 VCs, Z3 4.16.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
 
@@ -27,16 +28,23 @@ jobs:
         with:
           dafny-version: '4.11.0'
 
+      - name: Setup Z3 4.16.0 (pinned solver for Dafny)
+        run: |
+          mkdir -p .tooling/z3
+          curl -fsSL -o /tmp/z3-4.16.0.zip https://github.com/Z3Prover/z3/releases/download/z3-4.16.0/z3-4.16.0-x64-glibc-2.39.zip
+          unzip -q /tmp/z3-4.16.0.zip -d .tooling/z3
+          rm -f /tmp/z3-4.16.0.zip
+          chmod +x .tooling/z3/z3-4.16.0-x64-glibc-2.39/bin/z3
+          .tooling/z3/z3-4.16.0-x64-glibc-2.39/bin/z3 --version
+
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
           node-version: '24'
           cache: npm
 
-      - name: Install library and example dependencies
-        run: |
-          npm ci
-          npm --prefix examples/editor ci
+      - name: Install library dependencies
+        run: npm ci
 
       - uses: actions/checkout@v6
         with:
@@ -48,6 +56,39 @@ jobs:
         working-directory: .tooling/LemmaScript
         run: npm ci && npm run build
 
+      - name: Verify all 15,292 Dafny VCs
+        env:
+          LEMMASCRIPT_ROOT: ${{ github.workspace }}/.tooling/LemmaScript
+          DAFNY_SOLVER_PATH: ${{ github.workspace }}/.tooling/z3/z3-4.16.0-x64-glibc-2.39/bin/z3
+        run: npm run verify:core
+
+      - name: Ensure committed proof files are clean
+        run: git diff --exit-code -- src/fugue.dfy proofs/fugue_laws.dfy
+
+  protocol-and-tests:
+    name: TLC, Mutants, MBT, Tests & Examples
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Setup Java (for exhaustive TLC model checking)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install library and example dependencies
+        run: |
+          npm ci
+          npm --prefix examples/editor ci
+
       - uses: actions/checkout@v6
         with:
           repository: midspiral/lemmascript-quint
@@ -58,14 +99,20 @@ jobs:
         working-directory: .tooling/lemmascript-quint
         run: npm ci && npm run build
 
-      - name: Run full verification stack (Dafny, Quint, tests, MBT, examples)
+      - name: Run build, Quint, TLC, mutation suite, tests, MBT & examples
         env:
-          LEMMASCRIPT_ROOT: ${{ github.workspace }}/.tooling/LemmaScript
           LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/.tooling/lemmascript-quint
-        run: npm run verify:all
+        run: |
+          npm run build
+          npm run quint:check
+          npm run quint:verify
+          npm run test:mutate
+          npm test
+          npm run test:mbt
+          npm run test:sync-mbt
+          npm run example:node
+          npm run build:example
 
       - name: Smoke-test plain Node ESM dist export
-        run: node --input-type=module -e 'import { FugueDoc, applyTextDiff } from "./dist/index.js"; const d = new FugueDoc(1); applyTextDiff(d, "ok"); if (d.toString() !== "ok") process.exit(1);'
-
-      - name: Ensure committed proof files are clean
-        run: git diff --exit-code -- src/fugue.dfy proofs/fugue_laws.dfy
+        run: |
+          node --input-type=module -e 'import { FugueDoc, SyncClient, SyncRoom, applyTextDiff } from "./dist/index.js"; const d = new FugueDoc(1); applyTextDiff(d, "ok"); if (d.toString() !== "ok") process.exit(1); const r = new SyncRoom({ roomId: "ci" }); const c = new SyncClient({ roomId: "ci" }); r.connect("s"); const h = r.handleHello("s", c.createHelloMessage()); if (!h.ok || c.onWelcome(h.welcome).mismatch) process.exit(1);'

@@ -16,6 +16,7 @@ import assert from "node:assert/strict"
 import {
   FugueDoc,
   applyOp,
+  applyOpBatchChecked,
   applyOpFast,
   applyTextDiff,
   binaryFindInsertPos,
@@ -23,18 +24,30 @@ import {
   buildChildIndex,
   canApplyOp,
   canApplyOpFast,
+  chunkOps,
   codePointToUtf16Offset,
+  computeVerifiedSyncState,
   createAnchor as coreCreateAnchor,
+  exportDeltaVerified,
   findIdIndex,
   findInsertPos,
   findNodeIndex,
+  fromWireSyncState,
+  isOpKnownInDvvFast,
+  isSingleCodePoint,
   isValidTree,
+  parseFugueId,
+  parseFugueOp,
+  parseFugueOps,
+  parseSyncState,
+  parseVerifiedSyncState,
   planInsert,
   planInsertFast,
   renderFromOrderFast,
   renderText,
   resolveAnchor as coreResolveAnchor,
   resolveAnchorFast,
+  toWireSyncState,
   traverseTree,
   traverseTreeFast,
   traverseTreeWithIndex,
@@ -319,15 +332,17 @@ test("applyTextDiff and subscribe emit minimal CRDT ops and reactive notificatio
   bob.applyRemoteOps([...ops1, ...ops2])
   assert.equal(bobCalls, 1)
 
-  // Undo & redo notify after stacks are updated
+  // Undo & redo notify after stacks are updated (replace undoes in ONE press!)
   const undoSnapshots: Array<{ text: string; canRedo: boolean }> = []
   const unsubUndo = alice.subscribe((d) =>
     undoSnapshots.push({ text: d.toString(), canRedo: d.canRedo() }),
   )
   alice.undo()
   assert.equal(undoSnapshots.length, 1)
-  assert.equal(undoSnapshots[0].text, "hello ")
+  assert.equal(undoSnapshots[0].text, "hello world")
   assert.equal(undoSnapshots[0].canRedo, true)
+  alice.redo()
+  assert.equal(alice.toString(), "hello fugue")
   unsubUndo()
 
   // Unsubscribe stops further notifications
@@ -646,4 +661,275 @@ test("Invalid left-child-of-ROOT remote op is rejected so anchor round-trip hold
   assert.equal(doc.toString(), "abc")
   assert.equal(doc.resolveAnchor(doc.createAnchor(0, "right")), 0)
   assert.equal(doc.resolveAnchor(doc.createAnchor(0, "left")), 0)
+})
+
+test("Dafny-verified Part 8: applyOpBatchChecked and exact DVV delta sync", () => {
+  // 1. applyOpBatchChecked accepts causal batches and atomically rejects orphan/conflicting batches
+  const server = new FugueDoc(1)
+  const client = new FugueDoc(2)
+  const ops = client.insert(0, "hello")
+  const good = server.applyBatchChecked(ops)
+  assert.equal(good.ok, true)
+  assert.equal(good.applied.length, 5)
+  assert.equal(server.toString(), "hello")
+
+  // Batch where op #1 is valid but op #2 has a missing parent -> ENTIRE batch rejected atomically!
+  const orphanBatch: FugueOp[] = [
+    { tag: "insert", id: { replica: 3, counter: 1 }, parent: { replica: 0, counter: 0 }, side: "right", value: "X" },
+    { tag: "insert", id: { replica: 3, counter: 2 }, parent: { replica: 99, counter: 99 }, side: "right", value: "Y" },
+  ]
+  const treeBefore = server.getTree()
+  const badRes = applyOpBatchChecked(treeBefore, orphanBatch)
+  assert.equal(badRes.ok, false)
+  assert.deepEqual(badRes.nodes, treeBefore)
+  assert.equal(server.applyBatchChecked(orphanBatch).ok, false)
+  assert.equal(server.toString(), "hello")
+
+  // Conflicting duplicate ID is rejected atomically
+  const conflictBatch: FugueOp[] = [
+    { tag: "insert", id: { replica: 2, counter: 1 }, parent: { replica: 0, counter: 0 }, side: "right", value: "Z" },
+  ]
+  assert.equal(server.applyBatchChecked(conflictBatch).ok, false)
+  assert.equal(server.toString(), "hello")
+
+  // 2. computeVerifiedSyncState & exportDeltaVerified match wire getSyncState/exportDelta with out-of-order dots
+  const a = new FugueDoc(1)
+  const b = new FugueDoc(2)
+  const aOps = a.insert(0, "abcdef")
+  const aDel = a.delete(2, 1) // deletes 'c'
+  // Deliver only ops 0, 3, 4 (creating an out-of-order gap/dot on replica 1!)
+  b.applyRemoteOps([aOps[0], aOps[3], aOps[4]])
+  const bVerified = computeVerifiedSyncState(b.getTree())
+  const bWire = b.getSyncState()
+  assert.deepEqual(toWireSyncState(bVerified), bWire)
+  assert.deepEqual(fromWireSyncState(bWire), bVerified)
+
+  const verifiedDelta = exportDeltaVerified(a.getOpLog(), bVerified)
+  const wireDelta = a.exportDelta(bWire)
+  assert.deepEqual(verifiedDelta, wireDelta)
+  assert.equal(isOpKnownInDvvFast(bVerified, aOps[0]), true)
+  assert.equal(isOpKnownInDvvFast(bVerified, aOps[1]), false)
+  assert.equal(isOpKnownInDvvFast(bVerified, aDel[0]), false)
+
+  b.applyRemoteOps(verifiedDelta)
+  assert.equal(b.toString(), a.toString())
+  assert.equal(FugueDoc.treesEqual(a, b), true)
+})
+
+test("Strict untrusted JSON validators (parseFugueOp, parseSyncState, isSingleCodePoint) and chunkOps", () => {
+  assert.equal(isSingleCodePoint("a"), true)
+  assert.equal(isSingleCodePoint("😀"), true)
+  assert.equal(isSingleCodePoint("你"), true)
+  assert.equal(isSingleCodePoint(""), false)
+  assert.equal(isSingleCodePoint("ab"), false)
+  assert.equal(isSingleCodePoint("\uD83D"), false) // lone high surrogate rejected
+  assert.equal(isSingleCodePoint("\uDE00"), false) // lone low surrogate rejected
+
+  assert.equal(parseFugueId({ replica: 0, counter: 0 }), null)
+  assert.deepEqual(parseFugueId({ replica: 0, counter: 0 }, { allowRoot: true }), { replica: 0, counter: 0 })
+  assert.equal(parseFugueId({ replica: -1, counter: 1 }), null)
+  assert.equal(parseFugueId({ replica: 1.5, counter: 1 }), null)
+  assert.equal(parseFugueId({ replica: Number.NaN, counter: 1 }), null)
+
+  // Left-of-root insert rejected
+  assert.equal(
+    parseFugueOp({
+      tag: "insert",
+      id: { replica: 1, counter: 1 },
+      parent: { replica: 0, counter: 0 },
+      side: "left",
+      value: "a",
+    }),
+    null,
+  )
+  // Delete root rejected
+  assert.equal(parseFugueOp({ tag: "delete", target: { replica: 0, counter: 0 } }), null)
+  // Lone surrogate rejected unless allowLegacySurrogate is explicitly true
+  const legacyRaw = {
+    tag: "insert",
+    id: { replica: 1, counter: 1 },
+    parent: { replica: 0, counter: 0 },
+    side: "right",
+    value: "\uD83D",
+  }
+  assert.equal(parseFugueOp(legacyRaw), null)
+  assert.notEqual(parseFugueOp(legacyRaw, { allowLegacySurrogate: true }), null)
+
+  // parseFugueOps respects maxOps
+  const validOp = {
+    tag: "insert",
+    id: { replica: 1, counter: 1 },
+    parent: { replica: 0, counter: 0 },
+    side: "right",
+    value: "a",
+  }
+  assert.equal(parseFugueOps([validOp, validOp], { maxOps: 1 }), null)
+  assert.equal(parseFugueOps([validOp, validOp], { maxOps: 2 })?.length, 2)
+
+  // parseSyncState rejects prototype pollution & malformed keys
+  assert.equal(parseSyncState(JSON.parse('{"vv":{"__proto__":1},"dots":[],"deleted":[]}')), null)
+  assert.equal(parseSyncState({ vv: { "0": 1 }, dots: [], deleted: [] }), null)
+  assert.equal(parseSyncState({ vv: { "1": 3 }, dots: ["1:bad"], deleted: [] }), null)
+  const parsedState = parseSyncState({ vv: { "1": 3 }, dots: ["1:5"], deleted: ["1:2"] })
+  assert.deepEqual(parsedState, { vv: { 1: 3 }, dots: ["1:5"], deleted: ["1:2"] })
+  assert.deepEqual(
+    parseVerifiedSyncState({
+      entries: [{ replica: 1, prefix: 3 }],
+      dots: [{ replica: 1, counter: 5 }],
+      deleted: [{ replica: 1, counter: 2 }],
+    }),
+    fromWireSyncState(parsedState!),
+  )
+
+  // chunkOps partitions without losing or duplicating ops
+  const sampleOps: FugueOp[] = Array.from({ length: 2501 }, (_, i) => ({
+    tag: "delete",
+    target: { replica: 1, counter: i + 1 },
+  }))
+  const chunks = chunkOps(sampleOps, 1000)
+  assert.equal(chunks.length, 3)
+  assert.deepEqual(chunks.map((c) => c.length), [1000, 1000, 501])
+  assert.deepEqual(chunks.flat(), sampleOps)
+  assert.deepEqual(chunkOps([], 1000), [])
+})
+
+test("Undo/redo regression: consecutive Delete x2 + Ctrl+Z x2 & 600-run multi-step undo/redo fuzz", () => {
+  // Exact Chorus bug repro: "hi there" -> Delete x2 -> Undo x2 MUST yield "hi there", never "ih there"
+  const doc = new FugueDoc(1)
+  doc.insert(0, "hi there")
+  doc.delete(0, 1) // "i there"
+  doc.delete(0, 1) // " there"
+  assert.equal(doc.toString(), " there")
+  doc.undo()
+  assert.equal(doc.toString(), "i there")
+  doc.undo()
+  assert.equal(doc.toString(), "hi there")
+  doc.redo()
+  assert.equal(doc.toString(), "i there")
+  doc.redo()
+  assert.equal(doc.toString(), " there")
+
+  // 600 randomized multi-step insert/delete/replace/undo/redo sessions against ground-truth stack
+  const rand = mulberry32(0x2026abcd)
+  for (let run = 0; run < 600; run++) {
+    const d = new FugueDoc(1)
+    const peer = new FugueDoc(2)
+    const history: string[] = [""]
+    let pos = 0
+
+    for (let step = 0; step < 25; step++) {
+      const r = rand()
+      if (r < 0.25 || (d.length === 0 && !d.canUndo() && !d.canRedo())) {
+        const idx = Math.floor(rand() * (d.length + 1))
+        const str = r < 0.12 ? "ab" : String.fromCharCode(97 + ((run + step) % 26))
+        peer.applyRemoteOps(d.insert(idx, str))
+        const cur = history[pos]
+        history.splice(pos + 1, history.length - (pos + 1), cur.slice(0, idx) + str + cur.slice(idx))
+        pos += 1
+      } else if (r < 0.5 && d.length > 0) {
+        const idx = Math.floor(rand() * d.length)
+        const cnt = Math.min(d.length - idx, r < 0.38 ? 1 : 2)
+        peer.applyRemoteOps(d.delete(idx, cnt))
+        const cur = history[pos]
+        history.splice(pos + 1, history.length - (pos + 1), cur.slice(0, idx) + cur.slice(idx + cnt))
+        pos += 1
+      } else if (r < 0.65 && d.length > 0) {
+        const idx = Math.floor(rand() * d.length)
+        const cnt = Math.min(d.length - idx, 2)
+        const rep = "XY"
+        peer.applyRemoteOps(d.replace(idx, cnt, rep))
+        const cur = history[pos]
+        history.splice(pos + 1, history.length - (pos + 1), cur.slice(0, idx) + rep + cur.slice(idx + cnt))
+        pos += 1
+      } else if (r < 0.85 && d.canUndo()) {
+        peer.applyRemoteOps(d.undo())
+        pos -= 1
+      } else if (d.canRedo()) {
+        peer.applyRemoteOps(d.redo())
+        pos += 1
+      }
+      assert.equal(d.toString(), history[pos], `run ${run} step ${step}`)
+      assert.equal(peer.toString(), history[pos], `peer run ${run} step ${step}`)
+      assert.equal(FugueDoc.treesEqual(d, peer), true)
+    }
+  }
+})
+
+test("Differential check: FugueDoc batch fast paths (> 32 ops) match Dafny-verified applyOpFast & applyOpBatchChecked", () => {
+  const rand = mulberry32(0xba7c4f00)
+  const srcA = new FugueDoc(1)
+  const srcB = new FugueDoc(2)
+
+  // Generate a 160-op mixed causal workload (inserts + deletes across two replicas)
+  const opsA: FugueOp[] = []
+  const opsB: FugueOp[] = []
+  const base = srcA.insert(0, "seed-")
+  opsA.push(...base)
+  srcB.applyRemoteOps(base)
+
+  for (let i = 0; i < 60; i++) {
+    opsA.push(...srcA.insert(Math.floor(rand() * (srcA.length + 1)), String.fromCharCode(97 + (i % 26))))
+    opsB.push(...srcB.insert(Math.floor(rand() * (srcB.length + 1)), String.fromCharCode(65 + (i % 26))))
+    if (i % 4 === 3 && srcA.length > 0) {
+      opsA.push(...srcA.delete(Math.floor(rand() * srcA.length), 1))
+    }
+    if (i % 5 === 4 && srcB.length > 0) {
+      opsB.push(...srcB.delete(Math.floor(rand() * srcB.length), 1))
+    }
+  }
+
+  // 1. Causal batch (`> 32` ops) via `applyBatchChecked` matches Dafny-verified `applyOpBatchChecked` bit-for-bit
+  const docChecked = new FugueDoc(3)
+  const causalBatch = [...opsA, ...opsB]
+  assert.ok(causalBatch.length > 100)
+  const refChecked = applyOpBatchChecked(docChecked.getTree(), causalBatch)
+  const fastChecked = docChecked.applyBatchChecked(causalBatch)
+  assert.equal(fastChecked.ok, refChecked.ok)
+  assert.equal(fastChecked.ok, true)
+  assert.deepEqual(docChecked.getTree(), refChecked.nodes)
+  assert.equal(docChecked.toString(), renderText(refChecked.nodes))
+
+  // 2. Duplicate re-application (> 32 ops) is an idempotent no-op
+  const dupChecked = docChecked.applyBatchChecked(causalBatch)
+  assert.equal(dupChecked.ok, true)
+  assert.equal(dupChecked.applied.length, 0)
+  assert.deepEqual(docChecked.getTree(), refChecked.nodes)
+
+  // 3. Atomic rejection on large batch (> 32 ops) with one orphan op at the tail
+  const docAtomic = new FugueDoc(4)
+  const beforeTree = docAtomic.getTree()
+  const badOrphanBatch: FugueOp[] = [
+    ...opsA,
+    { tag: "insert", id: { replica: 9, counter: 1 }, parent: { replica: 99, counter: 99 }, side: "right", value: "!" },
+  ]
+  const refOrphan = applyOpBatchChecked(beforeTree, badOrphanBatch)
+  const fastOrphan = docAtomic.applyBatchChecked(badOrphanBatch)
+  assert.equal(fastOrphan.ok, false)
+  assert.equal(refOrphan.ok, false)
+  assert.deepEqual(docAtomic.getTree(), beforeTree)
+
+  // 4. Atomic rejection on large batch (> 32 ops) with one conflicting duplicate ID
+  const conflictBatch: FugueOp[] = [
+    ...opsB,
+    { tag: "insert", id: { replica: 1, counter: 1 }, parent: { replica: 0, counter: 0 }, side: "right", value: "!" },
+  ]
+  const refConflict = applyOpBatchChecked(docChecked.getTree(), conflictBatch)
+  const fastConflict = docChecked.applyBatchChecked(conflictBatch)
+  assert.equal(fastConflict.ok, false)
+  assert.equal(refConflict.ok, false)
+  assert.deepEqual(docChecked.getTree(), refChecked.nodes)
+
+  // 5. Out-of-order + duplicated `applyRemoteOps` (> 32 ops) matches step-by-step `applyOpFast` fixpoint
+  const scrambled = shuffle([...causalBatch, ...causalBatch.slice(0, 40)], rand)
+  const docFast = new FugueDoc(5)
+  const docSlow = new FugueDoc(6)
+  docFast.applyRemoteOps(scrambled)
+  for (const op of scrambled) {
+    docSlow.applyRemoteOps([op]) // size 1 -> uses Dafny-verified applyOpFast path directly
+  }
+  assert.equal(docFast.pendingCount, 0)
+  assert.equal(docSlow.pendingCount, 0)
+  assert.deepEqual(docFast.getTree(), docSlow.getTree())
+  assert.deepEqual(docFast.getTree(), refChecked.nodes)
+  assert.equal(docFast.toString(), docSlow.toString())
 })

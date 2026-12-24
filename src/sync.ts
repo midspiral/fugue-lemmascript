@@ -933,21 +933,37 @@ export class SyncClient {
     if (!committed || !unsynced) {
       throw new Error("Invalid serialized SyncClient snapshot")
     }
+    const snapshotRoomId =
+      typeof parsed.roomId === "string" && parsed.roomId.length > 0 ? parsed.roomId : null
+    if (snapshotRoomId !== null && options.roomId !== undefined && options.roomId !== snapshotRoomId) {
+      throw new Error(
+        `SyncClient.load roomId mismatch: snapshot has ${JSON.stringify(snapshotRoomId)}, options passed ${JSON.stringify(options.roomId)}`,
+      )
+    }
     const roomId =
-      options.roomId !== undefined
-        ? options.roomId
-        : typeof parsed.roomId === "string"
-          ? parsed.roomId
-          : ""
-    if (typeof roomId !== "string" || roomId.length === 0) {
+      snapshotRoomId ??
+      (typeof options.roomId === "string" && options.roomId.length > 0 ? options.roomId : "")
+    if (roomId.length === 0) {
       throw new Error("SyncClient.load requires a non-empty roomId in snapshot or options")
     }
+
+    const snapshotRoomEpoch =
+      typeof parsed.roomEpoch === "string" && parsed.roomEpoch.length > 0 ? parsed.roomEpoch : null
+    if (
+      snapshotRoomEpoch !== null &&
+      options.roomEpoch !== undefined &&
+      options.roomEpoch !== snapshotRoomEpoch
+    ) {
+      throw new Error(
+        `SyncClient.load roomEpoch mismatch: snapshot has ${JSON.stringify(snapshotRoomEpoch)}, options passed ${JSON.stringify(options.roomEpoch)}; use resetForRoom() to move to a new epoch`,
+      )
+    }
     const roomEpoch =
-      options.roomEpoch !== undefined
+      snapshotRoomEpoch ??
+      (typeof options.roomEpoch === "string" && options.roomEpoch.length > 0
         ? options.roomEpoch
-        : typeof parsed.roomEpoch === "string" && parsed.roomEpoch.length > 0
-          ? parsed.roomEpoch
-          : null
+        : null)
+
     return new SyncClient({
       roomId,
       roomEpoch,

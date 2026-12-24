@@ -94,7 +94,7 @@ import {
 } from "fugue-lemmascript"
 
 // ── Server (e.g. Cloudflare Durable Object, Node, Bun) ──────────────────────
-const room = new SyncRoom({ roomId: noteId, roomEpoch: "1" })
+const room = SyncRoom.fromOpBatches(savedBatches, { roomId: noteId, roomEpoch: "1" })
 
 function onServerOpen(sid: string, userMeta: unknown) {
   room.connect(sid, userMeta)
@@ -129,6 +129,12 @@ const client = savedSnapshot
 
 function onClientOpen() {
   sendToServer(client.createHelloMessage())
+}
+function onLocalInsert(index: number, text: string) {
+  const { chunks } = client.insert(index, text)
+  if (client.isConnected()) {
+    for (const ops of chunks) sendToServer({ type: "ops", ops })
+  }
 }
 function onClientMessage(raw: unknown) {
   const msg = parseServerMessage(raw)

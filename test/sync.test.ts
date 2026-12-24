@@ -1418,4 +1418,58 @@ test("Review Round 5 regressions: onRemoteOps requires connected, SyncClient req
       ),
     )
   }
+
+  // 5. SyncClient.load() rejects conflicting options.roomId / options.roomEpoch;
+  //    options may only fill in a missing snapshot value (use resetForRoom for epoch transitions)
+  {
+    const bound = new SyncClient({ roomId: "note-1", roomEpoch: "ep-1" })
+    const savedBound = bound.save()
+
+    // Matching options succeed
+    const same = SyncClient.load(savedBound, { roomId: "note-1", roomEpoch: "ep-1" })
+    assert.equal(same.getRoomId(), "note-1")
+    assert.equal(same.getRoomEpoch(), "ep-1")
+
+    // Differing roomId throws
+    assert.throws(
+      () => SyncClient.load(savedBound, { roomId: "note-2" }),
+      /roomId mismatch/,
+    )
+    assert.throws(
+      () => SyncClient.load(savedBound, { roomId: "" }),
+      /roomId mismatch/,
+    )
+
+    // Differing or null roomEpoch throws when snapshot already has a non-null epoch
+    assert.throws(
+      () => SyncClient.load(savedBound, { roomEpoch: "ep-2" }),
+      /roomEpoch mismatch/,
+    )
+    assert.throws(
+      () => SyncClient.load(savedBound, { roomEpoch: null }),
+      /roomEpoch mismatch/,
+    )
+    assert.throws(
+      () => SyncClient.load(savedBound, { roomEpoch: "" }),
+      /roomEpoch mismatch/,
+    )
+
+    // Missing snapshot roomId / roomEpoch may be filled in via options
+    const noEpochSnap = new SyncClient({ roomId: "note-1" }).save()
+    const filledEpoch = SyncClient.load(noEpochSnap, { roomEpoch: "ep-1" })
+    assert.equal(filledEpoch.getRoomId(), "note-1")
+    assert.equal(filledEpoch.getRoomEpoch(), "ep-1")
+
+    const noRoomOrEpochSnap = JSON.stringify({
+      version: 5,
+      committedOps: [],
+      unsyncedOps: [],
+    })
+    const filledBoth = SyncClient.load(noRoomOrEpochSnap, {
+      roomId: "note-1",
+      roomEpoch: "ep-1",
+    })
+    assert.equal(filledBoth.getRoomId(), "note-1")
+    assert.equal(filledBoth.getRoomEpoch(), "ep-1")
+  }
 })

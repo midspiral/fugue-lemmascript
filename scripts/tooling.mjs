@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs"
 import { delimiter, resolve } from "node:path"
 
-export function resolveLsRoot() {
+export function tryResolveLsRoot() {
   const candidates = [
     process.env.LEMMASCRIPT_ROOT,
     process.env.LEMMASCRIPT,
@@ -12,6 +12,12 @@ export function resolveLsRoot() {
     const root = resolve(dir)
     if (existsSync(resolve(root, "tools/dist/lsc.js"))) return root
   }
+  return null
+}
+
+export function resolveLsRoot() {
+  const root = tryResolveLsRoot()
+  if (root) return root
   throw new Error("Build LemmaScript first (or set LEMMASCRIPT_ROOT).")
 }
 
@@ -40,5 +46,11 @@ export function envWithLocalBins(extra = {}) {
   if (existsSync(brewJavaBin)) prefixes.push(brewJavaBin)
   const curPath = process.env.PATH || ""
   const nextPath = prefixes.length > 0 ? `${prefixes.join(delimiter)}${delimiter}${curPath}` : curPath
-  return { ...process.env, PATH: nextPath, LEMMASCRIPT: resolveLsRoot(), ...extra }
+  const lsRoot = tryResolveLsRoot()
+  return {
+    ...process.env,
+    PATH: nextPath,
+    ...(lsRoot ? { LEMMASCRIPT: lsRoot } : {}),
+    ...extra,
+  }
 }

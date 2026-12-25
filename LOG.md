@@ -148,3 +148,20 @@ Running log of real-world integration issues, API friction, and design lessons d
 ### 25. Wave 1.3 patch follow-ups (`fugue@0f31ced`, `cocount@88de540`, `chorus@a8941de`) — **DONE**
 - **Fugue reconnect after deferred replacement + offline undo (`0f31ced`, `88de540`):** In `SyncClient.onWelcome`, keep a fitting mixed reconnect delta (`opsToSend.length <= serverMaxOpsPerMessage`) in one message via `chunkForWire` so a replacement and its offline undo cannot split at room capacity and publish the undone edit, while still preserving edit boundaries via `chunkBatchesForWire` when the delta exceeds `maxOpsPerMessage`. Verified with unit tests and `reconnect-undo.test.mjs` (both default and `FULL_ROOM=1` at 250k nodes).
 - **Chorus repeated revoke → restore → revoke with delayed 403 (`a8941de`):** Keyed `confirmingRemovalRef` by a per-request `Symbol` and invalidated both the pending request token and `pendingRemovalClientsRef` whenever an authoritative live sidebar list restores the note, ensuring a delayed `403` from an earlier revocation can neither rescue an older draft nor suppress a later confirmation. Verified with Chromium Test 12 and `repeated-removal.test.mjs`.
+
+---
+
+## 2026-12-25 — External Review Wave 2 (Large-Undo Stack Safety + CoCount & Chorus KV Migration Hardening: `fugue@c5bca07`, `cocount@581518e`, `chorus@05a41ba`)
+
+### 26. Stack-safe large `undo()` / `redo()` (`fugue-lemmascript`) — **DONE (`c5bca07`)**
+- **Symptom:** Undoing (or redoing) a 150,000-character paste threw `RangeError: Maximum call stack size exceeded` in `FugueDoc.undo()` / `redo()` on `allOps.push(...step.ops)` after mutating `this.nodes`.
+- **What was done:** Replaced both variadic spreads in `src/doc.ts` with index loops (and audited all three repos, also replacing `this.deferredWsOps.push(...msg.ops)` in `cocount-lemmascript/src/sync.ts`). Added a 150,000-character paste + undo + redo test in `test/fugue.test.ts` (~280ms, zero `RangeError`).
+
+### 27. CoCount KV migration data-loss hazard (`cocount-lemmascript`) — **DONE (`581518e`)**
+- **Symptom:** `CocountRoom.ensureRoom` caught and swallowed errors during legacy `fugue_doc_v1` KV → SQLite migration, opening an empty writable room whose first write shadowed the legacy KV document on subsequent loads; it also did not check `pendingCount` before deleting KV.
+- **What was done:** Extracted `loadAndMigrateCocountRoom` into `worker/storage.ts`, propagating parse, unresolved-pending (`pendingCount > 0`), and SQLite write failures (returning HTTP `500` on WS upgrade and closing `1011` on hibernated messages so `ensureRoom` resets `this.loading = null` and retries cleanly), plus crash-safe delta recovery if a crash occurs between SQLite commit and KV delete. Added 4 fault-injection unit tests in `test/cocount.test.ts`.
+
+### 28. Chorus KV migration unresolved-pending hazard (`chorus-lemmascript`) — **DONE (`05a41ba`)**
+- **Symptom:** Valid JSON in legacy KV `"doc"` containing an op with a missing parent left that op in `legacyDoc.pending` outside `getOpLog()`; `NoteRoom` then wrote no SQLite batches and deleted `"doc"`, losing the note.
+- **What was done:** Verified `legacyDoc.pendingCount === 0` and `migratedRoom.getDoc().pendingCount === 0` BEFORE mutating SQLite or deleting `"doc"`, added crash-safe missing-op delta recovery when SQLite rows already exist alongside `"doc"`, and verified in real Miniflare (`test/integration.test.ts`) that an orphan legacy KV `"doc"` returns `500` before and after restart while retaining the exact `"doc"` payload with 0 SQLite rows.
+- **Queued for Wave 3 (intentionally separate):** Collaborative redo (`ab`, B deletes `b`), legacy 2-node emoji undo remapping, optional old Chorus `sessionStorage` upgrade recovery, and realistic large-doc wire/storage representation.

@@ -126,20 +126,36 @@ function onServerClose(sid: string) {
 const client = savedSnapshot
   ? SyncClient.load(savedSnapshot)
   : new SyncClient({ roomId: noteId, roomEpoch: "1" })
+let outboundQueue: FugueOp[][] = []
+let chunkInFlight = false
+
+function pumpQueue() {
+  if (chunkInFlight || outboundQueue.length === 0 || !client.isConnected()) return
+  chunkInFlight = true
+  sendToServer({ type: "ops", ops: outboundQueue.shift()! })
+}
+function enqueueChunks(chunks: FugueOp[][]) {
+  for (const ops of chunks) if (ops.length > 0) outboundQueue.push(ops)
+  pumpQueue()
+}
+function resetQueue() {
+  outboundQueue = []
+  chunkInFlight = false
+}
 
 function onClientOpen() {
+  resetQueue()
   sendToServer(client.createHelloMessage())
 }
 function onLocalInsert(index: number, text: string) {
   const { chunks } = client.insert(index, text)
-  if (client.isConnected()) {
-    for (const ops of chunks) sendToServer({ type: "ops", ops })
-  }
+  if (client.isConnected()) enqueueChunks(chunks)
 }
 function onClientMessage(raw: unknown) {
   const msg = parseServerMessage(raw)
   if (!msg) return
   if (msg.type === "welcome") {
+    resetQueue()
     const w = client.onWelcome(msg)
     if (w.mismatch?.reason === "room_epoch_mismatch") {
       const { resyncHello } = client.resetForRoom(
@@ -154,17 +170,27 @@ function onClientMessage(raw: unknown) {
       closeSocket() // room_id_mismatch: refuse to sync wrong note
       return
     }
-    for (const ops of w.chunks) sendToServer({ type: "ops", ops })
+    enqueueChunks(w.chunks)
   } else if (msg.type === "ops") {
     client.onRemoteOps(msg.ops)
   } else if (msg.type === "ack") {
-    if (client.onAck(msg.keys).needsResync) sendToServer(client.createHelloMessage())
+    chunkInFlight = false
+    if (client.onAck(msg.keys).needsResync) {
+      resetQueue()
+      sendToServer(client.createHelloMessage())
+    } else {
+      pumpQueue()
+    }
   } else if (msg.type === "rejected") {
     const rb = client.onRejected(msg)
-    if (!rb.ignored) sendToServer(rb.resyncHello) // recovery text kept in client.getRejectedRecoveryText()
+    if (!rb.ignored) {
+      resetQueue()
+      sendToServer(rb.resyncHello) // recovery text kept in client.getRejectedRecoveryText()
+    }
   }
 }
 function onClientClose() {
+  resetQueue()
   client.onDisconnect() // reconnect with backoff
 }
 ```

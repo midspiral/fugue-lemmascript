@@ -1441,7 +1441,7 @@ export class SyncRoom<TMeta = unknown> {
   private readonly canWrite?: (sessionId: string, meta: TMeta | undefined) => boolean
   private readonly getOwnerId?: (sessionId: string, meta: TMeta | undefined) => string | undefined
   private readonly allowLegacySurrogate: boolean
-  private sessions = new Map<string, { meta: TMeta | undefined }>()
+  private sessions = new Map<string, { meta: TMeta | undefined; awaitingResync: boolean }>()
   private replicaOwner = new Map<number, string>()
   private writeQueue: Promise<unknown> = Promise.resolve()
 
@@ -1518,7 +1518,28 @@ export class SyncRoom<TMeta = unknown> {
    * on Cloudflare Durable Object wakeup via `ws.deserializeAttachment()`.
    */
   connect(sessionId: string, meta?: TMeta): void {
-    this.sessions.set(sessionId, { meta })
+    const existing = this.sessions.get(sessionId)
+    if (existing) {
+      existing.meta = meta
+    } else {
+      this.sessions.set(sessionId, { meta, awaitingResync: false })
+    }
+  }
+
+  /**
+   * Mark `sessionId` as awaiting a fresh `hello` resync and build a `SyncRejectedMessage`.
+   * Once rejected, `SyncRoom` refuses further `ops` from that session until `handleHello`
+   * succeeds—so even a pipelining client cannot commit trailing delete chunks after an
+   * earlier insert chunk fails (or after a transport-level payload-size rejection).
+   */
+  rejectSession(sessionId: string, reason: string): SyncRejectedMessage {
+    const session = this.sessions.get(sessionId)
+    if (session) session.awaitingResync = true
+    return {
+      type: "rejected",
+      reason,
+      fullOps: this.doc.getOpLog(),
+    }
   }
 
   /** Update session metadata (e.g. role change from editor to viewer). */
@@ -1554,6 +1575,7 @@ export class SyncRoom<TMeta = unknown> {
     const maxSyncEntries = Math.max(50_000, this.maxNodes)
     const syncState = parseSyncState(this.extractRawSyncState(rawSyncStateOrHello), maxSyncEntries)
     if (!syncState) return { ok: false, reason: "invalid syncState" }
+    session.awaitingResync = false
     return {
       ok: true,
       welcome: {
@@ -1591,11 +1613,7 @@ export class SyncRoom<TMeta = unknown> {
     | { ok: false; rejected?: SyncRejectedMessage; shouldCloseSocket?: boolean; reason?: string } {
     const reject = (reason: string): { ok: false; rejected: SyncRejectedMessage } => ({
       ok: false,
-      rejected: {
-        type: "rejected",
-        reason,
-        fullOps: this.doc.getOpLog(),
-      },
+      rejected: this.rejectSession(sessionId, reason),
     })
 
     const session = this.sessions.get(sessionId)
@@ -1603,6 +1621,9 @@ export class SyncRoom<TMeta = unknown> {
       // Do NOT roll back client edits if a room woke without re-registering `connect()` —
       // tell the transport to close the socket so the client reconnects and resyncs cleanly.
       return { ok: false, shouldCloseSocket: true, reason: "unknown session" }
+    }
+    if (session.awaitingResync) {
+      return reject("session awaiting resync after rejection")
     }
     if (this.canWrite && !this.canWrite(sessionId, session.meta)) {
       return reject("write permission denied")
@@ -1666,11 +1687,7 @@ export class SyncRoom<TMeta = unknown> {
     if (!applied.ok) {
       return {
         ok: false,
-        rejected: {
-          type: "rejected",
-          reason: "non-causal or conflicting ops",
-          fullOps: this.doc.getOpLog(),
-        },
+        rejected: this.rejectSession(sessionId, "non-causal or conflicting ops"),
       }
     }
 
@@ -1707,11 +1724,7 @@ export class SyncRoom<TMeta = unknown> {
         if (!batchRes.ok) {
           return {
             ok: false,
-            rejected: {
-              type: "rejected",
-              reason: "non-causal or conflicting ops",
-              fullOps: this.doc.getOpLog(),
-            },
+            rejected: this.rejectSession(sessionId, "non-causal or conflicting ops"),
           }
         }
         newlyApplied = []
@@ -1740,11 +1753,7 @@ export class SyncRoom<TMeta = unknown> {
         if (!applied.ok) {
           return {
             ok: false,
-            rejected: {
-              type: "rejected",
-              reason: "non-causal or conflicting ops",
-              fullOps: this.doc.getOpLog(),
-            },
+            rejected: this.rejectSession(sessionId, "non-causal or conflicting ops"),
           }
         }
         newlyApplied = applied.applied

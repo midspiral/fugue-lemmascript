@@ -60,9 +60,9 @@ const MUTANTS = [
     name: "M6: Server skips RBAC canWrite check -> read-only viewer commits unauthorized op",
     expectedInvariant: "NoUnauthorizedCommitInv",
     target:
-      '    // RBAC `canWrite` check + Dafny-verified `applyOpBatchChecked` causal & conflict check\n    val causalOk = batch.forall(o => o.deps.subseteq(serverOps.union(batch).map(x => x.id)))\n    val allowed = serverWriteAllowed.get(c) and causalOk and noConflictingIds(batch, serverOps)',
+      '    // RBAC `canWrite` check + post-rejection session fence + Dafny-verified causal/conflict check\n    val causalOk = batch.forall(o => o.deps.subseteq(serverOps.union(batch).map(x => x.id)))\n    val allowed = pendingRejectCount.get(c) == 0 and serverWriteAllowed.get(c) and causalOk and noConflictingIds(batch, serverOps)',
     replacement:
-      '    // MUTANT M6: omit serverWriteAllowed RBAC check!\n    val causalOk = batch.forall(o => o.deps.subseteq(serverOps.union(batch).map(x => x.id)))\n    val allowed = causalOk and noConflictingIds(batch, serverOps)',
+      '    // MUTANT M6: omit serverWriteAllowed RBAC check!\n    val causalOk = batch.forall(o => o.deps.subseteq(serverOps.union(batch).map(x => x.id)))\n    val allowed = pendingRejectCount.get(c) == 0 and causalOk and noConflictingIds(batch, serverOps)',
   },
   {
     name: "M7: Client stays connected after stale rejection without sending fresh hello (silent divergence!)",

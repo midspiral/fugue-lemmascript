@@ -682,15 +682,18 @@ test("Review Round 3 regressions: roomId/roomEpoch mismatch, post-rejection resy
     }
   }
 
-  // 2. Post-rejection silent divergence repro: at maxNodes cap with "abc",
+  // 2. Post-rejection fence & silent-divergence recovery: at maxNodes cap with "abc",
   //    client sends insert "X" AND delete "a" before rejection arrives.
-  //    Server rejects "X" (snapshot "abc") and accepts delete "a" (server "bc").
-  //    Client MUST resync via `resyncHello` (and `onAck` missing-op detection) -> converges to "bc"!
+  //    SyncRoom fences session "c1" after rejecting "X" so trailing delete "a" is NOT
+  //    committed; meanwhile if a peer deletes "a" (advancing server to "bc" after the
+  //    stale rejection snapshot "abc"), client's `resyncHello` converges cleanly to "bc"!
   {
     const room = new SyncRoom({ roomId: "cap-note", maxNodes: 4 }) // ROOT + 3 chars
     const client = new SyncClient({ roomId: "cap-note" })
+    const peer = new SyncClient({ roomId: "cap-note" })
     connectClient(room, "c1", client)
-    deliverChunks(room, "c1", client, client.insert(0, "abc").chunks)
+    connectClient(room, "p2", peer)
+    deliverChunks(room, "c1", client, client.insert(0, "abc").chunks, [{ id: "p2", client: peer }])
     assert.equal(room.getText(), "abc")
     assert.equal(room.getNodeCount(), 4)
 
@@ -701,7 +704,13 @@ test("Review Round 3 regressions: roomId/roomEpoch mismatch, post-rejection resy
     const res1 = room.handleOps("c1", insertOverCap)
     const res2 = room.handleOps("c1", deleteAllowed)
     assert.equal(res1.ok, false)
-    assert.equal(res2.ok, true)
+    assert.equal(res2.ok, false, "trailing delete on rejected session must be fenced until fresh hello")
+    assert.equal(room.getText(), "abc")
+
+    // Peer concurrently deletes "a" -> server advances to "bc" while res1.rejected still holds "abc"
+    const peerDel = peer.delete(0, 1)
+    const peerRes = room.handleOps("p2", peerDel.opsToSend)
+    assert.equal(peerRes.ok, true)
     assert.equal(room.getText(), "bc")
 
     // Client receives stale `rejected("abc")` FIRST:
@@ -713,12 +722,15 @@ test("Review Round 3 regressions: roomId/roomEpoch mismatch, post-rejection resy
     assert.equal(rollback.ignored, false)
     assert.equal(rollback.rejectedOps.length, 2)
 
-    // While already awaiting resync, stale ack for `delete a` is ignored (no duplicate hello spam)
-    if (!res2.ok) throw new Error("expected ok")
-    assert.equal(client.onAck(res2.ack.keys).needsResync, false)
+    // Redundant rejection from fenced res2 is ignored while awaiting resync
+    if (res2.ok || !res2.rejected) throw new Error("expected fenced rejected")
+    assert.equal(client.onRejected(res2.rejected).ignored, true)
+
+    // While already awaiting resync, stale ack is ignored (no duplicate hello spam)
+    assert.equal(client.onAck(["D:999999:1"]).needsResync, false)
     assert.equal(client.isAwaitingResync(), true)
 
-    // Sending `resyncHello` converges client to server's "bc" bit-for-bit!
+    // Sending `resyncHello` clears the server fence and converges client to server's "bc" bit-for-bit!
     const hResync = room.handleHello("c1", rollback.resyncHello)
     assert.equal(hResync.ok, true)
     if (hResync.ok) {
@@ -2166,5 +2178,91 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     deliverChunks(room, "a", alice, undo2.chunks, [{ id: "b", client: bob }])
     assert.equal(room.getText(), "A😀B")
     assert.equal(bob.getText(), "A😀B")
+  }
+
+  // 11. Batch A #7: SyncRoom fences a session after rejection until a fresh `hello`
+  //     (even if a client pipelines trailing delete chunks without waiting for acks,
+  //     and even if the host calls idempotent `room.connect()` on every message!)
+  {
+    const room = new SyncRoom({
+      roomId: "post-reject-fence",
+      maxNodes: 12_000,
+      maxOpsPerMessage: 4_000,
+    })
+    const alice = new SyncClient({ roomId: "post-reject-fence" })
+    connectClient(room, "a", alice)
+
+    // Seed 7,000 'A' characters (7,001 nodes including ROOT)
+    const seed = alice.insert(0, "A".repeat(7_000))
+    deliverChunks(room, "a", alice, seed.chunks)
+    assert.equal(room.getText().length, 7_000)
+
+    // Replace all 7,000 'A's with 6,000 'B's -> 6,000 inserts followed by 7,000 deletes (13 chunks)
+    const rep = alice.replace(0, 7_000, "B".repeat(6_000))
+    assert.equal(rep.chunks.length, 13)
+
+    // Pipeline EVERY chunk without waiting for acks (and call idempotent connect() each time!)
+    const responses: Array<ReturnType<typeof room.handleOps>> = []
+    for (const chunk of rep.chunks) {
+      room.connect("a")
+      responses.push(room.handleOps("a", chunk))
+    }
+
+    const firstRejectIdx = responses.findIndex((r) => !r.ok)
+    assert.ok(firstRejectIdx >= 0, "over-capacity insert chunk must reject")
+    for (let i = firstRejectIdx; i < responses.length; i++) {
+      assert.equal(
+        responses[i].ok,
+        false,
+        `trailing pipelined chunk #${i} after rejection must be fenced until fresh hello`,
+      )
+    }
+    // Original 7,000 'A' characters MUST all survive (none of the 7,000 trailing deletes committed!)
+    const afterText = room.getText()
+    const aCount = afterText.split("").filter((c) => c === "A").length
+    assert.equal(aCount, 7_000, "all 7,000 original characters must survive pipelined over-capacity replace")
+
+    // Same guarantee for async `handleOpsAsync` + transport-level `rejectSession`
+    const roomAsync = new SyncRoom({
+      roomId: "post-reject-fence-async",
+      maxNodes: 12_000,
+      maxOpsPerMessage: 4_000,
+    })
+    const bob = new SyncClient({ roomId: "post-reject-fence-async" })
+    connectClient(roomAsync, "b", bob)
+    const seedB = bob.insert(0, "Z".repeat(7_000))
+    deliverChunks(roomAsync, "b", bob, seedB.chunks)
+    const repB = bob.replace(0, 7_000, "Q".repeat(6_000))
+    const asyncResults = await Promise.all(
+      repB.chunks.map((chunk) => {
+        roomAsync.connect("b")
+        return roomAsync.handleOpsAsync("b", chunk, async () => {})
+      }),
+    )
+    const firstAsyncReject = asyncResults.findIndex((r) => !r.ok)
+    assert.ok(firstAsyncReject >= 0)
+    for (let i = firstAsyncReject; i < asyncResults.length; i++) {
+      assert.equal(asyncResults[i].ok, false)
+    }
+    const zCount = roomAsync.getText().split("").filter((c) => c === "Z").length
+    assert.equal(zCount, 7_000)
+
+    // Client processes rejection, resyncs with fresh `hello` -> fence clears & deletes now succeed!
+    const firstRej = asyncResults[firstAsyncReject]
+    assert.ok(!firstRej.ok && firstRej.rejected)
+    const rb = bob.onRejected(firstRej.rejected)
+    const h = await roomAsync.handleHelloAsync("b", rb.resyncHello)
+    assert.equal(h.ok, true)
+    if (h.ok) bob.onWelcome(h.welcome)
+    const delOne = bob.delete(0, 1)
+    const afterResync = await roomAsync.handleOpsAsync("b", delOne.chunks[0], async () => {})
+    assert.equal(afterResync.ok, true, "fresh hello must clear the post-rejection session fence")
+
+    // Transport-level `rejectSession` also fences trailing ops until fresh hello
+    const rejMsg = roomAsync.rejectSession("b", "Message exceeds maximum payload size.")
+    assert.equal(rejMsg.type, "rejected")
+    const delTwo = bob.delete(0, 1)
+    const fencedAfterTransportReject = roomAsync.handleOps("b", delTwo.chunks[0])
+    assert.equal(fencedAfterTransportReject.ok, false)
   }
 })

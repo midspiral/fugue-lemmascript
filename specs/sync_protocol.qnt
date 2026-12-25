@@ -209,9 +209,9 @@ module sync_protocol {
     not(inFlightToServer.get(c).exists(earlier => op.deps.contains(earlier.id))),
     val batch = Set(op)
     val restWire = inFlightToServer.get(c).exclude(batch)
-    // RBAC `canWrite` check + Dafny-verified `applyOpBatchChecked` causal & conflict check
+    // RBAC `canWrite` check + post-rejection session fence + Dafny-verified causal/conflict check
     val causalOk = batch.forall(o => o.deps.subseteq(serverOps.union(batch).map(x => x.id)))
-    val allowed = serverWriteAllowed.get(c) and causalOk and noConflictingIds(batch, serverOps)
+    val allowed = pendingRejectCount.get(c) == 0 and serverWriteAllowed.get(c) and causalOk and noConflictingIds(batch, serverOps)
     if (allowed) all {
       persistingClient' = c,
       persistingOps' = batch,

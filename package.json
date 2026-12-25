@@ -26,7 +26,8 @@
     "README.md"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && npm run typecheck:portable",
+    "typecheck:portable": "tsc -p tsconfig.portable.json",
     "build:lib": "tsc -p tsconfig.lib.json",
     "build": "npm run typecheck && npm run build:lib",
     "dev": "npm --prefix examples/editor run dev",

@@ -172,7 +172,7 @@ Want to feel what LemmaScript/Dafny actually protects you from? Try breaking one
    ```sh
    npm run verify:all
    ```
-   It typechecks and compiles the library, verifies all **15,292 Dafny VCs**, simulates **1,000 Quint sync traces**, exhaustively TLC-checks **9,857,658 sync-protocol states** and **9/9 protocol bug mutants**, runs all **32 unit/chaos/differential/undo/stateful-fuzz tests**, replays **1,740 `FugueDoc` MBT steps** and **10,000 `SyncClient`/`SyncRoom` MBT steps**, runs the Node example, and builds the standalone React/Vite editor example.
+   It typechecks and compiles the library, verifies all **15,292 Dafny VCs**, simulates **1,000 Quint sync traces**, exhaustively TLC-checks **9,857,658 sync-protocol states** and **9/9 protocol bug mutants**, runs all **33 unit/chaos/differential/undo/stateful-fuzz tests**, replays **1,740 `FugueDoc` MBT steps** and **10,000 `SyncClient`/`SyncRoom` MBT steps**, runs the Node example, and builds the standalone React/Vite editor example.
 
 ---
 

@@ -57,17 +57,23 @@ function getWebCrypto():
  * Collision probability for 10,000 editing sessions on one document is ~1.1e-8 (32x
  * stronger than Yjs's 32-bit `clientID`), and every value is an exact JS safe integer
  * satisfying Dafny's `replica > 0` precondition.
+ *
+ * Requires Web Crypto (`crypto.getRandomValues`); throws instead of silently degrading
+ * to non-cryptographic `Math.random()`. Pass an explicit `replicaId` option in runtimes
+ * without Web Crypto.
  */
 export function generateReplicaId(): number {
   const webCrypto = getWebCrypto()
-  if (webCrypto) {
-    const buf = new Uint32Array(2)
-    webCrypto.getRandomValues(buf)
-    const high = buf[0] & 0x000f_ffff // 20 bits
-    const val = high * 0x1_0000_0000 + buf[1] // 20 + 32 = 52 bits (< 2^53 - 1)
-    return val > 0 ? val : 1
+  if (!webCrypto) {
+    throw new Error(
+      "generateReplicaId requires Web Crypto (crypto.getRandomValues); pass an explicit replicaId in runtimes without it",
+    )
   }
-  return Math.floor(Math.random() * 0x000f_ffff_ffff_fffe) + 1
+  const buf = new Uint32Array(2)
+  webCrypto.getRandomValues(buf)
+  const high = buf[0] & 0x000f_ffff // 20 bits
+  const val = high * 0x1_0000_0000 + buf[1] // 20 + 32 = 52 bits (< 2^53 - 1)
+  return val > 0 ? val : 1
 }
 
 function makeInstanceId(): string {
@@ -706,6 +712,30 @@ export class SyncClient {
   }
 
   /**
+   * Integrate operations from a trusted same-room local peer (e.g. same-browser
+   * `BroadcastChannel` tab sync while offline).
+   *
+   * Unlike `onRemoteOps` (which ignores server wire traffic until `welcome` verifies
+   * the room), this method works while disconnected as long as the caller explicitly
+   * passes the matching `roomId` (throwing on mismatch). It does NOT clear `unackedOps`
+   * because a local peer broadcast does not imply durable server persistence; any ops
+   * missing from the server will be exported cleanly on the next `onWelcome` DVV sync.
+   */
+  applyLocalPeerOps(roomId: string, ops: FugueOp[]): { applied: number } {
+    if (roomId !== this.roomId) {
+      throw new Error(
+        `SyncClient.applyLocalPeerOps roomId mismatch: expected ${JSON.stringify(this.roomId)}, got ${JSON.stringify(roomId)}`,
+      )
+    }
+    if (ops.length === 0) return { applied: 0 }
+    const res = this.doc.applyRemoteOps(ops)
+    if (res.applied > 0) {
+      this.notify()
+    }
+    return { applied: res.applied }
+  }
+
+  /**
    * Called when the room confirms our ops were durably persisted.
    * Also checks that every acked op is present in `this.doc` (returning `needsResync: true`
    * if an ack arrives for an op rolled back by an earlier stale rejection snapshot!).
@@ -1137,7 +1167,11 @@ export class SyncRoom<TMeta = unknown> {
     return Array.from(this.replicaOwner.entries())
   }
 
-  /** Register a connected session. */
+  /**
+   * Register (or idempotently re-register) a connected session.
+   * Safe to call repeatedly—for example, when re-attaching open hibernated WebSockets
+   * on Cloudflare Durable Object wakeup via `ws.deserializeAttachment()`.
+   */
   connect(sessionId: string, meta?: TMeta): void {
     this.sessions.set(sessionId, { meta })
   }

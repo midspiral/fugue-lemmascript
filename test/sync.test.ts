@@ -21,6 +21,7 @@ import {
   FugueDoc,
   SyncClient,
   SyncRoom,
+  generateReplicaId,
   isValidTree,
   parseClientMessage,
   parseServerMessage,
@@ -1471,5 +1472,99 @@ test("Review Round 5 regressions: onRemoteOps requires connected, SyncClient req
     })
     assert.equal(filledBoth.getRoomId(), "note-1")
     assert.equal(filledBoth.getRoomEpoch(), "ep-1")
+  }
+})
+
+test("Integration hardening: generateReplicaId requires CSPRNG, applyLocalPeerOps handles offline peer sync safely, and SyncRoom.connect is hibernation-idempotent", async () => {
+  // 1. generateReplicaId throws instead of silently falling back to Math.random() when crypto is absent
+  {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, "crypto")
+    Object.defineProperty(globalThis, "crypto", {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    })
+    try {
+      assert.throws(() => generateReplicaId(), /crypto\.getRandomValues/)
+      assert.throws(() => new SyncClient({ roomId: "no-crypto" }), /crypto\.getRandomValues/)
+      // Explicit replicaId still works in runtimes without Web Crypto
+      const explicit = new SyncClient({ roomId: "no-crypto", replicaId: 42 })
+      assert.equal(explicit.getReplicaId(), 42)
+    } finally {
+      if (desc) Object.defineProperty(globalThis, "crypto", desc)
+    }
+  }
+
+  // 2. applyLocalPeerOps: enforces roomId, works offline, fires subscribe(), keeps unackedOps intact,
+  //    and uploads merged peer ops cleanly via DVV exportDelta on next welcome!
+  {
+    const tabA = new SyncClient({ roomId: "note-1" })
+    const tabB = new SyncClient({ roomId: "note-1" })
+    let notifications = 0
+    tabA.subscribe(() => {
+      notifications += 1
+    })
+
+    const opsA = tabA.insert(0, "A").ops
+    const opsB = tabB.insert(0, "B").ops
+    assert.equal(tabA.isConnected(), false)
+    assert.equal(tabA.hasUnsyncedOps(), true)
+
+    // Wrong roomId throws and leaves doc untouched
+    assert.throws(() => tabA.applyLocalPeerOps("note-2", opsB), /roomId mismatch/)
+    assert.equal(tabA.getText(), "A")
+
+    // Same roomId integrates offline peer ops, fires subscribe(), and does NOT clear unackedOps!
+    const beforeNotifs = notifications
+    const res = tabA.applyLocalPeerOps("note-1", opsB)
+    assert.equal(res.applied, 1)
+    assert.equal(notifications, beforeNotifs + 1)
+    assert.ok(tabA.getText() === "AB" || tabA.getText() === "BA")
+    // Receiving our own op back from another tab via BroadcastChannel must NOT mark it server-acked!
+    tabA.applyLocalPeerOps("note-1", opsA)
+    assert.equal(tabA.hasUnsyncedOps(), true)
+
+    // When tabA connects to the server, DVV exportDelta uploads BOTH tabA's and tabB's ops!
+    const room = new SyncRoom({ roomId: "note-1" })
+    const w = connectClient(room, "s1", tabA)
+    assert.equal(w.mismatch, null)
+    assert.equal(w.opsToSend.length, 2)
+    deliverChunks(room, "s1", tabA, w.chunks)
+    assert.equal(room.getText(), tabA.getText())
+    assert.equal(tabA.hasUnsyncedOps(), false)
+  }
+
+  // 3. Cloudflare Durable Object hibernation wakeup: SyncRoom.fromOpBatches + idempotent connect(sid)
+  //    accepts incoming ops immediately on a woken socket without requiring a fresh hello!
+  {
+    const batches: FugueOp[][] = []
+    const client = new SyncClient({ roomId: "hibernated-note" })
+    let room = new SyncRoom({ roomId: "hibernated-note" })
+    room.connect("ws-1", { role: "editor" })
+    const h = room.handleHello("ws-1", client.createHelloMessage())
+    assert.equal(h.ok, true)
+    if (h.ok) client.onWelcome(h.welcome)
+
+    const e1 = client.insert(0, "before ")
+    const r1 = await room.handleOpsAsync("ws-1", e1.opsToSend, async (b) => {
+      batches.push(b)
+    })
+    assert.equal(r1.ok, true)
+    if (r1.ok) client.onAck(r1.ack.keys)
+
+    // Simulate DO hibernation eviction & wakeup: rehydrate SyncRoom, re-register ws-1 idempotently
+    room = SyncRoom.fromOpBatches(batches, { roomId: "hibernated-note" })
+    room.connect("ws-1", { role: "editor" })
+    room.connect("ws-1", { role: "editor" }) // idempotent!
+
+    // Client sends next edit directly over the already-open WebSocket (no new hello!)
+    const e2 = client.insert(7, "after")
+    const r2 = await room.handleOpsAsync("ws-1", e2.opsToSend, async (b) => {
+      batches.push(b)
+    })
+    assert.equal(r2.ok, true)
+    if (r2.ok) client.onAck(r2.ack.keys)
+    assert.equal(room.getText(), "before after")
+    assert.equal(client.getText(), "before after")
   }
 })

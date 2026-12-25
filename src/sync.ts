@@ -538,6 +538,17 @@ export class SyncClient {
     }
   }
 
+  private static hasMixedInsertAndDelete(ops: FugueOp[]): boolean {
+    let hasInsert = false
+    let hasDelete = false
+    for (let i = 0; i < ops.length; i++) {
+      if (ops[i].tag === "insert") hasInsert = true
+      else hasDelete = true
+      if (hasInsert && hasDelete) return true
+    }
+    return false
+  }
+
   /**
    * Partition outbound ops into wire chunks while preserving single-message atomicity
    * for mixed insert+delete replacements whenever they fit within `maxOpsPerMessage`.
@@ -550,33 +561,107 @@ export class SyncClient {
       (maxPerMsg !== null
         ? Math.min(DEFAULT_OPS_CHUNK_SIZE, maxPerMsg)
         : DEFAULT_OPS_CHUNK_SIZE)
-    if (chunkSize === undefined && maxPerMsg !== null && ops.length <= maxPerMsg) {
-      let hasInsert = false
-      let hasDelete = false
-      for (let i = 0; i < ops.length; i++) {
-        if (ops[i].tag === "insert") hasInsert = true
-        else hasDelete = true
-        if (hasInsert && hasDelete) return [ops]
-      }
+    if (
+      chunkSize === undefined &&
+      maxPerMsg !== null &&
+      ops.length <= maxPerMsg &&
+      SyncClient.hasMixedInsertAndDelete(ops)
+    ) {
+      return [ops]
     }
     return chunkOps(ops, effectiveChunk)
+  }
+
+  /**
+   * Pack multiple causally ordered batches into wire chunks while preserving batch
+   * boundaries for atomic replacements (`<= maxOpsPerMessage`) so combining two deferred
+   * edits can never exceed `maxOpsPerMessage` and split an otherwise atomic replacement.
+   * Small plain batches (e.g. hundreds of single-keystroke inserts) still coalesce up to
+   * `effectiveChunk` into a single wire chunk.
+   */
+  private chunkBatchesForWire(batches: FugueOp[][], chunkSize?: number): FugueOp[][] {
+    const nonEmpty: FugueOp[][] = []
+    for (const b of batches) {
+      if (b.length > 0) nonEmpty.push(b)
+    }
+    if (nonEmpty.length === 0) return []
+    if (nonEmpty.length === 1) return this.chunkForWire(nonEmpty[0], chunkSize)
+
+    const maxPerMsg = this.serverMaxOpsPerMessage
+    const effectiveChunk =
+      chunkSize ??
+      (maxPerMsg !== null
+        ? Math.min(DEFAULT_OPS_CHUNK_SIZE, maxPerMsg)
+        : DEFAULT_OPS_CHUNK_SIZE)
+
+    const chunks: FugueOp[][] = []
+    let pendingPlain: FugueOp[] = []
+
+    const flushPlain = () => {
+      if (pendingPlain.length === 0) return
+      for (const c of chunkOps(pendingPlain, effectiveChunk)) {
+        chunks.push(c)
+      }
+      pendingPlain = []
+    }
+
+    for (const batch of nonEmpty) {
+      const isAtomicReplacement =
+        chunkSize === undefined &&
+        maxPerMsg !== null &&
+        batch.length <= maxPerMsg &&
+        SyncClient.hasMixedInsertAndDelete(batch)
+
+      if (isAtomicReplacement) {
+        flushPlain()
+        chunks.push(batch)
+      } else if (batch.length > effectiveChunk) {
+        flushPlain()
+        for (const c of this.chunkForWire(batch, chunkSize)) {
+          chunks.push(c)
+        }
+      } else {
+        if (pendingPlain.length + batch.length > effectiveChunk) {
+          flushPlain()
+        }
+        for (let i = 0; i < batch.length; i++) {
+          pendingPlain.push(batch[i])
+        }
+      }
+    }
+    flushPlain()
+    return chunks
   }
 
   private recordLocalOps(
     ops: FugueOp[],
     chunkSize?: number,
   ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
-    if (ops.length === 0) return { ops: [], opsToSend: [], chunks: [] }
-    for (const op of ops) {
-      const k = fugueOpKey(op)
-      if (!this.unackedKeys.has(k)) {
-        this.unackedKeys.add(k)
-        this.unackedOps.push(op)
+    return this.recordLocalBatches(ops.length > 0 ? [ops] : [], chunkSize)
+  }
+
+  private recordLocalBatches(
+    batches: FugueOp[][],
+    chunkSize?: number,
+  ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
+    const nonEmpty: FugueOp[][] = []
+    const ops: FugueOp[] = []
+    for (const batch of batches) {
+      if (batch.length === 0) continue
+      nonEmpty.push(batch)
+      for (const op of batch) {
+        ops.push(op)
+        const k = fugueOpKey(op)
+        if (!this.unackedKeys.has(k)) {
+          this.unackedKeys.add(k)
+          this.unackedOps.push(op)
+        }
       }
     }
+    if (ops.length === 0) return { ops: [], opsToSend: [], chunks: [] }
     if (this.connected) {
       this.rejected = false
-      return { ops, opsToSend: ops, chunks: this.chunkForWire(ops, chunkSize) }
+      return { ops, opsToSend: ops, chunks: this.chunkBatchesForWire(nonEmpty, chunkSize) }
     }
     return { ops, opsToSend: [], chunks: [] }
   }
@@ -765,9 +850,29 @@ export class SyncClient {
       this.doc.applyDelta(msg.delta)
     }
     // Retry any deferred same-room peer batches whose dependencies just arrived in `msg.delta`
-    // BEFORE exporting the client delta so unblocked peer ops are included in `opsToSend`.
-    this.drainPendingPeerBatches(false)
-    const opsToSend = this.doc.exportDelta(msg.serverSyncState)
+    // while preserving each drained batch boundary so an atomic replacement cannot be split
+    // by combining it with neighboring edits over `maxOpsPerMessage`.
+    const preDrainDelta = this.doc.exportDelta(msg.serverSyncState)
+    const drained = this.drainPendingPeerBatches(false)
+    let opsToSend: FugueOp[]
+    let chunks: FugueOp[][]
+    if (drained.appliedBatches.length === 0) {
+      opsToSend = preDrainDelta
+      chunks = this.chunkForWire(opsToSend, chunkSize)
+    } else {
+      const knownByServer = buildSyncStateKnownChecker(msg.serverSyncState)
+      const outboundBatches: FugueOp[][] = []
+      if (preDrainDelta.length > 0) outboundBatches.push(preDrainDelta)
+      for (const batch of drained.appliedBatches) {
+        const missing = batch.filter((op) => !knownByServer(op))
+        if (missing.length > 0) outboundBatches.push(missing)
+      }
+      opsToSend = []
+      for (const batch of outboundBatches) {
+        for (const op of batch) opsToSend.push(op)
+      }
+      chunks = this.chunkBatchesForWire(outboundBatches, chunkSize)
+    }
     this.unackedOps = opsToSend.slice()
     this.unackedKeys = new Set(opsToSend.map(fugueOpKey))
     this.lastServerSyncState = msg.serverSyncState
@@ -780,24 +885,30 @@ export class SyncClient {
     this.notify()
     return {
       opsToSend,
-      chunks: this.chunkForWire(opsToSend, chunkSize),
+      chunks,
       mismatch: null,
     }
   }
 
   /**
    * Drain any deferred local-peer batches whose causal parents have now arrived.
-   * Each ready batch is integrated atomically via `applyBatchChecked` so a peer
-   * replacement can never leak its deletion without its insertion.
+   * Each ready batch is integrated atomically via `applyBatchChecked` and kept on its
+   * own batch boundary so an atomic replacement is never split when coalescing peers.
    */
   private drainPendingPeerBatches(
     recordAsUnacked: boolean,
     chunkSize?: number,
-  ): { applied: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
+  ): {
+    applied: FugueOp[]
+    appliedBatches: FugueOp[][]
+    opsToSend: FugueOp[]
+    chunks: FugueOp[][]
+  } {
     if (this.pendingPeerBatches.length === 0) {
-      return { applied: [], opsToSend: [], chunks: [] }
+      return { applied: [], appliedBatches: [], opsToSend: [], chunks: [] }
     }
     const allApplied: FugueOp[] = []
+    const appliedBatches: FugueOp[][] = []
 
     let progressed = true
     while (progressed && this.pendingPeerBatches.length > 0) {
@@ -807,7 +918,10 @@ export class SyncClient {
         const checked = this.doc.applyBatchChecked(batch)
         if (checked.ok) {
           progressed = true
-          for (const op of checked.applied) allApplied.push(op)
+          if (checked.applied.length > 0) {
+            appliedBatches.push(checked.applied)
+            for (const op of checked.applied) allApplied.push(op)
+          }
         } else {
           stillPending.push(batch)
         }
@@ -815,11 +929,16 @@ export class SyncClient {
       this.pendingPeerBatches = stillPending
     }
 
-    if (recordAsUnacked && allApplied.length > 0) {
-      const out = this.recordLocalOps(allApplied, chunkSize)
-      return { applied: allApplied, opsToSend: out.opsToSend, chunks: out.chunks }
+    if (recordAsUnacked && appliedBatches.length > 0) {
+      const out = this.recordLocalBatches(appliedBatches, chunkSize)
+      return {
+        applied: allApplied,
+        appliedBatches,
+        opsToSend: out.opsToSend,
+        chunks: out.chunks,
+      }
     }
-    return { applied: allApplied, opsToSend: [], chunks: [] }
+    return { applied: allApplied, appliedBatches, opsToSend: [], chunks: [] }
   }
 
   /**
@@ -907,17 +1026,18 @@ export class SyncClient {
     }
 
     const drained = this.drainPendingPeerBatches(false)
-    const combinedApplied =
-      drained.applied.length === 0
-        ? checked.applied
-        : [...checked.applied, ...drained.applied]
-    const out = this.recordLocalOps(combinedApplied, chunkSize)
+    const combinedBatches =
+      checked.applied.length > 0
+        ? [checked.applied, ...drained.appliedBatches]
+        : drained.appliedBatches
+    const out = this.recordLocalBatches(combinedBatches, chunkSize)
+    const totalApplied = checked.applied.length + drained.applied.length
 
-    if (combinedApplied.length > 0) {
+    if (totalApplied > 0) {
       this.notify()
     }
     return {
-      applied: combinedApplied.length,
+      applied: totalApplied,
       deferred: false,
       opsToSend: out.opsToSend,
       chunks: out.chunks,

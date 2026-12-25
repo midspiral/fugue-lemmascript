@@ -2004,4 +2004,70 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     deliverChunks(room, "b-reloaded", reloaded, w.chunks)
     assert.equal(room.getText(), "PA")
   }
+
+  // 8. Wave 1.3 (P2): Combining two deferred edits exceeding maxOpsPerMessage MUST preserve atomic replacement boundaries!
+  {
+    // Cap = 3,500 nodes, maxOpsPerMessage = 4,000.
+    // Batch 1 is a 3,501-op replacement (3,500 inserts + 1 delete <= 4,000) that exceeds maxNodes!
+    // Batch 2 is a 1,000-op insert (total 4,501 > 4,000).
+    // Before the fix, merging into 4,501 ops split Batch 1 into 1,000-op chunks and committed 3,000 chars before rejection!
+    const room = new SyncRoom({ roomId: "defer-boundary", maxNodes: 3_500, maxOpsPerMessage: 4_000 })
+    const tabA = new SyncClient({ roomId: "defer-boundary" })
+    const tabB = new SyncClient({ roomId: "defer-boundary" })
+    const writerC = new SyncClient({ roomId: "defer-boundary" })
+    connectClient(room, "a", tabA)
+    connectClient(room, "b", tabB)
+    connectClient(room, "c", writerC)
+
+    const seedX = tabA.insert(0, "X")
+    deliverChunks(room, "a", tabA, seedX.chunks, [
+      { id: "c", client: writerC },
+      { id: "b", client: tabB },
+    ])
+
+    // Writer C inserts "P" before "X" -> delivered to Tab A first (delayed to Tab B)
+    const insP = writerC.insert(0, "P")
+    const srvP = room.handleOps("c", insP.opsToSend)
+    assert.equal(srvP.ok, true)
+    if (!srvP.ok || !srvP.broadcast) throw new Error("expected broadcast for P")
+    writerC.onAck(srvP.ack.keys)
+    tabA.onRemoteOps(srvP.broadcast.ops)
+    assert.equal(tabA.getText(), "PX")
+
+    // Tab A makes Batch 1: 3,501-op replacement (replace "X" with 3,500 'a's -> fits inside 4,000 maxOpsPerMessage!)
+    const batch1 = tabA.replace(1, 1, "a".repeat(3_500))
+    assert.equal(batch1.ops.length, 3_501)
+    // Tab A makes Batch 2: 1,000-op insert (combined 4,501 > 4,000!)
+    const batch2 = tabA.insert(tabA.getText().length, "b".repeat(1_000))
+    assert.equal(batch2.ops.length, 1_000)
+
+    // Both arrive at Tab B before P -> both deferred!
+    assert.equal(tabB.applyLocalPeerOps("defer-boundary", batch1.ops).deferred, true)
+    assert.equal(tabB.applyLocalPeerOps("defer-boundary", batch2.ops).deferred, true)
+    const savedBeforeP = tabB.save()
+
+    // Case A: P arrives via onRemoteOps -> Batch 1 MUST remain a single 3,501-op chunk (NOT split into 1,000s!)
+    const remoteRes = tabB.onRemoteOps(srvP.broadcast.ops)
+    assert.deepEqual(
+      remoteRes.peerChunks.map((c) => c.length),
+      [3_501, 1_000],
+      "Atomic replacement batch MUST NOT be split when a second deferred edit pushes combined ops over maxOpsPerMessage!",
+    )
+    // Sending Chunk 1 against the room rejects the ENTIRE replacement atomically -> 0 chars committed, room stays "PX"!
+    const srvChunk1 = room.handleOps("b", remoteRes.peerChunks[0])
+    assert.equal(srvChunk1.ok, false)
+    assert.equal(room.getText(), "PX", "ZERO characters may commit from the rejected atomic replacement!")
+
+    // Case B: Reloading before P arrives and reconnecting via onWelcome ALSO preserves the [3_501, 1_000] boundary!
+    const reloaded = SyncClient.load(savedBeforeP, { roomId: "defer-boundary" })
+    const w = connectClient(room, "b-reloaded", reloaded)
+    assert.deepEqual(
+      w.chunks.map((c) => c.length),
+      [3_501, 1_000],
+      "onWelcome must also preserve deferred atomic replacement boundaries!",
+    )
+    const srvWChunk1 = room.handleOps("b-reloaded", w.chunks[0])
+    assert.equal(srvWChunk1.ok, false)
+    assert.equal(room.getText(), "PX")
+  }
 })

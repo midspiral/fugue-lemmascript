@@ -21,6 +21,7 @@ import {
   FugueDoc,
   SyncClient,
   SyncRoom,
+  coalesceNextWireBatch,
   generateReplicaId,
   isValidTree,
   parseClientMessage,
@@ -2264,5 +2265,59 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     const delTwo = bob.delete(0, 1)
     const fencedAfterTransportReject = roomAsync.handleOps("b", delTwo.chunks[0])
     assert.equal(fencedAfterTransportReject.ok, false)
+  }
+
+  // 12. Batch B: `coalesceNextWireBatch` merges consecutive plain batches while keeping
+  //     mixed replacements intact, and `peekUndoInsertCount`/`peekRedoInsertCount` report exact node counts.
+  {
+    const cRoom = new SyncRoom({ roomId: "coalesce-test" })
+    const c = new SyncClient({ roomId: "coalesce-test" })
+    connectClient(cRoom, "c", c)
+    const queue: FugueOp[][] = []
+    for (let i = 0; i < 80; i++) {
+      queue.push(...c.insert(i, "a").chunks)
+    }
+    assert.equal(queue.length, 80)
+    const firstBatch = coalesceNextWireBatch(queue, 50)
+    assert.equal(firstBatch?.length, 50)
+    assert.equal(queue.length, 30)
+    const secondBatch = coalesceNextWireBatch(queue, 50)
+    assert.equal(secondBatch?.length, 30)
+    assert.equal(coalesceNextWireBatch(queue, 50), null)
+
+    // Mixed replacement MUST stay intact and NOT merge with adjacent plain inserts or deletes
+    const mixedRoom = new SyncRoom({ roomId: "coalesce-mixed", maxOpsPerMessage: 4_000 })
+    const mc = new SyncClient({ roomId: "coalesce-mixed" })
+    connectClient(mixedRoom, "m", mc)
+    deliverChunks(mixedRoom, "m", mc, mc.insert(0, "hello").chunks)
+
+    const q2: FugueOp[][] = []
+    q2.push(...mc.insert(5, "!").chunks) // plain insert (1 op)
+    q2.push(...mc.insert(6, "?").chunks) // plain insert (1 op)
+    q2.push(...mc.replace(0, 5, "WORLD").chunks) // mixed replacement (10 ops)
+    q2.push(...mc.delete(0, 1).chunks) // plain delete (1 op)
+    q2.push(...mc.delete(0, 1).chunks) // plain delete (1 op)
+
+    const b1 = coalesceNextWireBatch(q2, 1_000)
+    assert.equal(b1?.length, 2, "two plain inserts coalesce into one wire batch")
+    const b2 = coalesceNextWireBatch(q2, 1_000)
+    assert.equal(b2?.length, 10, "mixed replacement stays whole and isolated")
+    const b3 = coalesceNextWireBatch(q2, 1_000)
+    assert.equal(b3?.length, 2, "two plain deletes coalesce into one wire batch")
+    assert.equal(coalesceNextWireBatch(q2, 1_000), null)
+
+    // peekUndoInsertCount / peekRedoInsertCount accurately predict node insertions (incl. delete undo & replace!)
+    const pc = new SyncClient({ roomId: "peek-test" })
+    pc.insert(0, "abcd")
+    assert.equal(pc.peekUndoInsertCount(), 0, "undoing an insert only deletes")
+    pc.delete(0, 3)
+    assert.equal(pc.peekUndoInsertCount(), 3, "undoing a 3-char delete inserts 3 nodes")
+    pc.undo()
+    assert.equal(pc.peekRedoInsertCount(), 0, "redoing a delete only deletes")
+    pc.redo()
+    pc.replace(0, 1, "XY")
+    assert.equal(pc.peekUndoInsertCount(), 1, "undoing replace(1 -> 2) re-inserts 1 node")
+    pc.undo()
+    assert.equal(pc.peekRedoInsertCount(), 2, "redoing replace(1 -> 2) re-inserts 2 nodes")
   }
 })

@@ -89,6 +89,7 @@ For client/server sync across WebSockets, Durable Objects, or Node/Bun servers, 
 import {
   SyncClient,
   SyncRoom,
+  coalesceNextWireBatch,
   parseClientMessage,
   parseServerMessage,
 } from "fugue-lemmascript"
@@ -130,9 +131,11 @@ let outboundQueue: FugueOp[][] = []
 let chunkInFlight = false
 
 function pumpQueue() {
-  if (chunkInFlight || outboundQueue.length === 0 || !client.isConnected()) return
+  if (chunkInFlight || !client.isConnected()) return
+  const next = coalesceNextWireBatch(outboundQueue, client.getServerMaxOpsPerMessage() ?? 1_000)
+  if (!next) return
   chunkInFlight = true
-  sendToServer({ type: "ops", ops: outboundQueue.shift()! })
+  sendToServer({ type: "ops", ops: next })
 }
 function enqueueChunks(chunks: FugueOp[][]) {
   for (const ops of chunks) if (ops.length > 0) outboundQueue.push(ops)

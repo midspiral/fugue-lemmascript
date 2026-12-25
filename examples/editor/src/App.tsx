@@ -3,6 +3,7 @@ import {
   FugueDoc,
   applyTextDiff,
   collectSideChildren,
+  generateReplicaId,
   type CursorAnchor,
   type FugueNode,
   type FugueOp,
@@ -35,7 +36,7 @@ function buildTreeRows(nodes: FugueNode[]): TreeRow[] {
 type BroadcastMsg =
   | { kind: "ops"; from: number; ops: FugueOp[] }
   | { kind: "sync-req"; from: number; state: SyncState }
-  | { kind: "sync-res"; from: number; to: number; delta: FugueOp[] }
+  | { kind: "sync-res"; from: number; to: number; delta: FugueOp[]; state?: SyncState }
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("studio")
@@ -181,7 +182,7 @@ export default function App() {
   }
 
   // ── Tab 2: Real Multi-Tab Sync (`BroadcastChannel` + `localStorage`) ─────
-  const tabIdRef = useRef<number>(Math.floor(100 + Math.random() * 899))
+  const tabIdRef = useRef<number>(generateReplicaId())
   const liveDocRef = useRef<FugueDoc | null>(null)
   if (!liveDocRef.current) {
     const saved = typeof localStorage !== "undefined" ? localStorage.getItem("fugue-ls-live") : null
@@ -225,11 +226,23 @@ export default function App() {
           from: doc.replicaId,
           to: msg.from,
           delta,
+          state: doc.getSyncState(),
         } satisfies BroadcastMsg)
       } else if (msg.kind === "sync-res" && msg.to === doc.replicaId) {
         if (msg.delta.length > 0) {
           doc.applyDelta(msg.delta)
           refreshLive()
+        }
+        // Symmetric DVV sync: also send our offline ops that the responding peer lacks
+        if (msg.state) {
+          const backDelta = doc.exportDelta(msg.state)
+          if (backDelta.length > 0) {
+            ch.postMessage({
+              kind: "ops",
+              from: doc.replicaId,
+              ops: backDelta,
+            } satisfies BroadcastMsg)
+          }
         }
       }
     }

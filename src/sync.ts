@@ -41,6 +41,75 @@ import {
 /** Default chunk size for outbound op messages (prevents frame / batch-size rejections). */
 export const DEFAULT_OPS_CHUNK_SIZE = 1_000
 
+function hasMixedInsertAndDeleteOps(ops: readonly FugueOp[]): boolean {
+  let hasInsert = false
+  let hasDelete = false
+  for (let i = 0; i < ops.length; i++) {
+    if (ops[i].tag === "insert") hasInsert = true
+    else hasDelete = true
+    if (hasInsert && hasDelete) return true
+  }
+  return false
+}
+
+/**
+ * Dequeue the next wire batch from a FIFO queue of outbound chunks, coalescing consecutive
+ * leading same-tag plain batches (e.g. queued single-keystroke inserts or deletes) up to
+ * `maxOps` while keeping any mixed insert+delete replacement batch intact and isolated.
+ *
+ * Prevents 1-op-per-RTT send-queue backlogs under fast typing or high latency without
+ * breaking single-message replacement atomicity.
+ */
+export function coalesceNextWireBatch(
+  queue: FugueOp[][],
+  maxOps = DEFAULT_OPS_CHUNK_SIZE,
+): FugueOp[] | null {
+  const limit = Math.max(1, maxOps)
+  while (queue.length > 0 && queue[0].length === 0) {
+    queue.shift()
+  }
+  if (queue.length === 0) return null
+
+  const first = queue.shift()!
+  if (hasMixedInsertAndDeleteOps(first) || first.length >= limit) {
+    return first
+  }
+
+  const firstTag = first[0].tag
+  while (queue.length > 0 && queue[0].length === 0) {
+    queue.shift()
+  }
+  if (
+    queue.length === 0 ||
+    hasMixedInsertAndDeleteOps(queue[0]) ||
+    queue[0][0].tag !== firstTag ||
+    first.length + queue[0].length > limit
+  ) {
+    return first
+  }
+
+  const merged = first.slice()
+  while (queue.length > 0) {
+    const next = queue[0]
+    if (next.length === 0) {
+      queue.shift()
+      continue
+    }
+    if (
+      hasMixedInsertAndDeleteOps(next) ||
+      next[0].tag !== firstTag ||
+      merged.length + next.length > limit
+    ) {
+      break
+    }
+    queue.shift()
+    for (let i = 0; i < next.length; i++) {
+      merged.push(next[i])
+    }
+  }
+  return merged
+}
+
 function getWebCrypto():
   | { getRandomValues(arr: ArrayBufferView): ArrayBufferView }
   | undefined {
@@ -509,6 +578,16 @@ export class SyncClient {
     return this.doc.canRedo()
   }
 
+  /** Number of new CRDT nodes the next `undo()` call would insert (for capacity preflight). */
+  peekUndoInsertCount(): number {
+    return this.doc.peekUndoInsertCount()
+  }
+
+  /** Number of new CRDT nodes the next `redo()` call would insert (for capacity preflight). */
+  peekRedoInsertCount(): number {
+    return this.doc.peekRedoInsertCount()
+  }
+
   createAnchor(index: number, bias: "left" | "right" = "right"): CursorAnchor {
     return this.doc.createAnchor(index, bias)
   }
@@ -539,14 +618,7 @@ export class SyncClient {
   }
 
   private static hasMixedInsertAndDelete(ops: FugueOp[]): boolean {
-    let hasInsert = false
-    let hasDelete = false
-    for (let i = 0; i < ops.length; i++) {
-      if (ops[i].tag === "insert") hasInsert = true
-      else hasDelete = true
-      if (hasInsert && hasDelete) return true
-    }
-    return false
+    return hasMixedInsertAndDeleteOps(ops)
   }
 
   /**

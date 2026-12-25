@@ -1012,6 +1012,30 @@ export class FugueDoc {
     return this.redoStack.length > 0
   }
 
+  private static countRestoredNodes(group: UndoEntry[] | undefined, mode: "undo" | "redo"): number {
+    if (!group) return 0
+    let count = 0
+    for (let i = 0; i < group.length; i++) {
+      const entry = group[i]
+      // Undo of a delete (or redo of an insert, which was recorded with kind "insert" when undone) re-inserts nodes
+      const willInsert = mode === "undo" ? entry.kind === "delete" : entry.kind === "insert"
+      if (willInsert) {
+        count += normalizeRestoredUnits(entry.ids, entry.values).units.length
+      }
+    }
+    return count
+  }
+
+  /** Number of new CRDT nodes the next `undo()` call would insert (for capacity preflight). */
+  peekUndoInsertCount(): number {
+    return FugueDoc.countRestoredNodes(this.undoStack[this.undoStack.length - 1], "undo")
+  }
+
+  /** Number of new CRDT nodes the next `redo()` call would insert (for capacity preflight). */
+  peekRedoInsertCount(): number {
+    return FugueDoc.countRestoredNodes(this.redoStack[this.redoStack.length - 1], "redo")
+  }
+
   private applyInverseEntry(
     entry: UndoEntry,
     mode: "undo" | "redo",

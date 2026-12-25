@@ -20,6 +20,8 @@ Every replica agreed. `FugueDoc.treesEqual` was `true`. No Dafny theorem failed.
 
 The fault lived in the editor adapter (`applyTextDiff`), which saw only `(prevText, nextText)` and ran a longest-prefix diff. When Alice typed the second `a` (`capple` → `caapple`), the diff could not tell whether she had inserted the new `a` *before* `apple`'s `a` or *after* it—so it placed the edit to the right of `apple`'s `a`, splitting her word before the operation ever reached Fugue. Deleting opposite characters in `aa` broke the same way: both peers deleted the second node, leaving `a` instead of `""`.
 
+We fixed both apps by capturing the selection before the edit and using it only when it explained the resulting text. The verified core remained unchanged.
+
 That incident sums up what roughly eight rounds of adversarial external review showed us:
 
 - **What happened empirically:** No counterexample was found to any inspected Dafny theorem in the Fugue core; every serious failure we uncovered—scrambled concurrent edits, lost or doubled text, note-to-note leaks, bricked rooms, migration data loss, and auth bypasses—lived outside that verified core (in input translation, multi-channel async glue, runtime limits, storage migrations, or unmodeled protocol edges).

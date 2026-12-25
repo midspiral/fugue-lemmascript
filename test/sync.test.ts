@@ -1647,3 +1647,170 @@ test("Integration hardening: generateReplicaId requires CSPRNG, applyLocalPeerOp
     }
   }
 })
+
+test("External review P1 regressions: online applyLocalPeerOps forwarding, insert-first replace at maxNodes, and >50k deleted IDs handshake", async () => {
+  // 1. P1 #2: Tab A offline types 'A' -> BC to online Tab B -> Tab A closes -> Tab B appends 'B'.
+  //    Tab B forwards Tab A's causal op before 'B' so server & fresh reader get "AB" (never empty!).
+  {
+    const room = new SyncRoom({ roomId: "bc-p1" })
+    const tabA = new SyncClient({ roomId: "bc-p1" })
+    const tabB = new SyncClient({ roomId: "bc-p1" })
+    connectClient(room, "b", tabB)
+
+    // Tab A is offline and types 'A'
+    const aEdit = tabA.insert(0, "A")
+    assert.equal(tabA.isConnected(), false)
+
+    // Online Tab B receives 'A' over BroadcastChannel -> tracked in unackedOps & returned in chunks!
+    const peerRes = tabB.applyLocalPeerOps("bc-p1", aEdit.ops)
+    assert.equal(peerRes.applied, 1)
+    assert.equal(peerRes.opsToSend.length, 1)
+    assert.equal(tabB.hasUnsyncedOps(), true)
+    // Snapshot MUST keep 'A' in unsyncedOps (NOT committedOps!) until acked
+    const parsedSnap = JSON.parse(tabB.save()) as { committedOps: FugueOp[]; unsyncedOps: FugueOp[] }
+    assert.equal(parsedSnap.committedOps.length, 0)
+    assert.equal(parsedSnap.unsyncedOps.length, 1)
+
+    // Tab B forwards Tab A's op, then Tab A closes, then Tab B appends 'B'
+    deliverChunks(room, "b", tabB, peerRes.chunks)
+    const bEdit = tabB.insert(1, "B")
+    deliverChunks(room, "b", tabB, bEdit.chunks)
+
+    assert.equal(room.getText(), "AB")
+    assert.equal(tabB.getText(), "AB")
+    assert.equal(tabB.hasUnsyncedOps(), false)
+
+    // Fresh reader joins and sees "AB"
+    const reader = new SyncClient({ roomId: "bc-p1" })
+    connectClient(room, "r", reader)
+    assert.equal(reader.getText(), "AB")
+
+    // Also verify: if Tab B was rejected BEFORE Tab A's op reached server, recovery preserves BOTH 'A' and 'B'!
+    const roRoom = new SyncRoom({ roomId: "bc-ro", canWrite: () => false })
+    const offA = new SyncClient({ roomId: "bc-ro" })
+    const onB = new SyncClient({ roomId: "bc-ro" })
+    connectClient(roRoom, "b", onB)
+    const p = onB.applyLocalPeerOps("bc-ro", offA.insert(0, "A").ops)
+    onB.insert(1, "B")
+    const rejRes = roRoom.handleOps("b", p.opsToSend)
+    assert.equal(rejRes.ok, false)
+    if (!rejRes.ok && rejRes.rejected) {
+      const rb = onB.onRejected(rejRes.rejected)
+      assert.equal(rb.rejectedText, "AB")
+    }
+  }
+
+  // 2. P1 #3: At maxNodes cap (12,000), selecting 1,000 chars and typing 'B' fits inside
+  //    server's maxOpsPerMessage (4,000) -> sent as ONE atomic message (both live AND on reconnect!),
+  //    AND oversized replacements (> maxOpsPerMessage) emit inserts FIRST for ack-paced safety!
+  {
+    const room = new SyncRoom({ roomId: "cap-replace", maxNodes: 12_000, maxOpsPerMessage: 4_000 })
+    const client = new SyncClient({ roomId: "cap-replace" })
+    const w = connectClient(room, "c1", client)
+    assert.equal(w.mismatch, null)
+    assert.equal(client.getServerMaxNodes(), 12_000)
+    assert.equal(client.getServerMaxOpsPerMessage(), 4_000)
+
+    const seed = client.insert(0, "a".repeat(11_999), 3_000)
+    deliverChunks(room, "c1", client, seed.chunks)
+    assert.equal(room.getNodeCount(), 12_000)
+
+    // 2a. Live 1,001-op replacement stays in ONE atomic chunk (1,001 <= 4,000) -> rejects cleanly!
+    const rep = client.replace(0, 1_000, "B")
+    assert.equal(rep.chunks.length, 1, "1,001-op replacement must stay in ONE atomic message under maxOpsPerMessage=4000!")
+    assert.equal(rep.chunks[0][0].tag, "insert", "replace emits insert BEFORE deletes!")
+
+    const r1 = room.handleOps("c1", rep.chunks[0])
+    assert.equal(r1.ok, false)
+    assert.equal(room.getText().length, 11_999, "NO deletes may commit when replacement exceeds cap!")
+    if (!r1.ok && r1.rejected) {
+      const rb = client.onRejected(r1.rejected)
+      assert.equal(rb.rejectedText, "B")
+      assert.equal(client.getText().length, 11_999)
+      const h2 = room.handleHello("c1", rb.resyncHello)
+      if (h2.ok) client.onWelcome(h2.welcome)
+    }
+
+    // 2b. Offline 1,001-op replacement reconnecting via onWelcome ALSO stays in ONE atomic message!
+    client.onDisconnect()
+    client.replace(0, 1_000, "C")
+    const hRe = room.handleHello("c1", client.createHelloMessage())
+    assert.equal(hRe.ok, true)
+    if (hRe.ok) {
+      const wRe = client.onWelcome(hRe.welcome)
+      assert.equal(wRe.chunks.length, 1, "Offline replacement replay must preserve single-message atomicity!")
+      const rRe = room.handleOps("c1", wRe.chunks[0])
+      assert.equal(rRe.ok, false)
+      assert.equal(room.getText().length, 11_999)
+      if (!rRe.ok && rRe.rejected) {
+        const rb = client.onRejected(rRe.rejected)
+        assert.equal(rb.rejectedText, "C")
+        const h3 = room.handleHello("c1", rb.resyncHello)
+        if (h3.ok) client.onWelcome(h3.welcome)
+      }
+    }
+
+    // 2c. Oversized replacement (> maxOpsPerMessage = 4,000): 4,500 deletes + 1 insert ->
+    //     splits into chunks with insert FIRST so Chunk 1 rejects atomically before any delete commits!
+    const bigRep = client.replace(0, 4_500, "D")
+    assert.ok(bigRep.chunks.length > 1)
+    assert.equal(bigRep.chunks[0][0].tag, "insert")
+    const rBig = room.handleOps("c1", bigRep.chunks[0])
+    assert.equal(rBig.ok, false)
+    assert.equal(room.getText().length, 11_999)
+  }
+
+  // 3. P1 #4: 50,001 inserted & deleted chars in a 250,000-node SyncRoom ->
+  //    BOTH returning client hello AND fresh client welcome parse and succeed!
+  {
+    const persisted: FugueOp[][] = []
+    const room = new SyncRoom({ roomId: "big-tombstones", maxNodes: 250_000, maxOpsPerMessage: 4_000 })
+    const writer = new SyncClient({ roomId: "big-tombstones" })
+    connectClient(room, "w", writer)
+
+    const ins = writer.insert(0, "z".repeat(50_001), 2_000)
+    for (const chunk of ins.chunks) {
+      const r = await room.handleOpsAsync("w", chunk, (b) => {
+        persisted.push(b)
+      })
+      assert.equal(r.ok, true)
+      if (r.ok) writer.onAck(r.ack.keys)
+    }
+    const del = writer.delete(0, 50_001, 2_000)
+    for (const chunk of del.chunks) {
+      const r = await room.handleOpsAsync("w", chunk, (b) => {
+        persisted.push(b)
+      })
+      assert.equal(r.ok, true)
+      if (r.ok) writer.onAck(r.ack.keys)
+    }
+    assert.equal(room.getText(), "")
+    assert.equal(room.getDoc().getSyncState().deleted.length, 50_001)
+
+    // Returning client reconnects with 50,001 deleted IDs in hello.syncState
+    const parsedHello = parseClientMessage(writer.createHelloMessage(), {
+      maxOps: 4_000,
+      maxSyncStateEntries: 250_000,
+    })
+    assert.notEqual(parsedHello, null, "parseClientMessage must accept >50k deleted IDs when configured!")
+    const hReturn = room.handleHello("w", writer.createHelloMessage())
+    assert.equal(hReturn.ok, true, "SyncRoom.handleHello must scale maxSyncStateEntries with maxNodes!")
+    if (hReturn.ok) {
+      const parsedW = parseServerMessage(hReturn.welcome, { maxOps: 300_000 })
+      assert.notEqual(parsedW, null, "parseServerMessage must scale maxSyncStateEntries with maxOps!")
+      assert.equal(writer.onWelcome(parsedW as Extract<typeof parsedW, { type: "welcome" }>).mismatch, null)
+    }
+
+    // Fresh client joins an empty room with 50,001 tombstones
+    const fresh = new SyncClient({ roomId: "big-tombstones" })
+    room.connect("f")
+    const hFresh = room.handleHello("f", fresh.createHelloMessage())
+    assert.equal(hFresh.ok, true)
+    if (hFresh.ok) {
+      const parsedW = parseServerMessage(hFresh.welcome, { maxOps: 300_000 })
+      assert.notEqual(parsedW, null)
+      assert.equal(fresh.onWelcome(parsedW as Extract<typeof parsedW, { type: "welcome" }>).mismatch, null)
+      assert.equal(fresh.getText(), "")
+    }
+  }
+})

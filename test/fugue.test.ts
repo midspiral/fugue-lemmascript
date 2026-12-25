@@ -19,6 +19,7 @@ import {
   applyOpBatchChecked,
   applyOpFast,
   applyTextDiff,
+  applyTextEdit,
   binaryFindInsertPos,
   binaryFindNode,
   buildChildIndex,
@@ -44,6 +45,7 @@ import {
   parseVerifiedSyncState,
   planInsert,
   planInsertFast,
+  planTextEdit,
   renderFromOrderFast,
   renderText,
   resolveAnchor as coreResolveAnchor,
@@ -946,4 +948,225 @@ test("Differential check: FugueDoc batch fast paths (> 32 ops) match Dafny-verif
   assert.deepEqual(docFast.getTree(), docSlow.getTree())
   assert.deepEqual(docFast.getTree(), refChecked.nodes)
   assert.equal(docFast.toString(), docSlow.toString())
+})
+
+test("Wave 1 P1 #1: selection-aware planTextEdit/applyTextEdit preserves non-interleaving & respects valid edit hints", () => {
+  // 1. P1 #1a: "apple" -> Alice types "cat " and Bob types "dog " char-by-char at offset 0.
+  //    applyTextEdit uses pre-edit selection -> "cat dog apple" (NEVER "cdog at apple"!)
+  {
+    const base = new FugueDoc(1)
+    const seedOps = base.insert(0, "apple")
+    const alice = new FugueDoc(1)
+    const bob = new FugueDoc(2)
+    alice.applyRemoteOps(seedOps)
+    bob.applyRemoteOps(seedOps)
+
+    const aliceOps: FugueOp[] = []
+    let aPos = 0
+    for (const ch of "cat ") {
+      const prev = alice.toString()
+      const next = prev.slice(0, aPos) + ch + prev.slice(aPos)
+      aliceOps.push(
+        ...applyTextEdit(alice, next, {
+          prevSelectionStart: aPos,
+          prevSelectionEnd: aPos,
+          inputType: "insertText",
+          nextSelectionStart: aPos + ch.length,
+          nextSelectionEnd: aPos + ch.length,
+        }),
+      )
+      aPos += ch.length
+    }
+    assert.equal(alice.toString(), "cat apple")
+
+    const bobOps: FugueOp[] = []
+    let bPos = 0
+    for (const ch of "dog ") {
+      const prev = bob.toString()
+      const next = prev.slice(0, bPos) + ch + prev.slice(bPos)
+      bobOps.push(
+        ...applyTextEdit(bob, next, {
+          prevSelectionStart: bPos,
+          prevSelectionEnd: bPos,
+          inputType: "insertText",
+          nextSelectionStart: bPos + ch.length,
+          nextSelectionEnd: bPos + ch.length,
+        }),
+      )
+      bPos += ch.length
+    }
+    assert.equal(bob.toString(), "dog apple")
+
+    alice.applyRemoteOps(bobOps)
+    bob.applyRemoteOps(aliceOps)
+    assert.equal(alice.toString(), "cat dog apple")
+    assert.equal(bob.toString(), "cat dog apple")
+    assert.equal(FugueDoc.treesEqual(alice, bob), true)
+  }
+
+  // 2. P1 #1b: "aa" -> Alice deletes first 'a' (Backspace at 1 or Delete at 0), Bob deletes second 'a'
+  //    (Backspace at 2 or Delete at 1) -> MUST merge to "" (NEVER "a"!)
+  for (const [aliceHint, bobHint] of [
+    [
+      { prevSelectionStart: 1, prevSelectionEnd: 1, inputType: "deleteContentBackward", nextSelectionStart: 0, nextSelectionEnd: 0 },
+      { prevSelectionStart: 2, prevSelectionEnd: 2, inputType: "deleteContentBackward", nextSelectionStart: 1, nextSelectionEnd: 1 },
+    ],
+    [
+      { prevSelectionStart: 0, prevSelectionEnd: 0, inputType: "deleteContentForward", nextSelectionStart: 0, nextSelectionEnd: 0 },
+      { prevSelectionStart: 1, prevSelectionEnd: 1, inputType: "deleteContentForward", nextSelectionStart: 1, nextSelectionEnd: 1 },
+    ],
+    [
+      { prevSelectionStart: 0, prevSelectionEnd: 1, inputType: "deleteContentBackward", nextSelectionStart: 0, nextSelectionEnd: 0 },
+      { prevSelectionStart: 1, prevSelectionEnd: 2, inputType: "deleteContentBackward", nextSelectionStart: 1, nextSelectionEnd: 1 },
+    ],
+    // Even without inputType, nextSelectionStart alone disambiguates Backspace vs Delete!
+    [
+      { prevSelectionStart: 1, prevSelectionEnd: 1, nextSelectionStart: 0, nextSelectionEnd: 0 },
+      { prevSelectionStart: 1, prevSelectionEnd: 1, nextSelectionStart: 1, nextSelectionEnd: 1 },
+    ],
+  ]) {
+    const seed = new FugueDoc(1)
+    const seedOps = seed.insert(0, "aa")
+    const a = new FugueDoc(1)
+    const b = new FugueDoc(2)
+    a.applyRemoteOps(seedOps)
+    b.applyRemoteOps(seedOps)
+    const opsA = applyTextEdit(a, "a", aliceHint)
+    const opsB = applyTextEdit(b, "a", bobHint)
+    a.applyRemoteOps(opsB)
+    b.applyRemoteOps(opsA)
+    assert.equal(a.toString(), "")
+    assert.equal(b.toString(), "")
+    assert.equal(FugueDoc.treesEqual(a, b), true)
+  }
+
+  // 3. Property 1 (Soundness): for arbitrary strings, emoji, and arbitrary/stale hints,
+  //    applying planTextEdit's splice reproduces nextText exactly (never splitting surrogate pairs).
+  {
+    const rand = mulberry32(0x7e57ed17)
+    const pool = ["a", "b", "c", "😀", "🚀", " "]
+    for (let i = 0; i < 400; i++) {
+      let prev = ""
+      let next = ""
+      const pLen = Math.floor(rand() * 10)
+      const nLen = Math.floor(rand() * 10)
+      for (let j = 0; j < pLen; j++) prev += pool[Math.floor(rand() * pool.length)]
+      for (let j = 0; j < nLen; j++) next += pool[Math.floor(rand() * pool.length)]
+      const hint = {
+        prevSelectionStart: Math.floor(rand() * (prev.length + 2)),
+        prevSelectionEnd: Math.floor(rand() * (prev.length + 2)),
+        nextSelectionStart: Math.floor(rand() * (next.length + 2)),
+        nextSelectionEnd: Math.floor(rand() * (next.length + 2)),
+      }
+      const plan = planTextEdit(prev, next, hint)
+      if (prev === next) {
+        assert.equal(plan, null)
+      } else {
+        assert.ok(plan)
+        assert.equal(
+          prev.slice(0, plan.utf16Start) + plan.insertText + prev.slice(plan.utf16End),
+          next,
+        )
+      }
+    }
+  }
+
+  // 4. Property 2 (Location-faithfulness): on repetitive strings ("aaaa", "abab", "😀😀"),
+  //    whenever a valid selection / Backspace / Delete / insert / replace hint is supplied,
+  //    planTextEdit MUST return THAT exact splice location (not shifted to an identical neighbor!).
+  {
+    const rand = mulberry32(0x10ca710f)
+    const repPool = ["a", "a", "a", "b", "😀"]
+    for (let i = 0; i < 500; i++) {
+      const units: string[] = []
+      const n = 1 + Math.floor(rand() * 8)
+      for (let j = 0; j < n; j++) units.push(repPool[Math.floor(rand() * repPool.length)])
+      const prev = units.join("")
+      // Compute valid UTF-16 code-point boundaries
+      const bounds: number[] = [0]
+      for (const u of units) bounds.push(bounds[bounds.length - 1] + u.length)
+
+      const kind = i % 4
+      if (kind === 0) {
+        // Pure insert at exact caret `pos` (including inserting an identical character!)
+        const idx = Math.floor(rand() * bounds.length)
+        const pos = bounds[idx]
+        const ins = repPool[Math.floor(rand() * repPool.length)]
+        const next = prev.slice(0, pos) + ins + prev.slice(pos)
+        const plan = planTextEdit(prev, next, {
+          prevSelectionStart: pos,
+          prevSelectionEnd: pos,
+          inputType: "insertText",
+          nextSelectionStart: pos + ins.length,
+          nextSelectionEnd: pos + ins.length,
+        })
+        assert.deepEqual(plan, {
+          utf16Start: pos,
+          utf16End: pos,
+          insertText: ins,
+          source: "selection",
+        })
+      } else if (kind === 1) {
+        // Backspace deleting unit at `idx` (caret starts at `bounds[idx + 1]`)
+        const idx = Math.floor(rand() * units.length)
+        const start = bounds[idx]
+        const end = bounds[idx + 1]
+        const next = prev.slice(0, start) + prev.slice(end)
+        const plan = planTextEdit(prev, next, {
+          prevSelectionStart: end,
+          prevSelectionEnd: end,
+          inputType: "deleteContentBackward",
+          nextSelectionStart: start,
+          nextSelectionEnd: start,
+        })
+        assert.deepEqual(plan, {
+          utf16Start: start,
+          utf16End: end,
+          insertText: "",
+          source: "selection",
+        })
+      } else if (kind === 2) {
+        // Forward Delete deleting unit at `idx` (caret starts at `bounds[idx]`)
+        const idx = Math.floor(rand() * units.length)
+        const start = bounds[idx]
+        const end = bounds[idx + 1]
+        const next = prev.slice(0, start) + prev.slice(end)
+        const plan = planTextEdit(prev, next, {
+          prevSelectionStart: start,
+          prevSelectionEnd: start,
+          inputType: "deleteContentForward",
+          nextSelectionStart: start,
+          nextSelectionEnd: start,
+        })
+        assert.deepEqual(plan, {
+          utf16Start: start,
+          utf16End: end,
+          insertText: "",
+          source: "selection",
+        })
+      } else {
+        // Non-collapsed selection `[start, end]` replaced with text (including identical text + extra)
+        const a = Math.floor(rand() * units.length)
+        const b = a + 1 + Math.floor(rand() * (units.length - a))
+        const start = bounds[a]
+        const end = bounds[b]
+        const ins = rand() < 0.3 ? "" : repPool[Math.floor(rand() * repPool.length)]
+        const next = prev.slice(0, start) + ins + prev.slice(end)
+        if (next === prev) continue
+        const plan = planTextEdit(prev, next, {
+          prevSelectionStart: start,
+          prevSelectionEnd: end,
+          inputType: ins.length === 0 ? "deleteContentBackward" : "insertText",
+          nextSelectionStart: start + ins.length,
+          nextSelectionEnd: start + ins.length,
+        })
+        assert.deepEqual(plan, {
+          utf16Start: start,
+          utf16End: end,
+          insertText: ins,
+          source: "selection",
+        })
+      }
+    }
+  }
 })

@@ -319,6 +319,16 @@ export class FugueDoc {
     return this.opHistory.slice()
   }
 
+  /** Returns the current length of the applied operation log in O(1). */
+  getOpLogLength(): number {
+    return this.opHistory.length
+  }
+
+  /** Returns applied operations from `start` onward in exact causal application order. */
+  getOpLogSlice(start: number): FugueOp[] {
+    return start >= this.opHistory.length ? [] : this.opHistory.slice(Math.max(0, start))
+  }
+
   /**
    * Purely prepare a local insertion batch without mutating `this` until committed.
    * Ensures both `insert` and `undo`/`redo` are atomic (never half-mutated on error).
@@ -470,8 +480,9 @@ export class FugueDoc {
 
   /**
    * Atomically replace `deleteCount` visible nodes at `index` with `text`.
-   * Records a single compound undo entry so Cmd/Ctrl+Z restores the replaced
-   * selection in ONE press with no empty intermediate state.
+   * Emits inserts BEFORE deletes so servers enforcing `maxNodes` reject over-capacity
+   * replacements before committing any destructive deletion, and records a single
+   * compound undo entry so Cmd/Ctrl+Z restores the replaced selection in ONE press.
    */
   replace(index: number, deleteCount: number, text: string, recordUndo = true): FugueOp[] {
     const units = Array.from(text)
@@ -479,8 +490,8 @@ export class FugueDoc {
     if (deleteCount <= 0) return this.insert(index, text, recordUndo)
     if (units.length === 0) return this.delete(index, deleteCount, recordUndo)
 
-    const delRes = this.deleteInternal(index, deleteCount)
-    const prepared = this.prepareInsert(index, units)
+    const clamped = Math.max(0, Math.min(index, this.length))
+    const prepared = this.prepareInsert(clamped, units)
     this.nodes = prepared.nextNodes
     this.counter = prepared.nextCounter
     for (const op of prepared.ops) {
@@ -488,19 +499,25 @@ export class FugueDoc {
     }
     this.invalidateCache()
 
+    const delRes = this.deleteInternal(clamped + units.length, deleteCount)
+
     if (recordUndo) {
-      const group: UndoEntry[] = []
+      const group: UndoEntry[] = [
+        {
+          kind: "insert",
+          ids: prepared.ids,
+          values: units,
+          anchor: prepared.anchor,
+        },
+      ]
       if (delRes.entry) group.push(delRes.entry)
-      group.push({
-        kind: "insert",
-        ids: prepared.ids,
-        values: units,
-        anchor: prepared.anchor,
-      })
       this.undoStack.push(group)
       this.redoStack = []
     }
-    const allOps = [...delRes.ops, ...prepared.ops]
+    const allOps = new Array<FugueOp>(prepared.ops.length + delRes.ops.length)
+    let k = 0
+    for (let i = 0; i < prepared.ops.length; i++) allOps[k++] = prepared.ops[i]
+    for (let i = 0; i < delRes.ops.length; i++) allOps[k++] = delRes.ops[i]
     if (allOps.length > 0) this.notify()
     return allOps
   }
@@ -944,7 +961,8 @@ export class FugueDoc {
    *   - Undoing an insert deletes those node IDs (tombstones).
    *   - Undoing a delete re-inserts at its left-neighbor `"right"` anchor (Theorem 16)
    *     and remaps stale IDs across both stacks.
-   *   - Undoing a `replace` (e.g. from `applyTextDiff`) reverses insert + delete in ONE press.
+   *   - Undoing a `replace` (e.g. from `applyTextEdit` / `applyTextDiff`) reverses
+   *     insert + delete in ONE press.
    */
   undo(): FugueOp[] {
     if (this.undoStack.length === 0) return []
@@ -1150,4 +1168,235 @@ export function applyTextDiff(doc: FugueDoc, nextText: string): FugueOp[] {
   const delCount = prevEnd - start
   const insText = nextText.slice(nextStart, nextEnd)
   return doc.replace(start, delCount, insText)
+}
+
+export interface TextEditHint {
+  /** UTF-16 `selectionStart` captured immediately BEFORE the browser mutated the editor. */
+  prevSelectionStart: number
+  /** UTF-16 `selectionEnd` captured immediately BEFORE the browser mutated the editor. */
+  prevSelectionEnd: number
+  /** Optional `InputEvent.inputType` (e.g. `"insertText"`, `"deleteContentBackward"`, `"deleteContentForward"`). */
+  inputType?: string
+  /** Optional UTF-16 `selectionStart` observed immediately AFTER the browser mutated the editor. */
+  nextSelectionStart?: number
+  /** Optional UTF-16 `selectionEnd` observed immediately AFTER the browser mutated the editor. */
+  nextSelectionEnd?: number
+}
+
+export interface PlannedTextEdit {
+  /** UTF-16 start offset in `prevText` where the splice begins. */
+  utf16Start: number
+  /** UTF-16 end offset in `prevText` (exclusive) where the deleted range ends. */
+  utf16End: number
+  /** Replacement text inserted at `utf16Start`. */
+  insertText: string
+  /** Whether the plan came from the selection/input hint (`"selection"`) or prefix/suffix fallback (`"diff"`). */
+  source: "selection" | "diff"
+}
+
+function isMidSurrogatePair(text: string, utf16Offset: number): boolean {
+  return (
+    utf16Offset > 0 &&
+    utf16Offset < text.length &&
+    isHighSurrogate(text.charCodeAt(utf16Offset - 1)) &&
+    isLowSurrogate(text.charCodeAt(utf16Offset))
+  )
+}
+
+function clampUtf16(n: number, max: number): number {
+  if (!Number.isFinite(n)) return 0
+  return Math.max(0, Math.min(Math.trunc(n), max))
+}
+
+function isBackwardDeleteInputType(inputType?: string): boolean {
+  return (
+    inputType === "deleteContentBackward" ||
+    inputType === "deleteWordBackward" ||
+    inputType === "deleteSoftLineBackward" ||
+    inputType === "deleteHardLineBackward" ||
+    inputType === "deleteByCut"
+  )
+}
+
+function isForwardDeleteInputType(inputType?: string): boolean {
+  return (
+    inputType === "deleteContentForward" ||
+    inputType === "deleteWordForward" ||
+    inputType === "deleteSoftLineForward" ||
+    inputType === "deleteHardLineForward"
+  )
+}
+
+/**
+ * Pure, selection-aware browser edit planner connecting a textarea/input state
+ * transition `(prevText -> nextText)` + optional pre/post-edit selection & `inputType`
+ * to an exact UTF-16 splice `(utf16Start, utf16End, insertText)`.
+ *
+ * Explicit specification:
+ *   1. Returns `null` iff `prevText === nextText`.
+ *   2. Soundness: whenever it returns `p`, `0 <= p.utf16Start <= p.utf16End <= prevText.length`
+ *      and `prevText.slice(0, p.utf16Start) + p.insertText + prevText.slice(p.utf16End) === nextText`.
+ *   3. Surrogate safety: `p.utf16Start` and `p.utf16End` never bisect a valid UTF-16 surrogate pair
+ *      in `prevText` or `nextText`.
+ *   4. Disambiguation: when a browser selection / `inputType` explains `nextText` (e.g. typing `a`
+ *      at `c|apple` -> `caapple`, or deleting opposite characters of `aa`), returns the user's exact
+ *      splice position rather than shifting into identical neighboring characters (preserving Fugue's
+ *      non-interleaving guarantee). Falls back to minimal prefix/suffix diff for unknown edits.
+ */
+export function planTextEdit(
+  prevText: string,
+  nextText: string,
+  hint?: TextEditHint,
+): PlannedTextEdit | null {
+  if (prevText === nextText) return null
+
+  const verifySplice = (uStart: number, uEnd: number): PlannedTextEdit | null => {
+    if (uStart < 0 || uEnd < uStart || uEnd > prevText.length) return null
+    const suffixLen = prevText.length - uEnd
+    const insEnd = nextText.length - suffixLen
+    if (insEnd < uStart || insEnd > nextText.length) return null
+    if (
+      isMidSurrogatePair(prevText, uStart) ||
+      isMidSurrogatePair(prevText, uEnd) ||
+      isMidSurrogatePair(nextText, uStart) ||
+      isMidSurrogatePair(nextText, insEnd)
+    ) {
+      return null
+    }
+    if (prevText.slice(0, uStart) !== nextText.slice(0, uStart)) return null
+    if (prevText.slice(uEnd) !== nextText.slice(insEnd)) return null
+    return {
+      utf16Start: uStart,
+      utf16End: uEnd,
+      insertText: nextText.slice(uStart, insEnd),
+      source: "selection",
+    }
+  }
+
+  if (hint) {
+    const rawStart = clampUtf16(hint.prevSelectionStart, prevText.length)
+    const rawEnd = clampUtf16(hint.prevSelectionEnd, prevText.length)
+    const selStart = Math.min(rawStart, rawEnd)
+    const selEnd = Math.max(rawStart, rawEnd)
+    const hasNextSel =
+      typeof hint.nextSelectionStart === "number" && Number.isFinite(hint.nextSelectionStart)
+    const nextSelStart = hasNextSel
+      ? clampUtf16(hint.nextSelectionStart!, nextText.length)
+      : undefined
+    const nextSelEnd =
+      typeof hint.nextSelectionEnd === "number" && Number.isFinite(hint.nextSelectionEnd)
+        ? clampUtf16(hint.nextSelectionEnd, nextText.length)
+        : nextSelStart
+
+    if (selStart < selEnd) {
+      // Non-collapsed selection replaced, deleted, cut, or pasted over
+      const direct = verifySplice(selStart, selEnd)
+      if (direct) return direct
+    } else if (nextText.length >= prevText.length) {
+      // Collapsed caret insertion (including paste & IME composition commit)
+      const direct = verifySplice(selStart, selStart)
+      if (direct) return direct
+    } else {
+      // Collapsed caret deletion (Backspace vs Delete disambiguated via inputType & nextSelectionStart)
+      const delLen = prevText.length - nextText.length
+      const wantBackward =
+        isBackwardDeleteInputType(hint.inputType) ||
+        (!isForwardDeleteInputType(hint.inputType) &&
+          nextSelStart !== undefined &&
+          nextSelStart === selStart - delLen)
+      const wantForward =
+        isForwardDeleteInputType(hint.inputType) ||
+        (!isBackwardDeleteInputType(hint.inputType) &&
+          nextSelStart !== undefined &&
+          nextSelStart === selStart)
+
+      if (wantBackward && !wantForward) {
+        const back = verifySplice(selStart - delLen, selStart)
+        if (back) return back
+      } else if (wantForward && !wantBackward) {
+        const fwd = verifySplice(selStart, selStart + delLen)
+        if (fwd) return fwd
+      } else {
+        const back = verifySplice(selStart - delLen, selStart)
+        if (back) return back
+        const fwd = verifySplice(selStart, selStart + delLen)
+        if (fwd) return fwd
+      }
+    }
+
+    // Secondary anchor using observed post-edit caret when pre-edit selection was stale
+    if (nextSelStart !== undefined && nextSelStart === nextSelEnd) {
+      if (nextText.length > prevText.length) {
+        const insLen = nextText.length - prevText.length
+        const byNext = verifySplice(nextSelStart - insLen, nextSelStart - insLen)
+        if (byNext) return byNext
+      } else if (nextText.length < prevText.length) {
+        const delLen = prevText.length - nextText.length
+        const byNext = verifySplice(nextSelStart, nextSelStart + delLen)
+        if (byNext) return byNext
+      }
+    }
+  }
+
+  // Fallback: minimal prefix / suffix diff (surrogate-safe)
+  let start = 0
+  const minLen = Math.min(prevText.length, nextText.length)
+  while (start < minLen && prevText.charCodeAt(start) === nextText.charCodeAt(start)) {
+    start += 1
+  }
+  let prevEnd = prevText.length
+  let nextEnd = nextText.length
+  while (
+    prevEnd > start &&
+    nextEnd > start &&
+    prevText.charCodeAt(prevEnd - 1) === nextText.charCodeAt(nextEnd - 1)
+  ) {
+    prevEnd -= 1
+    nextEnd -= 1
+  }
+  if (isMidSurrogatePair(prevText, start) || isMidSurrogatePair(nextText, start)) {
+    start -= 1
+  }
+  if (isMidSurrogatePair(prevText, prevEnd) || isMidSurrogatePair(nextText, nextEnd)) {
+    prevEnd += 1
+    nextEnd += 1
+  }
+  return {
+    utf16Start: start,
+    utf16End: prevEnd,
+    insertText: nextText.slice(start, nextEnd),
+    source: "diff",
+  }
+}
+
+/**
+ * Selection-aware replacement for `applyTextDiff`: uses `planTextEdit` to convert the
+ * browser's actual pre/post-edit selection and `inputType` into exact node offsets via
+ * `doc.utf16ToOffset` and `doc.replace`, preserving Fugue's non-interleaving guarantee
+ * on identical neighboring characters. Falls back cleanly to `applyTextDiff` if no
+ * selection hint explains the mutation or if legacy surrogate nodes don't align.
+ */
+export function applyTextEdit(
+  doc: FugueDoc,
+  nextText: string,
+  hint?: TextEditHint,
+): FugueOp[] {
+  const prevText = doc.toString()
+  if (prevText === nextText) return []
+
+  const plan = planTextEdit(prevText, nextText, hint)
+  if (!plan) return []
+
+  if (plan.source === "selection") {
+    const nodeStart = doc.utf16ToOffset(plan.utf16Start)
+    const nodeEnd = doc.utf16ToOffset(plan.utf16End)
+    if (
+      doc.offsetToUtf16(nodeStart) === plan.utf16Start &&
+      doc.offsetToUtf16(nodeEnd) === plan.utf16End
+    ) {
+      return doc.replace(nodeStart, nodeEnd - nodeStart, plan.insertText)
+    }
+  }
+
+  return applyTextDiff(doc, nextText)
 }

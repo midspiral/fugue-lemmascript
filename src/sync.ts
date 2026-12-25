@@ -30,7 +30,7 @@ import {
   type FugueOp,
   type VerifiedSyncState,
 } from "./fugue.js"
-import { applyTextDiff, FugueDoc, type SyncState } from "./doc.js"
+import { applyTextDiff, applyTextEdit, FugueDoc, type SyncState, type TextEditHint } from "./doc.js"
 import {
   chunkOps,
   fromWireSyncState,
@@ -102,6 +102,10 @@ export type SyncServerMessage =
        * protection is desired; bumping it prevents stale clients from re-uploading purged text.
        */
       roomEpoch?: string
+      /** Optional server-enforced node cap advertised by `SyncRoom` so clients can pre-check capacity. */
+      maxNodes?: number
+      /** Optional server-enforced per-message op limit so clients can preserve single-message replacement atomicity. */
+      maxOpsPerMessage?: number
     }
   | { type: "ops"; ops: FugueOp[] }
   | { type: "ack"; keys: string[] }
@@ -215,11 +219,12 @@ export function buildSyncStateKnownChecker(serverState: SyncState): (op: FugueOp
 /** Strict parser for untrusted client-to-server wire messages. */
 export function parseClientMessage(
   raw: unknown,
-  opts: { maxOps?: number; allowLegacySurrogate?: boolean } = {},
+  opts: { maxOps?: number; maxSyncStateEntries?: number; allowLegacySurrogate?: boolean } = {},
 ): SyncClientMessage | null {
   if (!isPlainRecord(raw) || typeof raw.type !== "string") return null
   if (raw.type === "hello") {
-    const syncState = parseSyncState(raw.syncState)
+    const maxEntries = opts.maxSyncStateEntries ?? Math.max(50_000, opts.maxOps ?? 0)
+    const syncState = parseSyncState(raw.syncState, maxEntries)
     if (!syncState) return null
     return { type: "hello", syncState }
   }
@@ -237,16 +242,17 @@ export function parseClientMessage(
 /** Strict parser for untrusted server-to-client wire messages. */
 export function parseServerMessage(
   raw: unknown,
-  opts: { maxOps?: number; allowLegacySurrogate?: boolean } = {},
+  opts: { maxOps?: number; maxSyncStateEntries?: number; allowLegacySurrogate?: boolean } = {},
 ): SyncServerMessage | null {
   if (!isPlainRecord(raw) || typeof raw.type !== "string") return null
   const maxOps = opts.maxOps ?? 100_000
+  const maxSyncStateEntries = opts.maxSyncStateEntries ?? Math.max(50_000, maxOps)
   if (raw.type === "welcome") {
     const delta = parseFugueOps(raw.delta, {
       maxOps,
       allowLegacySurrogate: opts.allowLegacySurrogate ?? true,
     })
-    const serverSyncState = parseSyncState(raw.serverSyncState)
+    const serverSyncState = parseSyncState(raw.serverSyncState, maxSyncStateEntries)
     if (!delta || !serverSyncState) return null
     if (typeof raw.roomId !== "string" || raw.roomId.length === 0) return null
     let roomEpoch: string | undefined
@@ -254,12 +260,36 @@ export function parseServerMessage(
       if (typeof raw.roomEpoch !== "string" || raw.roomEpoch.length === 0) return null
       roomEpoch = raw.roomEpoch
     }
+    let maxNodes: number | undefined
+    if ("maxNodes" in raw && raw.maxNodes !== undefined) {
+      if (
+        typeof raw.maxNodes !== "number" ||
+        !Number.isInteger(raw.maxNodes) ||
+        raw.maxNodes <= 0
+      ) {
+        return null
+      }
+      maxNodes = raw.maxNodes
+    }
+    let maxOpsPerMessage: number | undefined
+    if ("maxOpsPerMessage" in raw && raw.maxOpsPerMessage !== undefined) {
+      if (
+        typeof raw.maxOpsPerMessage !== "number" ||
+        !Number.isInteger(raw.maxOpsPerMessage) ||
+        raw.maxOpsPerMessage <= 0
+      ) {
+        return null
+      }
+      maxOpsPerMessage = raw.maxOpsPerMessage
+    }
     return {
       type: "welcome",
       delta,
       serverSyncState,
       roomId: raw.roomId,
       ...(roomEpoch !== undefined ? { roomEpoch } : {}),
+      ...(maxNodes !== undefined ? { maxNodes } : {}),
+      ...(maxOpsPerMessage !== undefined ? { maxOpsPerMessage } : {}),
     }
   }
   if (raw.type === "ops") {
@@ -307,6 +337,8 @@ export class SyncClient {
   private unackedOps: FugueOp[] = []
   private unackedKeys = new Set<string>()
   private lastServerSyncState: SyncState | null = null
+  private serverMaxNodes: number | null = null
+  private serverMaxOpsPerMessage: number | null = null
   private committedRevision = 0
   private connected = false
   private awaitingResync = false
@@ -328,7 +360,11 @@ export class SyncClient {
     this.rejectedRecoveryText = options.rejectedRecoveryText ?? ""
     this.doc = new FugueDoc(this.replicaId)
     if (committedOps.length > 0 && unsyncedOps.length > 0) {
-      this.doc.applyRemoteOps([...committedOps, ...unsyncedOps])
+      const combined = new Array<FugueOp>(committedOps.length + unsyncedOps.length)
+      let k = 0
+      for (let i = 0; i < committedOps.length; i++) combined[k++] = committedOps[i]
+      for (let i = 0; i < unsyncedOps.length; i++) combined[k++] = unsyncedOps[i]
+      this.doc.applyRemoteOps(combined)
     } else if (committedOps.length > 0) {
       this.doc.applyRemoteOps(committedOps)
     } else if (unsyncedOps.length > 0) {
@@ -388,6 +424,16 @@ export class SyncClient {
 
   getNodeCount(): number {
     return this.doc.nodeCount
+  }
+
+  /** Server-advertised `maxNodes` cap from the latest `welcome`, or `null` if unknown. */
+  getServerMaxNodes(): number | null {
+    return this.serverMaxNodes
+  }
+
+  /** Server-advertised `maxOpsPerMessage` cap from the latest `welcome`, or `null` if unknown. */
+  getServerMaxOpsPerMessage(): number | null {
+    return this.serverMaxOpsPerMessage
   }
 
   /** Monotonic counter bumped whenever server-confirmed state changes (used by persistence to skip unchanged committed saves). */
@@ -478,9 +524,28 @@ export class SyncClient {
     }
   }
 
+  /**
+   * Partition outbound ops into wire chunks while preserving single-message atomicity
+   * for mixed insert+delete replacements whenever they fit within `maxOpsPerMessage`.
+   */
+  private chunkForWire(ops: FugueOp[], chunkSize?: number): FugueOp[][] {
+    if (ops.length === 0) return []
+    const effectiveChunk = chunkSize ?? DEFAULT_OPS_CHUNK_SIZE
+    if (chunkSize === undefined && this.serverMaxOpsPerMessage !== null && ops.length <= this.serverMaxOpsPerMessage) {
+      let hasInsert = false
+      let hasDelete = false
+      for (let i = 0; i < ops.length; i++) {
+        if (ops[i].tag === "insert") hasInsert = true
+        else hasDelete = true
+        if (hasInsert && hasDelete) return [ops]
+      }
+    }
+    return chunkOps(ops, effectiveChunk)
+  }
+
   private recordLocalOps(
     ops: FugueOp[],
-    chunkSize = DEFAULT_OPS_CHUNK_SIZE,
+    chunkSize?: number,
   ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
     if (ops.length === 0) return { ops: [], opsToSend: [], chunks: [] }
     for (const op of ops) {
@@ -492,7 +557,7 @@ export class SyncClient {
     }
     if (this.connected) {
       this.rejected = false
-      return { ops, opsToSend: ops, chunks: chunkOps(ops, chunkSize) }
+      return { ops, opsToSend: ops, chunks: this.chunkForWire(ops, chunkSize) }
     }
     return { ops, opsToSend: [], chunks: [] }
   }
@@ -500,7 +565,7 @@ export class SyncClient {
   insert(
     index: number,
     text: string,
-    chunkSize = DEFAULT_OPS_CHUNK_SIZE,
+    chunkSize?: number,
   ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
     if (text.length === 0) return { ops: [], opsToSend: [], chunks: [] }
     const clamped = Math.max(0, Math.min(index, this.doc.length))
@@ -513,7 +578,7 @@ export class SyncClient {
   delete(
     index: number,
     count: number,
-    chunkSize = DEFAULT_OPS_CHUNK_SIZE,
+    chunkSize?: number,
   ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
     if (count <= 0) return { ops: [], opsToSend: [], chunks: [] }
     const ops = this.doc.delete(index, count)
@@ -526,7 +591,7 @@ export class SyncClient {
     index: number,
     deleteCount: number,
     text: string,
-    chunkSize = DEFAULT_OPS_CHUNK_SIZE,
+    chunkSize?: number,
   ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
     const ops = this.doc.replace(index, deleteCount, text)
     const out = this.recordLocalOps(ops, chunkSize)
@@ -536,9 +601,26 @@ export class SyncClient {
 
   applyLocalText(
     nextText: string,
-    chunkSize = DEFAULT_OPS_CHUNK_SIZE,
+    chunkSize?: number,
   ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
     const ops = applyTextDiff(this.doc, nextText)
+    if (ops.length === 0) return { ops: [], opsToSend: [], chunks: [] }
+    const out = this.recordLocalOps(ops, chunkSize)
+    this.notify()
+    return out
+  }
+
+  /**
+   * Selection-aware local text edit: uses the browser's pre/post-edit selection
+   * and `inputType` via `applyTextEdit` so insertions and deletions among identical
+   * neighboring characters emit exact Fugue positions (preserving non-interleaving!).
+   */
+  applyTextEdit(
+    nextText: string,
+    hint?: TextEditHint,
+    chunkSize?: number,
+  ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
+    const ops = applyTextEdit(this.doc, nextText, hint)
     if (ops.length === 0) return { ops: [], opsToSend: [], chunks: [] }
     const out = this.recordLocalOps(ops, chunkSize)
     this.notify()
@@ -577,7 +659,7 @@ export class SyncClient {
     return bestAnchor
   }
 
-  undo(chunkSize = DEFAULT_OPS_CHUNK_SIZE): {
+  undo(chunkSize?: number): {
     ops: FugueOp[]
     opsToSend: FugueOp[]
     chunks: FugueOp[][]
@@ -591,7 +673,7 @@ export class SyncClient {
     return { ops, opsToSend, chunks, caretAnchor }
   }
 
-  redo(chunkSize = DEFAULT_OPS_CHUNK_SIZE): {
+  redo(chunkSize?: number): {
     ops: FugueOp[]
     opsToSend: FugueOp[]
     chunks: FugueOp[][]
@@ -613,7 +695,7 @@ export class SyncClient {
    */
   onWelcome(
     msg: SyncWelcomeMessage,
-    chunkSize = DEFAULT_OPS_CHUNK_SIZE,
+    chunkSize?: number,
   ): {
     opsToSend: FugueOp[]
     chunks: FugueOp[][]
@@ -654,6 +736,10 @@ export class SyncClient {
 
     this.roomId = incomingRoomId
     if (incomingRoomEpoch !== null) this.roomEpoch = incomingRoomEpoch
+    if (typeof msg.maxNodes === "number") this.serverMaxNodes = msg.maxNodes
+    if (typeof msg.maxOpsPerMessage === "number") {
+      this.serverMaxOpsPerMessage = msg.maxOpsPerMessage
+    }
     this.roomMismatch = null
 
     if (msg.delta.length > 0) {
@@ -672,7 +758,7 @@ export class SyncClient {
     this.notify()
     return {
       opsToSend,
-      chunks: chunkOps(opsToSend, chunkSize),
+      chunks: this.chunkForWire(opsToSend, chunkSize),
       mismatch: null,
     }
   }
@@ -713,26 +799,41 @@ export class SyncClient {
 
   /**
    * Integrate operations from a trusted same-room local peer (e.g. same-browser
-   * `BroadcastChannel` tab sync while offline).
+   * `BroadcastChannel` tab sync).
    *
    * Unlike `onRemoteOps` (which ignores server wire traffic until `welcome` verifies
    * the room), this method works while disconnected as long as the caller explicitly
-   * passes the matching `roomId` (throwing on mismatch). It does NOT clear `unackedOps`
-   * because a local peer broadcast does not imply durable server persistence; any ops
-   * missing from the server will be exported cleanly on the next `onWelcome` DVV sync.
+   * passes the matching `roomId` (throwing on mismatch). Any newly integrated peer
+   * ops are recorded as unconfirmed (`unackedOps`) in exact causal order—so:
+   *   - `save()` persists them in `unsyncedOps` rather than mistakenly calling them committed,
+   *   - `extractVisibleUnackedText()` preserves them on rejection, and
+   *   - when `this.connected === true`, `opsToSend` / `chunks` are returned so an online tab
+   *     forwards the peer's causal ops to the server BEFORE any dependent local write!
    */
-  applyLocalPeerOps(roomId: string, ops: FugueOp[]): { applied: number } {
+  applyLocalPeerOps(
+    roomId: string,
+    ops: FugueOp[],
+    chunkSize?: number,
+  ): { applied: number; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
     if (roomId !== this.roomId) {
       throw new Error(
         `SyncClient.applyLocalPeerOps roomId mismatch: expected ${JSON.stringify(this.roomId)}, got ${JSON.stringify(roomId)}`,
       )
     }
-    if (ops.length === 0) return { applied: 0 }
+    if (ops.length === 0) return { applied: 0, opsToSend: [], chunks: [] }
+    const logLenBefore = this.doc.getOpLogLength()
     const res = this.doc.applyRemoteOps(ops)
-    if (res.applied > 0) {
-      this.notify()
+    const newlyIntegrated = this.doc.getOpLogSlice(logLenBefore)
+    if (newlyIntegrated.length === 0) {
+      return { applied: res.applied, opsToSend: [], chunks: [] }
     }
-    return { applied: res.applied }
+    const out = this.recordLocalOps(newlyIntegrated, chunkSize)
+    this.notify()
+    return {
+      applied: res.applied,
+      opsToSend: out.opsToSend,
+      chunks: out.chunks,
+    }
   }
 
   /**
@@ -943,7 +1044,7 @@ export class SyncClient {
 
   static load(
     raw: string,
-    options: { replicaId?: number; roomId?: string; roomEpoch?: string | null } = {},
+    options: { replicaId?: number; roomId?: string; roomEpoch?: string | null; maxOps?: number } = {},
   ): SyncClient {
     const parsed = JSON.parse(raw) as Partial<SerializedSyncClient>
     if (
@@ -959,12 +1060,13 @@ export class SyncClient {
     ) {
       throw new Error("Invalid serialized SyncClient snapshot")
     }
+    const maxOps = options.maxOps ?? 1_000_000
     const committed = parseFugueOps(parsed.committedOps, {
-      maxOps: 200_000,
+      maxOps,
       allowLegacySurrogate: true,
     })
     const unsynced = parseFugueOps(parsed.unsyncedOps, {
-      maxOps: 200_000,
+      maxOps,
       allowLegacySurrogate: true,
     })
     if (!committed || !unsynced) {
@@ -1211,7 +1313,8 @@ export class SyncRoom<TMeta = unknown> {
   handleHello(sessionId: string, rawSyncStateOrHello: unknown): HandleHelloResult {
     const session = this.sessions.get(sessionId)
     if (!session) return { ok: false, reason: "unknown session" }
-    const syncState = parseSyncState(this.extractRawSyncState(rawSyncStateOrHello))
+    const maxSyncEntries = Math.max(50_000, this.maxNodes)
+    const syncState = parseSyncState(this.extractRawSyncState(rawSyncStateOrHello), maxSyncEntries)
     if (!syncState) return { ok: false, reason: "invalid syncState" }
     return {
       ok: true,
@@ -1220,6 +1323,8 @@ export class SyncRoom<TMeta = unknown> {
         delta: this.doc.exportDelta(syncState),
         serverSyncState: this.doc.getSyncState(),
         roomId: this.roomId,
+        maxNodes: this.maxNodes,
+        maxOpsPerMessage: this.maxOpsPerMessage,
         ...(this.roomEpoch !== undefined ? { roomEpoch: this.roomEpoch } : {}),
       },
     }

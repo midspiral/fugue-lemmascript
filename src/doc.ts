@@ -1273,7 +1273,7 @@ export function planTextEdit(
     }
   }
 
-  if (hint) {
+  if (hint && hint.inputType !== "historyUndo" && hint.inputType !== "historyRedo") {
     const rawStart = clampUtf16(hint.prevSelectionStart, prevText.length)
     const rawEnd = clampUtf16(hint.prevSelectionEnd, prevText.length)
     const selStart = Math.min(rawStart, rawEnd)

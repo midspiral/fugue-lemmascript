@@ -1169,4 +1169,69 @@ test("Wave 1 P1 #1: selection-aware planTextEdit/applyTextEdit preserves non-int
       }
     }
   }
+
+  // 5. Wave 1.1: Native browser historyUndo / historyRedo bypasses selection inference!
+  //    "abc" -> Alice types "x" ("abcx") -> selects all [0, 4] & invokes native Undo ("abc")
+  //    while Bob deletes "b" -> MUST merge to "ac" (NEVER resurrecting "b" as "abc"!)
+  {
+    const seed = new FugueDoc(1)
+    const seedOps = seed.insert(0, "abc")
+    const alice = new FugueDoc(1)
+    const bob = new FugueDoc(2)
+    alice.applyRemoteOps(seedOps)
+    bob.applyRemoteOps(seedOps)
+
+    const xOps = alice.insert(3, "x")
+    bob.applyRemoteOps(xOps)
+    assert.equal(alice.toString(), "abcx")
+    assert.equal(bob.toString(), "abcx")
+
+    // Alice selects ALL [0, 4] and invokes browser native Undo (`inputType: "historyUndo"`)
+    const plan = planTextEdit("abcx", "abc", {
+      prevSelectionStart: 0,
+      prevSelectionEnd: 4,
+      inputType: "historyUndo",
+      nextSelectionStart: 3,
+      nextSelectionEnd: 3,
+    })
+    assert.deepEqual(plan, {
+      utf16Start: 3,
+      utf16End: 4,
+      insertText: "",
+      source: "diff",
+    })
+    const aliceUndoOps = applyTextEdit(alice, "abc", {
+      prevSelectionStart: 0,
+      prevSelectionEnd: 4,
+      inputType: "historyUndo",
+      nextSelectionStart: 3,
+      nextSelectionEnd: 3,
+    })
+    assert.equal(aliceUndoOps.length, 1)
+    assert.equal(aliceUndoOps[0].tag, "delete")
+
+    // Concurrently Bob deletes 'b'
+    const bobDelB = bob.delete(1, 1)
+    alice.applyRemoteOps(bobDelB)
+    bob.applyRemoteOps(aliceUndoOps)
+
+    assert.equal(alice.toString(), "ac")
+    assert.equal(bob.toString(), "ac")
+    assert.equal(FugueDoc.treesEqual(alice, bob), true)
+
+    // Same for historyRedo
+    const redoPlan = planTextEdit("abc", "abcx", {
+      prevSelectionStart: 0,
+      prevSelectionEnd: 3,
+      inputType: "historyRedo",
+      nextSelectionStart: 4,
+      nextSelectionEnd: 4,
+    })
+    assert.deepEqual(redoPlan, {
+      utf16Start: 3,
+      utf16End: 3,
+      insertText: "x",
+      source: "diff",
+    })
+  }
 })

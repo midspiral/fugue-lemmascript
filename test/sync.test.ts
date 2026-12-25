@@ -1256,7 +1256,11 @@ test("Review Round 5 regressions: onRemoteOps requires connected, SyncClient req
     // 1a. Broadcast arriving BEFORE welcome is ignored (never merged or buffered)
     const freshNote1Client = new SyncClient({ roomId: "note-1" })
     assert.equal(freshNote1Client.isConnected(), false)
-    assert.deepEqual(freshNote1Client.onRemoteOps(rootAttachedOps), { applied: 0 })
+    assert.deepEqual(freshNote1Client.onRemoteOps(rootAttachedOps), {
+      applied: 0,
+      peerOpsToSend: [],
+      peerChunks: [],
+    })
     assert.equal(freshNote1Client.getText(), "")
     assert.equal(freshNote1Client.getDoc().pendingCount, 0)
 
@@ -1271,7 +1275,11 @@ test("Review Round 5 regressions: onRemoteOps requires connected, SyncClient req
       assert.equal(wWrong.mismatch?.reason, "room_id_mismatch")
       assert.equal(alice.isConnected(), false)
     }
-    assert.deepEqual(alice.onRemoteOps(rootAttachedOps), { applied: 0 })
+    assert.deepEqual(alice.onRemoteOps(rootAttachedOps), {
+      applied: 0,
+      peerOpsToSend: [],
+      peerChunks: [],
+    })
     assert.equal(alice.getText(), "note1")
 
     // Reconnecting to note-1 uploads ZERO ops from note-2!
@@ -1812,5 +1820,93 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
       assert.equal(fresh.onWelcome(parsedW as Extract<typeof parsedW, { type: "welcome" }>).mismatch, null)
       assert.equal(fresh.getText(), "")
     }
+  }
+
+  // 4. Wave 1.1: Late-parent peer replacement is deferred atomically as a unit until parent arrives
+  //    (never leaking delete-X without insert-A!), then relayed completely before dependent 'B' -> "PAB"!
+  {
+    const room = new SyncRoom({ roomId: "late-parent" })
+    const writerC = new SyncClient({ roomId: "late-parent" })
+    const tabA = new SyncClient({ roomId: "late-parent" })
+    const tabB = new SyncClient({ roomId: "late-parent" })
+    connectClient(room, "c", writerC)
+    connectClient(room, "a", tabA)
+    connectClient(room, "b", tabB)
+
+    // Seed "X" to everyone
+    const seedX = writerC.insert(0, "X")
+    deliverChunks(room, "c", writerC, seedX.chunks, [
+      { id: "a", client: tabA },
+      { id: "b", client: tabB },
+    ])
+    assert.equal(tabA.getText(), "X")
+    assert.equal(tabB.getText(), "X")
+
+    // Third writer inserts "P" before "X" -> server has "PX"; delivered to Tab A FIRST (delayed to Tab B!)
+    const insP = writerC.insert(0, "P")
+    const srvP = room.handleOps("c", insP.opsToSend)
+    assert.equal(srvP.ok, true)
+    if (!srvP.ok || !srvP.broadcast) throw new Error("expected broadcast for P")
+    writerC.onAck(srvP.ack.keys)
+    tabA.onRemoteOps(srvP.broadcast.ops)
+    assert.equal(tabA.getText(), "PX")
+    assert.equal(tabB.getText(), "X")
+
+    // Tab A replaces "X" with "A" while Tab A's upstream WS is held, sends replacement over BC to Tab B, and closes!
+    const repA = tabA.replace(1, 1, "A")
+    assert.equal(tabA.getText(), "PA")
+    const bcEarly = tabB.applyLocalPeerOps("late-parent", repA.ops)
+    assert.equal(bcEarly.deferred, true, "Peer replacement missing parent P MUST be deferred as a whole unit!")
+    assert.equal(bcEarly.applied, 0)
+    assert.equal(bcEarly.opsToSend.length, 0, "delete-X MUST NOT be forwarded before insert-A is ready!")
+    assert.equal(tabB.getText(), "X")
+
+    // Now P arrives at Tab B via WebSocket -> drains deferred [insert A, delete X] atomically & returns peerChunks!
+    const remoteRes = tabB.onRemoteOps(srvP.broadcast.ops)
+    assert.equal(tabB.getText(), "PA")
+    assert.equal(remoteRes.peerOpsToSend.length, 2)
+    assert.equal(remoteRes.peerChunks.length, 1, "Drained peer replacement stays in ONE atomic chunk!")
+    assert.equal(tabB.hasUnsyncedOps(), true, "Drained peer ops stay unconfirmed until server confirms them!")
+
+    // Tab B relays peerChunks BEFORE appending 'B'
+    deliverChunks(room, "b", tabB, remoteRes.peerChunks)
+    const addB = tabB.insert(2, "B")
+    deliverChunks(room, "b", tabB, addB.chunks)
+
+    assert.equal(room.getText(), "PAB")
+    assert.equal(tabB.getText(), "PAB")
+    const fresh = new SyncClient({ roomId: "late-parent" })
+    connectClient(room, "f", fresh)
+    assert.equal(fresh.getText(), "PAB")
+
+    // Also verify: if P arrives via `onWelcome` (reconnect), deferred peer replacement drains into welcome's `opsToSend`!
+    const tabB2 = new SyncClient({ roomId: "late-parent" })
+    tabB2.applyLocalPeerOps("late-parent", seedX.ops)
+    const deferred2 = tabB2.applyLocalPeerOps("late-parent", repA.ops)
+    assert.equal(deferred2.deferred, true)
+    const room2 = new SyncRoom({ roomId: "late-parent" })
+    room2.connect("s")
+    room2.handleOps("s", seedX.ops)
+    room2.handleOps("s", insP.ops)
+    const w2 = connectClient(room2, "b2", tabB2)
+    assert.equal(tabB2.getText(), "PA")
+    assert.equal(w2.opsToSend.length, 2)
+    deliverChunks(room2, "b2", tabB2, w2.chunks)
+    assert.equal(room2.getText(), "PA")
+  }
+
+  // 5. Wave 1.1 follow-up: SyncClient chunks pure inserts to advertised maxOpsPerMessage < 1,000!
+  {
+    const tinyRoom = new SyncRoom({ roomId: "tiny-cap", maxOpsPerMessage: 2 })
+    const c = new SyncClient({ roomId: "tiny-cap" })
+    connectClient(tinyRoom, "c", c)
+    assert.equal(c.getServerMaxOpsPerMessage(), 2)
+    const ins3 = c.insert(0, "abc")
+    assert.deepEqual(
+      ins3.chunks.map((ch) => ch.length),
+      [2, 1],
+    )
+    deliverChunks(tinyRoom, "c", c, ins3.chunks)
+    assert.equal(tinyRoom.getText(), "abc")
   }
 })

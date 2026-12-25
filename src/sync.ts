@@ -336,6 +336,7 @@ export class SyncClient {
   private roomMismatch: RoomMismatchInfo | null = null
   private unackedOps: FugueOp[] = []
   private unackedKeys = new Set<string>()
+  private pendingPeerBatches: FugueOp[][] = []
   private lastServerSyncState: SyncState | null = null
   private serverMaxNodes: number | null = null
   private serverMaxOpsPerMessage: number | null = null
@@ -530,8 +531,13 @@ export class SyncClient {
    */
   private chunkForWire(ops: FugueOp[], chunkSize?: number): FugueOp[][] {
     if (ops.length === 0) return []
-    const effectiveChunk = chunkSize ?? DEFAULT_OPS_CHUNK_SIZE
-    if (chunkSize === undefined && this.serverMaxOpsPerMessage !== null && ops.length <= this.serverMaxOpsPerMessage) {
+    const maxPerMsg = this.serverMaxOpsPerMessage
+    const effectiveChunk =
+      chunkSize ??
+      (maxPerMsg !== null
+        ? Math.min(DEFAULT_OPS_CHUNK_SIZE, maxPerMsg)
+        : DEFAULT_OPS_CHUNK_SIZE)
+    if (chunkSize === undefined && maxPerMsg !== null && ops.length <= maxPerMsg) {
       let hasInsert = false
       let hasDelete = false
       for (let i = 0; i < ops.length; i++) {
@@ -745,6 +751,9 @@ export class SyncClient {
     if (msg.delta.length > 0) {
       this.doc.applyDelta(msg.delta)
     }
+    // Retry any deferred same-room peer batches whose dependencies just arrived in `msg.delta`
+    // BEFORE exporting the client delta so unblocked peer ops are included in `opsToSend`.
+    this.drainPendingPeerBatches(false)
     const opsToSend = this.doc.exportDelta(msg.serverSyncState)
     this.unackedOps = opsToSend.slice()
     this.unackedKeys = new Set(opsToSend.map(fugueOpKey))
@@ -764,12 +773,63 @@ export class SyncClient {
   }
 
   /**
+   * Drain any deferred local-peer batches whose causal parents have now arrived.
+   * Each ready batch is integrated atomically via `applyBatchChecked` so a peer
+   * replacement can never leak its deletion without its insertion.
+   */
+  private drainPendingPeerBatches(
+    recordAsUnacked: boolean,
+    chunkSize?: number,
+  ): { applied: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
+    if (this.pendingPeerBatches.length === 0) {
+      return { applied: [], opsToSend: [], chunks: [] }
+    }
+    const allApplied: FugueOp[] = []
+    const allOpsToSend: FugueOp[] = []
+    const allChunks: FugueOp[][] = []
+
+    let progressed = true
+    while (progressed && this.pendingPeerBatches.length > 0) {
+      progressed = false
+      const stillPending: FugueOp[][] = []
+      for (const batch of this.pendingPeerBatches) {
+        const checked = this.doc.applyBatchChecked(batch)
+        if (checked.ok) {
+          progressed = true
+          if (checked.applied.length > 0) {
+            for (const op of checked.applied) allApplied.push(op)
+            if (recordAsUnacked) {
+              const out = this.recordLocalOps(checked.applied, chunkSize)
+              for (const op of out.opsToSend) allOpsToSend.push(op)
+              for (const c of out.chunks) allChunks.push(c)
+            }
+          }
+        } else {
+          stillPending.push(batch)
+        }
+      }
+      this.pendingPeerBatches = stillPending
+    }
+
+    return { applied: allApplied, opsToSend: allOpsToSend, chunks: allChunks }
+  }
+
+  /**
    * Apply broadcast remote operations from `SyncRoom`.
    * Ignored unless `this.connected === true` so unverified broadcasts arriving before
    * `welcome` or after a room/epoch mismatch are never merged into the wrong note.
+   *
+   * If any deferred local-peer batches (`applyLocalPeerOps`) were waiting on parents
+   * delivered in `ops`, they are integrated atomically here, tracked as unconfirmed
+   * (`unackedOps`), and returned in `peerOpsToSend` / `peerChunks` for immediate relay.
    */
-  onRemoteOps(ops: FugueOp[]): { applied: number } {
-    if (!this.connected || ops.length === 0) return { applied: 0 }
+  onRemoteOps(
+    ops: FugueOp[],
+    chunkSize?: number,
+  ): { applied: number; peerOpsToSend: FugueOp[]; peerChunks: FugueOp[][] } {
+    if (!this.connected || ops.length === 0) {
+      return { applied: 0, peerOpsToSend: [], peerChunks: [] }
+    }
     const res = this.doc.applyRemoteOps(ops)
     let removedUnacked = false
     if (this.unackedKeys.size > 0) {
@@ -790,49 +850,74 @@ export class SyncClient {
         this.unackedKeys = nextKeys
       }
     }
+    const drained = this.drainPendingPeerBatches(true, chunkSize)
     if (res.applied > 0 || removedUnacked) {
       this.committedRevision += 1
+    }
+    if (res.applied > 0 || removedUnacked || drained.applied.length > 0) {
       this.notify()
     }
-    return { applied: res.applied }
+    return {
+      applied: res.applied + drained.applied.length,
+      peerOpsToSend: drained.opsToSend,
+      peerChunks: drained.chunks,
+    }
   }
 
   /**
-   * Integrate operations from a trusted same-room local peer (e.g. same-browser
+   * Integrate an operation batch from a trusted same-room local peer (e.g. same-browser
    * `BroadcastChannel` tab sync).
    *
-   * Unlike `onRemoteOps` (which ignores server wire traffic until `welcome` verifies
-   * the room), this method works while disconnected as long as the caller explicitly
-   * passes the matching `roomId` (throwing on mismatch). Any newly integrated peer
-   * ops are recorded as unconfirmed (`unackedOps`) in exact causal order—so:
-   *   - `save()` persists them in `unsyncedOps` rather than mistakenly calling them committed,
-   *   - `extractVisibleUnackedText()` preserves them on rejection, and
-   *   - when `this.connected === true`, `opsToSend` / `chunks` are returned so an online tab
-   *     forwards the peer's causal ops to the server BEFORE any dependent local write!
+   * Uses `applyBatchChecked` to integrate the peer batch atomically as a unit: if any
+   * causal parent is missing (e.g. BroadcastChannel beat the WebSocket carrying an
+   * insertion's parent), the ENTIRE batch is deferred in `pendingPeerBatches` (never
+   * leaking a replacement's deletion without its insertion) and retried automatically
+   * when dependencies arrive via `onRemoteOps`, `onWelcome`, or another peer batch.
+   *
+   * Newly integrated peer ops are recorded as unconfirmed (`unackedOps`) until server
+   * confirmation arrives, and when `this.connected === true`, `opsToSend` / `chunks` are
+   * returned so an online tab forwards them before dependent local writes.
    */
   applyLocalPeerOps(
     roomId: string,
     ops: FugueOp[],
     chunkSize?: number,
-  ): { applied: number; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
+  ): { applied: number; deferred: boolean; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
     if (roomId !== this.roomId) {
       throw new Error(
         `SyncClient.applyLocalPeerOps roomId mismatch: expected ${JSON.stringify(this.roomId)}, got ${JSON.stringify(roomId)}`,
       )
     }
-    if (ops.length === 0) return { applied: 0, opsToSend: [], chunks: [] }
-    const logLenBefore = this.doc.getOpLogLength()
-    const res = this.doc.applyRemoteOps(ops)
-    const newlyIntegrated = this.doc.getOpLogSlice(logLenBefore)
-    if (newlyIntegrated.length === 0) {
-      return { applied: res.applied, opsToSend: [], chunks: [] }
+    if (ops.length === 0) {
+      return { applied: 0, deferred: false, opsToSend: [], chunks: [] }
     }
-    const out = this.recordLocalOps(newlyIntegrated, chunkSize)
-    this.notify()
+    const checked = this.doc.applyBatchChecked(ops)
+    if (!checked.ok) {
+      if (this.pendingPeerBatches.length >= 256) {
+        this.pendingPeerBatches.shift()
+      }
+      this.pendingPeerBatches.push(ops.slice())
+      return { applied: 0, deferred: true, opsToSend: [], chunks: [] }
+    }
+
+    const out = this.recordLocalOps(checked.applied, chunkSize)
+    const drained = this.drainPendingPeerBatches(true, chunkSize)
+    const totalApplied = checked.applied.length + drained.applied.length
+    const opsToSend =
+      drained.opsToSend.length === 0
+        ? out.opsToSend
+        : [...out.opsToSend, ...drained.opsToSend]
+    const chunks =
+      drained.chunks.length === 0 ? out.chunks : [...out.chunks, ...drained.chunks]
+
+    if (totalApplied > 0) {
+      this.notify()
+    }
     return {
-      applied: res.applied,
-      opsToSend: out.opsToSend,
-      chunks: out.chunks,
+      applied: totalApplied,
+      deferred: false,
+      opsToSend,
+      chunks,
     }
   }
 
@@ -964,6 +1049,7 @@ export class SyncClient {
     }
     this.unackedOps = []
     this.unackedKeys = new Set()
+    this.pendingPeerBatches = []
     this.lastServerSyncState = this.doc.getSyncState()
     this.committedRevision += 1
 
@@ -1010,6 +1096,7 @@ export class SyncClient {
     }
     this.unackedOps = []
     this.unackedKeys = new Set()
+    this.pendingPeerBatches = []
     this.lastServerSyncState = null
     this.committedRevision += 1
 

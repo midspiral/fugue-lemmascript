@@ -1265,6 +1265,10 @@ export class SyncRoom<TMeta = unknown> {
       return reject("write permission denied")
     }
 
+    if (Array.isArray(rawOps) && rawOps.length > this.maxOpsPerMessage) {
+      return reject(`batch size limit (${this.maxOpsPerMessage} ops) exceeded`)
+    }
+
     const ops = parseFugueOps(rawOps, {
       maxOps: this.maxOpsPerMessage,
       allowLegacySurrogate: this.allowLegacySurrogate,

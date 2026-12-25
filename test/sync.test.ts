@@ -1632,5 +1632,18 @@ test("Integration hardening: generateReplicaId requires CSPRNG, applyLocalPeerOp
     ])
     assert.equal(spoof.ok, false)
     if (!spoof.ok) assert.equal(spoof.rejected?.reason, "replica ownership mismatch")
+
+    // Oversized ops batch returns a clear batch size limit reason instead of generic invalid payload
+    const cappedRoom = new SyncRoom({ roomId: "cap-ops", maxOpsPerMessage: 2 })
+    cappedRoom.connect("s1")
+    const overBatch = cappedRoom.handleOps("s1", [
+      { tag: "delete", target: { replica: 1, counter: 1 } },
+      { tag: "delete", target: { replica: 1, counter: 2 } },
+      { tag: "delete", target: { replica: 1, counter: 3 } },
+    ])
+    assert.equal(overBatch.ok, false)
+    if (!overBatch.ok) {
+      assert.equal(overBatch.rejected?.reason, "batch size limit (2 ops) exceeded")
+    }
   }
 })

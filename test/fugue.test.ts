@@ -36,6 +36,7 @@ import {
   isOpKnownInDvvFast,
   isSingleCodePoint,
   isValidTree,
+  parseCursorAnchor,
   parseFugueId,
   parseFugueOp,
   parseFugueOps,
@@ -730,6 +731,19 @@ test("Strict untrusted JSON validators (parseFugueOp, parseSyncState, isSingleCo
   assert.equal(parseFugueId({ replica: -1, counter: 1 }), null)
   assert.equal(parseFugueId({ replica: 1.5, counter: 1 }), null)
   assert.equal(parseFugueId({ replica: Number.NaN, counter: 1 }), null)
+
+  // parseCursorAnchor accepts root & positive IDs with left/right bias, rejects malformed IDs/biases
+  assert.deepEqual(parseCursorAnchor({ id: { replica: 0, counter: 0 }, bias: "right" }), {
+    id: { replica: 0, counter: 0 },
+    bias: "right",
+  })
+  assert.deepEqual(parseCursorAnchor({ id: { replica: 2, counter: 5 }, bias: "left" }), {
+    id: { replica: 2, counter: 5 },
+    bias: "left",
+  })
+  assert.equal(parseCursorAnchor({ id: { replica: 0, counter: 5 }, bias: "right" }), null)
+  assert.equal(parseCursorAnchor({ id: { replica: 2, counter: 5 }, bias: "center" }), null)
+  assert.equal(parseCursorAnchor(null), null)
 
   // Left-of-root insert rejected
   assert.equal(

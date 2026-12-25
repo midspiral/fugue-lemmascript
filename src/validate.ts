@@ -6,7 +6,7 @@
  * Workers / Durable Objects) with zero dependencies.
  */
 
-import type { FugueId, FugueOp, Side, VerifiedSyncState } from "./fugue.js"
+import type { CursorAnchor, FugueId, FugueOp, Side, VerifiedSyncState } from "./fugue.js"
 import type { SyncState } from "./doc.js"
 
 const MAX_SAFE_ID = Number.MAX_SAFE_INTEGER
@@ -72,6 +72,15 @@ export function parseFugueId(raw: unknown, opts: ParseIdOptions = {}): FugueId |
     return null
   }
   return { replica, counter }
+}
+
+/** Strict parser for a `CursorAnchor` (`{ id, bias }`) from untrusted JSON. */
+export function parseCursorAnchor(raw: unknown): CursorAnchor | null {
+  if (!isPlainRecord(raw)) return null
+  const id = parseFugueId(raw.id, { allowRoot: true })
+  if (!id) return null
+  if (raw.bias !== "left" && raw.bias !== "right") return null
+  return { id, bias: raw.bias }
 }
 
 /** Strict parser for a single `FugueOp` from untrusted JSON. */

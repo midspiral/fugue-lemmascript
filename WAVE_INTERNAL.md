@@ -1,6 +1,6 @@
-# Retrospective: Hardening Waves 1–3 Across Fugue, CoCount, and Chorus
+# Internal Audit Log: Hardening Waves 1–3 Across Fugue, CoCount, and Chorus
 
-A companion to [`RETROSPECTIVE.md`](RETROSPECTIVE.md) and [`LOG.md`](LOG.md) documenting the post-`v0.2` adversarial review, hardening, and deployment cycle across three repositories:
+An internal maintainer companion to [`RETROSPECTIVE.md`](RETROSPECTIVE.md), [`LESSONS.md`](LESSONS.md), and [`LOG.md`](LOG.md) documenting the post-`v0.2` adversarial review, hardening, and deployment cycle across three repositories:
 
 - **`fugue-lemmascript`** (`bea68fa` → `d15299f` / `db84d97`)
 - **`cocount-lemmascript`** (`dd11b05` → `7a14793`, live at `https://cocount-lemmascript.namin.workers.dev`)

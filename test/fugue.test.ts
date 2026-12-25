@@ -582,26 +582,29 @@ test("Legacy main-saved emoji documents (2-node surrogates) edit, delete, and re
     pending: [],
   })
 
+  // Default FugueDoc.load rejects lone surrogates unless allowLegacySurrogate is explicitly enabled
+  assert.throws(() => FugueDoc.load(legacySnapshot), /malformed ops/)
+
   // Case 1: typing "X" before "c" produces "😀abXc" (not "😀aXbc"!)
-  const d1 = FugueDoc.load(legacySnapshot)
+  const d1 = FugueDoc.load(legacySnapshot, undefined, { allowLegacySurrogate: true })
   assert.equal(d1.toString(), "😀abc")
   applyTextDiff(d1, "😀abXc")
   assert.equal(d1.toString(), "😀abXc")
 
   // Case 2: deleting the legacy emoji deletes BOTH surrogate nodes (no lone surrogate left!)
-  const d2 = FugueDoc.load(legacySnapshot)
+  const d2 = FugueDoc.load(legacySnapshot, undefined, { allowLegacySurrogate: true })
   applyTextDiff(d2, "abc")
   assert.equal(d2.toString(), "abc")
   assert.equal(d2.length, 3)
 
   // Case 3: replacing legacy "😀" with "😁" deletes both legacy nodes and inserts 1 code-point node
-  const d3 = FugueDoc.load(legacySnapshot)
+  const d3 = FugueDoc.load(legacySnapshot, undefined, { allowLegacySurrogate: true })
   applyTextDiff(d3, "😁abc")
   assert.equal(d3.toString(), "😁abc")
   assert.equal(d3.length, 4)
 
   // Case 4: doc.utf16ToOffset / doc.offsetToUtf16 work on BOTH legacy and new docs
-  const dLegacy = FugueDoc.load(legacySnapshot)
+  const dLegacy = FugueDoc.load(legacySnapshot, undefined, { allowLegacySurrogate: true })
   assert.equal(dLegacy.utf16ToOffset(2), 2) // after 2-node emoji
   assert.equal(dLegacy.offsetToUtf16(2), 2)
   assert.equal(d3.utf16ToOffset(2), 1) // after 1-node emoji
@@ -932,4 +935,282 @@ test("Differential check: FugueDoc batch fast paths (> 32 ops) match Dafny-verif
   assert.deepEqual(docFast.getTree(), docSlow.getTree())
   assert.deepEqual(docFast.getTree(), refChecked.nodes)
   assert.equal(docFast.toString(), docSlow.toString())
+})
+
+test("FugueDoc.load strictly validates snapshot shape, version, replicaId, counter, ops, and pending", () => {
+  const baseDoc = new FugueDoc(1)
+  baseDoc.insert(0, "hi")
+  const validSnapshot = JSON.parse(baseDoc.save()) as Record<string, unknown>
+
+  // Non-object / wrong version snapshots
+  assert.throws(() => FugueDoc.load("null"), /expected a JSON object/)
+  assert.throws(() => FugueDoc.load("[]"), /expected a JSON object/)
+  assert.throws(() => FugueDoc.load('"hello"'), /expected a JSON object/)
+  assert.throws(() => FugueDoc.load(JSON.stringify({ ...validSnapshot, version: 2 })), /expected version 1/)
+  assert.throws(() => FugueDoc.load(JSON.stringify({ replicaId: 1, counter: 0, ops: [] })), /expected version 1/)
+
+  // Invalid / unsafe replicaId and overrideReplicaId
+  assert.throws(() => FugueDoc.load(JSON.stringify({ ...validSnapshot, replicaId: 0 })), /replicaId/)
+  assert.throws(() => FugueDoc.load(JSON.stringify({ ...validSnapshot, replicaId: -1 })), /replicaId/)
+  assert.throws(() => FugueDoc.load(JSON.stringify({ ...validSnapshot, replicaId: 1.5 })), /replicaId/)
+  assert.throws(
+    () => FugueDoc.load(JSON.stringify({ ...validSnapshot, replicaId: Number.MAX_SAFE_INTEGER + 1 })),
+    /replicaId/,
+  )
+  assert.throws(
+    () => FugueDoc.load(JSON.stringify({ ...validSnapshot, replicaId: "1" })),
+    /replicaId/,
+  )
+  assert.throws(
+    () => FugueDoc.load(baseDoc.save(), Number.MAX_SAFE_INTEGER + 1),
+    /replicaId/,
+  )
+
+  // Corrupt / NaN-producing / unsafe counter
+  assert.throws(() => FugueDoc.load(JSON.stringify({ ...validSnapshot, counter: -1 })), /counter/)
+  assert.throws(() => FugueDoc.load(JSON.stringify({ ...validSnapshot, counter: 1.5 })), /counter/)
+  assert.throws(() => FugueDoc.load(JSON.stringify({ ...validSnapshot, counter: "oops" })), /counter/)
+  assert.throws(() => FugueDoc.load(JSON.stringify({ ...validSnapshot, counter: null })), /counter/)
+  assert.throws(
+    () => FugueDoc.load('{"version":1,"replicaId":1,"counter":1e309,"ops":[]}'),
+    /counter/,
+  )
+  assert.throws(
+    () => FugueDoc.load(JSON.stringify({ ...validSnapshot, counter: Number.MAX_SAFE_INTEGER + 1 })),
+    /counter/,
+  )
+  assert.throws(
+    () => FugueDoc.load(JSON.stringify({ version: 1, replicaId: 1, ops: [] })),
+    /counter/,
+  )
+
+  // Malformed ops: non-array, empty value, multi-char value, lone surrogate, left-of-root, unsafe id
+  assert.throws(() => FugueDoc.load(JSON.stringify({ ...validSnapshot, ops: "bad" })), /malformed ops/)
+  const badOps: unknown[] = [
+    { tag: "insert", id: { replica: 1, counter: 1 }, parent: { replica: 0, counter: 0 }, side: "right", value: "" },
+    { tag: "insert", id: { replica: 1, counter: 1 }, parent: { replica: 0, counter: 0 }, side: "right", value: "ab" },
+    { tag: "insert", id: { replica: 1, counter: 1 }, parent: { replica: 0, counter: 0 }, side: "right", value: "\uD83D" },
+    { tag: "insert", id: { replica: 1, counter: 1 }, parent: { replica: 0, counter: 0 }, side: "right", value: "\uDE00" },
+    { tag: "insert", id: { replica: 1, counter: 1 }, parent: { replica: 0, counter: 0 }, side: "left", value: "a" },
+    {
+      tag: "insert",
+      id: { replica: 1, counter: Number.MAX_SAFE_INTEGER + 1 },
+      parent: { replica: 0, counter: 0 },
+      side: "right",
+      value: "a",
+    },
+    { tag: "delete", target: { replica: 0, counter: 0 } },
+    { tag: "bogus" },
+  ]
+  for (const op of badOps) {
+    assert.throws(
+      () => FugueDoc.load(JSON.stringify({ version: 1, replicaId: 1, counter: 1, ops: [op], pending: [] })),
+      /malformed ops/,
+    )
+    assert.throws(
+      () => FugueDoc.load(JSON.stringify({ version: 1, replicaId: 1, counter: 1, ops: [], pending: [op] })),
+      /malformed pending/,
+    )
+  }
+  assert.throws(
+    () => FugueDoc.load(JSON.stringify({ ...validSnapshot, pending: null })),
+    /malformed pending/,
+  )
+
+  // Optional pending omitted still loads cleanly, and maxOps bound is enforced
+  const withoutPending = FugueDoc.load(
+    JSON.stringify({ version: 1, replicaId: 1, counter: 2, ops: validSnapshot.ops }),
+  )
+  assert.equal(withoutPending.toString(), "hi")
+  assert.equal(withoutPending.getCounter(), 2)
+  assert.throws(() => FugueDoc.load(baseDoc.save(), undefined, { maxOps: 1 }), /malformed ops/)
+  assert.throws(() => FugueDoc.load(baseDoc.save(), undefined, { maxOps: Number.NaN }), /maxOps/)
+})
+
+test("FugueDoc numeric boundary validation: safe replicaId, index/count guards, and counter overflow", () => {
+  // Constructor enforces positive safe integer replicaId
+  for (const badId of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => new FugueDoc(badId), /replicaId/)
+  }
+  const maxSafeDoc = new FugueDoc(Number.MAX_SAFE_INTEGER)
+  assert.equal(maxSafeDoc.replicaId, Number.MAX_SAFE_INTEGER)
+  assert.throws(() => FugueDoc.cloneWithReplica(maxSafeDoc, Number.MAX_SAFE_INTEGER + 1), /replicaId/)
+
+  const doc = new FugueDoc(1)
+  doc.insert(0, "abc")
+
+  // Non-safe-integer numeric indices/counts throw instead of corrupting ops or throwing TypeError
+  const badNums = [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1.5, -0.5, Number.MAX_SAFE_INTEGER + 1]
+  for (const n of badNums) {
+    assert.throws(() => doc.insert(n, "x"), /safe integer/)
+    assert.throws(() => doc.insert(n, ""), /safe integer/)
+    assert.throws(() => doc.delete(n, 1), /safe integer/)
+    assert.throws(() => doc.delete(0, n), /safe integer/)
+    assert.throws(() => doc.replace(n, 1, "x"), /safe integer/)
+    assert.throws(() => doc.replace(0, n, "x"), /safe integer/)
+    assert.throws(() => doc.createAnchor(n, "right"), /safe integer/)
+    assert.throws(() => doc.createAnchor(n, "left"), /safe integer/)
+    assert.throws(() => doc.utf16ToOffset(n), /safe integer/)
+    assert.throws(() => doc.offsetToUtf16(n), /safe integer/)
+    assert.throws(() => doc.setMinCounter(n), /non-negative safe integer/)
+    assert.throws(() => utf16ToCodePointOffset("abc", n), /safe integer/)
+    assert.throws(() => codePointToUtf16Offset("abc", n), /safe integer/)
+  }
+  assert.throws(() => doc.setMinCounter(-1), /non-negative safe integer/)
+  // Document remains completely uncorrupted after all rejected calls
+  assert.equal(doc.toString(), "abc")
+  assert.equal(isValidTree(doc.getTree()), true)
+
+  // Valid out-of-range finite safe integers preserve clamping behavior
+  doc.insert(-5, "S")
+  doc.insert(999, "E")
+  assert.equal(doc.toString(), "SabcE")
+  assert.equal(doc.resolveAnchor(doc.createAnchor(-10, "right")), 0)
+  assert.equal(doc.resolveAnchor(doc.createAnchor(999, "right")), 5)
+  assert.equal(doc.utf16ToOffset(-3), 0)
+  assert.equal(doc.utf16ToOffset(999), 5)
+  assert.equal(doc.offsetToUtf16(-3), 0)
+  assert.equal(doc.offsetToUtf16(999), 5)
+  assert.deepEqual(doc.delete(-1, 2), [])
+  assert.deepEqual(doc.delete(999, 2), [])
+  assert.deepEqual(doc.delete(0, 0), [])
+  assert.deepEqual(doc.delete(0, -3), [])
+  assert.equal(doc.toString(), "SabcE")
+
+  // Counter overflow guard in prepareInsert & replace (atomic: no partial mutation on throw)
+  const overflowDoc = new FugueDoc(1)
+  overflowDoc.insert(0, "ab")
+  overflowDoc.setMinCounter(Number.MAX_SAFE_INTEGER - 1)
+  // Inserting 2 chars would exceed MAX_SAFE_INTEGER -> throws without mutating doc
+  assert.throws(() => overflowDoc.insert(2, "xy"), /counter overflow/)
+  assert.equal(overflowDoc.toString(), "ab")
+  assert.equal(overflowDoc.getCounter(), Number.MAX_SAFE_INTEGER - 1)
+  // replace() also checks overflow BEFORE deleting -> remains atomic
+  assert.throws(() => overflowDoc.replace(0, 1, "xy"), /counter overflow/)
+  assert.equal(overflowDoc.toString(), "ab")
+  assert.equal(overflowDoc.getCounter(), Number.MAX_SAFE_INTEGER - 1)
+  // Inserting exactly 1 char to reach MAX_SAFE_INTEGER succeeds
+  overflowDoc.insert(2, "z")
+  assert.equal(overflowDoc.toString(), "abz")
+  assert.equal(overflowDoc.getCounter(), Number.MAX_SAFE_INTEGER)
+  // Any further insert now throws overflow, while delete still succeeds
+  assert.throws(() => overflowDoc.insert(3, "!"), /counter overflow/)
+  assert.equal(overflowDoc.delete(0, 1).length, 1)
+  assert.equal(overflowDoc.toString(), "bz")
+})
+
+test("FugueDoc snapshot getters and returned ops return deep-cloned copies isolated from internal state", () => {
+  const doc = new FugueDoc(1)
+  const insOps = doc.insert(0, "abc")
+  const delOps = doc.delete(1, 1) // "ac"
+  const anchor = doc.createAnchor(1, "right")
+  assert.equal(doc.toString(), "ac")
+
+  // Mutate getTree() nodes & nested FugueId objects
+  const tree = doc.getTree()
+  tree[0].deleted = false
+  tree[0].id.replica = 999
+  tree[1].deleted = true
+  tree[1].id.counter = 999
+  tree[1].parent.replica = 999
+  tree[1].value = "Z"
+
+  // Mutate getVisibleNodes() nodes & nested FugueId objects
+  const visible = doc.getVisibleNodes()
+  visible[0].deleted = true
+  visible[0].id.counter = 888
+  visible[0].value = "Q"
+
+  // Mutate getOpLog() ops & nested FugueId objects
+  const opLog = doc.getOpLog()
+  for (const op of opLog) {
+    if (op.tag === "insert") {
+      op.id.counter = 777
+      op.parent.replica = 777
+      op.value = "M"
+    } else {
+      op.target.counter = 777
+    }
+  }
+
+  // Mutate ops returned by insert()/delete(), anchor returned by createAnchor(),
+  // delta returned by exportDelta(), and state returned by getVerifiedSyncState()
+  if (insOps[0].tag === "insert") {
+    insOps[0].id.counter = 666
+    insOps[0].value = "W"
+  }
+  if (delOps[0].tag === "delete") {
+    delOps[0].target.counter = 666
+  }
+  anchor.id.counter = 555
+  const delta = doc.exportDelta({ vv: {}, dots: [], deleted: [] })
+  if (delta[0].tag === "insert") {
+    delta[0].id.counter = 444
+  }
+  const vState = doc.getVerifiedSyncState()
+  vState.deleted[0].counter = 333
+
+  // Internal FugueDoc state & invariants remain 100% intact!
+  assert.equal(doc.toString(), "ac")
+  const freshTree = doc.getTree()
+  assert.equal(isValidTree(freshTree), true)
+  assert.equal(freshTree[0].deleted, true)
+  assert.deepEqual(freshTree[0].id, { replica: 0, counter: 0 })
+  assert.deepEqual(freshTree[1].id, { replica: 1, counter: 1 })
+  assert.equal(freshTree[1].value, "a")
+  assert.equal(freshTree[1].deleted, false)
+  assert.equal(freshTree[2].deleted, true)
+
+  const freshVisible = doc.getVisibleNodes()
+  assert.deepEqual(freshVisible.map((n) => n.value), ["a", "c"])
+  assert.deepEqual(freshVisible[0].id, { replica: 1, counter: 1 })
+
+  const freshLog = doc.getOpLog()
+  assert.equal(freshLog.length, 4)
+  assert.equal(freshLog[0].tag, "insert")
+  if (freshLog[0].tag === "insert") {
+    assert.deepEqual(freshLog[0].id, { replica: 1, counter: 1 })
+    assert.equal(freshLog[0].value, "a")
+  }
+  assert.equal(freshLog[3].tag, "delete")
+  if (freshLog[3].tag === "delete") {
+    assert.deepEqual(freshLog[3].target, { replica: 1, counter: 2 })
+  }
+
+  // Mutating input ops AFTER applyRemoteOps / applyBatchChecked cannot corrupt internal state
+  const peer = new FugueDoc(2)
+  const incomingRemote: FugueOp[] = [
+    { tag: "insert", id: { replica: 9, counter: 1 }, parent: { replica: 0, counter: 0 }, side: "right", value: "k" },
+  ]
+  peer.applyRemoteOps(incomingRemote)
+  if (incomingRemote[0].tag === "insert") {
+    incomingRemote[0].id.counter = 999
+    incomingRemote[0].value = "X"
+  }
+  assert.equal(peer.toString(), "k")
+  assert.deepEqual(peer.getTree()[1].id, { replica: 9, counter: 1 })
+
+  const incomingBatch: FugueOp[] = [
+    { tag: "insert", id: { replica: 9, counter: 2 }, parent: { replica: 9, counter: 1 }, side: "right", value: "m" },
+  ]
+  const batchRes = peer.applyBatchChecked(incomingBatch)
+  assert.equal(batchRes.ok, true)
+  if (incomingBatch[0].tag === "insert") {
+    incomingBatch[0].id.counter = 888
+    incomingBatch[0].value = "Y"
+  }
+  if (batchRes.applied[0].tag === "insert") {
+    batchRes.applied[0].id.counter = 777
+    batchRes.applied[0].value = "Z"
+  }
+  assert.equal(peer.toString(), "km")
+  assert.deepEqual(peer.getTree()[2].id, { replica: 9, counter: 2 })
+  assert.equal(isValidTree(peer.getTree()), true)
+
+  // Round-trip save/load and undo still work cleanly after all external mutations
+  const reloaded = FugueDoc.load(doc.save())
+  assert.equal(reloaded.toString(), "ac")
+  assert.equal(FugueDoc.treesEqual(doc, reloaded), true)
+  doc.undo()
+  assert.equal(doc.toString(), "abc")
 })

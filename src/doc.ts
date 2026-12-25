@@ -50,7 +50,7 @@ import {
   type UndoEntry,
   type VerifiedSyncState,
 } from "./fugue.js"
-import { toWireSyncState } from "./validate.js"
+import { parseFugueOps, toWireSyncState, type ParseOpsOptions } from "./validate.js"
 
 export type { ChildIndex, CursorAnchor, UndoEntry }
 
@@ -78,6 +78,51 @@ function opKey(op: FugueOp): string {
   return op.tag === "insert"
     ? `I:${op.id.replica}:${op.id.counter}`
     : `D:${op.target.replica}:${op.target.counter}`
+}
+
+function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
+  return typeof raw === "object" && raw !== null && !Array.isArray(raw)
+}
+
+function assertSafeInt(value: number, name: string): void {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    throw new Error(`${name} must be a safe integer (got ${String(value)})`)
+  }
+}
+
+function assertSafeNonNegInt(value: number, name: string): void {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`${name} must be a non-negative safe integer (got ${String(value)})`)
+  }
+}
+
+function cloneId(id: FugueId): FugueId {
+  return { replica: id.replica, counter: id.counter }
+}
+
+function cloneNode(node: FugueNode): FugueNode {
+  return {
+    id: cloneId(node.id),
+    parent: cloneId(node.parent),
+    side: node.side,
+    value: node.value,
+    deleted: node.deleted,
+  }
+}
+
+function cloneOp(op: FugueOp): FugueOp {
+  return op.tag === "insert"
+    ? {
+        tag: "insert",
+        id: cloneId(op.id),
+        parent: cloneId(op.parent),
+        side: op.side,
+        value: op.value,
+      }
+    : {
+        tag: "delete",
+        target: cloneId(op.target),
+      }
 }
 
 function isHighSurrogate(code: number): boolean {
@@ -156,8 +201,8 @@ export class FugueDoc {
   private cachedLayout: TreeLayout | null = null
 
   constructor(replicaId: number) {
-    if (!Number.isInteger(replicaId) || replicaId <= 0) {
-      throw new Error(`replicaId must be a positive integer (got ${replicaId})`)
+    if (typeof replicaId !== "number" || !Number.isSafeInteger(replicaId) || replicaId <= 0) {
+      throw new Error(`replicaId must be a positive safe integer (got ${String(replicaId)})`)
     }
     this.replicaId = replicaId
     this.nodes = makeInitialTree()
@@ -199,7 +244,7 @@ export class FugueDoc {
     const key = opKey(op)
     if (!this.opHistoryKeys.has(key)) {
       this.opHistoryKeys.add(key)
-      this.opHistory.push(op)
+      this.opHistory.push(cloneOp(op))
     }
   }
 
@@ -239,6 +284,7 @@ export class FugueDoc {
    * 1-node-per-code-point emoji and legacy 2-node-surrogate documents.
    */
   utf16ToOffset(utf16Index: number): number {
+    assertSafeInt(utf16Index, "utf16Index")
     const layout = this.ensureLayout()
     const clamped = Math.max(0, utf16Index)
     let utf16 = 0
@@ -254,6 +300,7 @@ export class FugueDoc {
    * code-unit offset for HTML `<textarea>` `setSelectionRange`.
    */
   offsetToUtf16(nodeOffset: number): number {
+    assertSafeInt(nodeOffset, "nodeOffset")
     const layout = this.ensureLayout()
     const clamped = Math.max(0, Math.min(nodeOffset, layout.vis.length))
     let utf16 = 0
@@ -270,7 +317,8 @@ export class FugueDoc {
 
   /** Advance the local counter floor (never moving backward) so dropped ops never reuse IDs. */
   setMinCounter(minCounter: number): void {
-    if (Number.isInteger(minCounter) && minCounter > this.counter) {
+    assertSafeNonNegInt(minCounter, "minCounter")
+    if (minCounter > this.counter) {
       this.counter = minCounter
     }
   }
@@ -303,20 +351,32 @@ export class FugueDoc {
     return doc
   }
 
-  /** Returns a shallow copy of the canonical ID-sorted Fugue tree. */
+  /** Returns a deep-cloned copy of the canonical ID-sorted Fugue tree. */
   getTree(): FugueNode[] {
-    return this.nodes.slice()
+    const out: FugueNode[] = new Array(this.nodes.length)
+    for (let i = 0; i < this.nodes.length; i++) {
+      out[i] = cloneNode(this.nodes[i])
+    }
+    return out
   }
 
-  /** Returns all visible (non-deleted) Fugue nodes in canonical document order. */
+  /** Returns deep-cloned visible (non-deleted) Fugue nodes in canonical document order. */
   getVisibleNodes(): FugueNode[] {
     const layout = this.ensureLayout()
-    return layout.vis.map((i) => this.nodes[i])
+    const out: FugueNode[] = new Array(layout.vis.length)
+    for (let i = 0; i < layout.vis.length; i++) {
+      out[i] = cloneNode(this.nodes[layout.vis[i]])
+    }
+    return out
   }
 
-  /** Returns the full operation log in causal application order (for sync/inspection). */
+  /** Returns a deep-cloned copy of the full operation log in causal application order (for sync/inspection). */
   getOpLog(): FugueOp[] {
-    return this.opHistory.slice()
+    const out: FugueOp[] = new Array(this.opHistory.length)
+    for (let i = 0; i < this.opHistory.length; i++) {
+      out[i] = cloneOp(this.opHistory[i])
+    }
+    return out
   }
 
   /**
@@ -333,9 +393,16 @@ export class FugueDoc {
     nextNodes: FugueNode[]
     nextCounter: number
   } {
+    assertSafeInt(index, "index")
+    if (units.length > Number.MAX_SAFE_INTEGER - this.counter) {
+      throw new Error(
+        `FugueDoc counter overflow: counter (${this.counter}) + insert length (${units.length}) exceeds Number.MAX_SAFE_INTEGER`,
+      )
+    }
     const layout = this.ensureLayout()
     const clamped = Math.max(0, Math.min(index, layout.vis.length))
-    const anchor = createAnchorFromVisible(this.nodes, layout.vis, clamped, "right")
+    const rawAnchor = createAnchorFromVisible(this.nodes, layout.vis, clamped, "right")
+    const anchor: CursorAnchor = { id: cloneId(rawAnchor.id), bias: rawAnchor.bias }
     const firstPlan = planInsertFast(this.nodes, layout.index, layout.vis, clamped)
 
     const ops: FugueOp[] = new Array(units.length)
@@ -348,10 +415,10 @@ export class FugueDoc {
       const ch = units[i]
       nextCounter += 1
       const id: FugueId = { replica: this.replicaId, counter: nextCounter }
-      const parent = i === 0 ? firstPlan.parent : prevId!
+      const parent = i === 0 ? cloneId(firstPlan.parent) : cloneId(prevId!)
       const side = i === 0 ? firstPlan.side : "right"
-      ops[i] = { tag: "insert", id, parent, side, value: ch }
-      ids[i] = id
+      ops[i] = { tag: "insert", id: cloneId(id), parent: cloneId(parent), side, value: ch }
+      ids[i] = cloneId(id)
       newNodes[i] = { id, parent, side, value: ch, deleted: false }
       prevId = id
     }
@@ -359,7 +426,7 @@ export class FugueDoc {
     let nextNodes: FugueNode[]
     if (ops.length === 1) {
       // Single-char edit delegates directly to Dafny-verified `applyOpFast`
-      nextNodes = applyOpFast(this.nodes, ops[0])
+      nextNodes = applyOpFast(this.nodes, cloneOp(ops[0]))
     } else {
       const pos = binaryFindInsertPos(this.nodes, newNodes[0].id)
       const lastNewId = newNodes[newNodes.length - 1].id
@@ -384,6 +451,7 @@ export class FugueDoc {
    * Splits `text` by Unicode code point (never splitting UTF-16 surrogate pairs).
    */
   insert(index: number, text: string, recordUndo = true): FugueOp[] {
+    assertSafeInt(index, "index")
     const units = Array.from(text)
     if (units.length === 0) return []
 
@@ -425,21 +493,24 @@ export class FugueDoc {
     index: number,
     count: number,
   ): { ops: FugueOp[]; entry: UndoEntry | null } {
+    assertSafeInt(index, "index")
+    assertSafeInt(count, "count")
     const layout = this.ensureLayout()
     const len = layout.vis.length
     if (index < 0 || index >= len || count <= 0) return { ops: [], entry: null }
     const actualCount = Math.min(count, len - index)
 
-    const anchor = createAnchorFromVisible(this.nodes, layout.vis, index, "right")
+    const rawAnchor = createAnchorFromVisible(this.nodes, layout.vis, index, "right")
+    const anchor: CursorAnchor = { id: cloneId(rawAnchor.id), bias: rawAnchor.bias }
     const ids: FugueId[] = new Array(actualCount)
     const values: string[] = new Array(actualCount)
     const ops: FugueOp[] = new Array(actualCount)
 
     if (actualCount === 1) {
       const node = this.nodes[layout.vis[index]]
-      ids[0] = node.id
+      ids[0] = cloneId(node.id)
       values[0] = node.value
-      const op: FugueOp = { tag: "delete", target: node.id }
+      const op: FugueOp = { tag: "delete", target: cloneId(node.id) }
       ops[0] = op
       this.nodes = applyOpFast(this.nodes, op)
       this.recordOp(op)
@@ -448,9 +519,9 @@ export class FugueDoc {
       for (let i = 0; i < actualCount; i++) {
         const nodeIdx = layout.vis[index + i]
         const node = nextNodes[nodeIdx]
-        ids[i] = node.id
+        ids[i] = cloneId(node.id)
         values[i] = node.value
-        const op: FugueOp = { tag: "delete", target: node.id }
+        const op: FugueOp = { tag: "delete", target: cloneId(node.id) }
         ops[i] = op
         nextNodes[nodeIdx] = {
           id: node.id,
@@ -474,7 +545,14 @@ export class FugueDoc {
    * selection in ONE press with no empty intermediate state.
    */
   replace(index: number, deleteCount: number, text: string, recordUndo = true): FugueOp[] {
+    assertSafeInt(index, "index")
+    assertSafeInt(deleteCount, "deleteCount")
     const units = Array.from(text)
+    if (units.length > Number.MAX_SAFE_INTEGER - this.counter) {
+      throw new Error(
+        `FugueDoc counter overflow: counter (${this.counter}) + insert length (${units.length}) exceeds Number.MAX_SAFE_INTEGER`,
+      )
+    }
     if (deleteCount <= 0 && units.length === 0) return []
     if (deleteCount <= 0) return this.insert(index, text, recordUndo)
     if (units.length === 0) return this.delete(index, deleteCount, recordUndo)
@@ -511,8 +589,10 @@ export class FugueDoc {
    * at all offsets including `index === 0` with `bias === "left"`).
    */
   createAnchor(index: number, bias: AnchorBias = "right"): CursorAnchor {
+    assertSafeInt(index, "index")
     const layout = this.ensureLayout()
-    return createAnchorFromVisible(this.nodes, layout.vis, index, bias)
+    const anchor = createAnchorFromVisible(this.nodes, layout.vis, index, bias)
+    return { id: cloneId(anchor.id), bias: anchor.bias }
   }
 
   /** Resolve a cursor anchor using Dafny-verified `resolveAnchorFast`. */
@@ -536,7 +616,7 @@ export class FugueDoc {
       const key = opKey(op)
       if (!this.pendingKeys.has(key)) {
         this.pendingKeys.add(key)
-        this.pending.push(op)
+        this.pending.push(cloneOp(op))
       }
     }
 
@@ -705,14 +785,15 @@ export class FugueDoc {
    *     so server ingestion of 10k-char pastes finishes in milliseconds without mutating on failure.
    */
   applyBatchChecked(ops: FugueOp[]): { ok: boolean; applied: FugueOp[] } {
-    if (ops.length <= 32) {
-      const res = applyOpBatchChecked(this.nodes, ops)
+    const clonedOps = ops.map(cloneOp)
+    if (clonedOps.length <= 32) {
+      const res = applyOpBatchChecked(this.nodes, clonedOps)
       if (!res.ok) return { ok: false, applied: [] }
       const newlyApplied: FugueOp[] = []
-      for (const op of ops) {
+      for (const op of clonedOps) {
         const key = opKey(op)
         if (!this.opHistoryKeys.has(key)) {
-          newlyApplied.push(op)
+          newlyApplied.push(cloneOp(op))
           this.recordOp(op)
         }
         if (op.tag === "insert" && op.id.replica === this.replicaId) {
@@ -736,7 +817,7 @@ export class FugueDoc {
     const stagedHistoryKeys = new Set<string>()
     let mutated = false
 
-    for (const op of ops) {
+    for (const op of clonedOps) {
       if (op.tag === "insert") {
         if (op.id.replica <= 0 || op.id.counter <= 0) return { ok: false, applied: [] }
         if (op.parent.replica === 0 && op.parent.counter === 0 && op.side === "left") {
@@ -783,12 +864,12 @@ export class FugueDoc {
       const key = opKey(op)
       if (!this.opHistoryKeys.has(key) && !stagedHistoryKeys.has(key)) {
         stagedHistoryKeys.add(key)
-        newlyApplied.push(op)
+        newlyApplied.push(cloneOp(op))
       }
     }
 
     // Batch is 100% causally valid — commit atomically!
-    for (const op of ops) {
+    for (const op of clonedOps) {
       this.recordOp(op)
       if (op.tag === "insert" && op.id.replica === this.replicaId) {
         this.counter = Math.max(this.counter, op.id.counter)
@@ -806,7 +887,12 @@ export class FugueDoc {
 
   /** Dafny-verified Dotted Version Vector summary (`computeVerifiedSyncState`, Theorem 15a). */
   getVerifiedSyncState(): VerifiedSyncState {
-    return computeVerifiedSyncState(this.nodes)
+    const state = computeVerifiedSyncState(this.nodes)
+    return {
+      entries: state.entries,
+      dots: state.dots.map(cloneId),
+      deleted: state.deleted.map(cloneId),
+    }
   }
 
   /** Compact wire Dotted Version Vector sync summary (backed by Dafny-verified `computeVerifiedSyncState`). */
@@ -819,7 +905,7 @@ export class FugueDoc {
    * using Dafny-verified `exportDeltaVerified` (Theorem 15b).
    */
   exportDeltaVerified(remoteState: VerifiedSyncState): FugueOp[] {
-    return coreExportDeltaVerified(this.opHistory, remoteState)
+    return coreExportDeltaVerified(this.opHistory, remoteState).map(cloneOp)
   }
 
   /**
@@ -834,11 +920,11 @@ export class FugueDoc {
       if (op.tag === "insert") {
         const prefix = remoteState.vv[op.id.replica] ?? 0
         if (op.id.counter > prefix && !remoteDots.has(idKey(op.id))) {
-          out.push(op)
+          out.push(cloneOp(op))
         }
       } else {
         if (!remoteDeleted.has(idKey(op.target))) {
-          out.push(op)
+          out.push(cloneOp(op))
         }
       }
     }
@@ -882,7 +968,7 @@ export class FugueDoc {
         const idx = binaryFindNode(nextNodes, id)
         if (idx >= 0) {
           const cur = nextNodes[idx]
-          const op: FugueOp = { tag: "delete", target: id }
+          const op: FugueOp = { tag: "delete", target: cloneId(id) }
           if (!cur.deleted) {
             nextNodes[idx] = {
               id: cur.id,
@@ -1017,20 +1103,59 @@ export class FugueDoc {
   }
 
   /** Restore a `FugueDoc` from a saved JSON snapshot (optionally assigning a new replicaId). */
-  static load(json: string, overrideReplicaId?: number): FugueDoc {
-    const parsed = JSON.parse(json) as {
-      replicaId: number
-      counter: number
-      ops: FugueOp[]
-      pending?: FugueOp[]
+  static load(
+    json: string,
+    overrideReplicaId?: number,
+    options: ParseOpsOptions = {},
+  ): FugueDoc {
+    const raw: unknown = JSON.parse(json)
+    if (!isPlainRecord(raw)) {
+      throw new Error("Invalid FugueDoc snapshot: expected a JSON object")
     }
-    const doc = new FugueDoc(overrideReplicaId ?? parsed.replicaId)
-    doc.applyRemoteOps(parsed.ops)
-    if (parsed.pending && parsed.pending.length > 0) {
-      doc.applyRemoteOps(parsed.pending)
+    if (raw.version !== 1) {
+      throw new Error(`Invalid FugueDoc snapshot: expected version 1 (got ${String(raw.version)})`)
     }
-    if (overrideReplicaId === undefined || overrideReplicaId === parsed.replicaId) {
-      doc.counter = Math.max(doc.counter, parsed.counter)
+    if (typeof raw.replicaId !== "number" || !Number.isSafeInteger(raw.replicaId) || raw.replicaId <= 0) {
+      throw new Error(
+        `Invalid FugueDoc snapshot: replicaId must be a positive safe integer (got ${String(raw.replicaId)})`,
+      )
+    }
+    if (typeof raw.counter !== "number" || !Number.isSafeInteger(raw.counter) || raw.counter < 0) {
+      throw new Error(
+        `Invalid FugueDoc snapshot: counter must be a non-negative safe integer (got ${String(raw.counter)})`,
+      )
+    }
+    const maxOps = options.maxOps ?? 200_000
+    assertSafeNonNegInt(maxOps, "maxOps")
+    const parseOpts: ParseOpsOptions = {
+      maxOps,
+      allowLegacySurrogate: options.allowLegacySurrogate ?? false,
+    }
+    const ops = parseFugueOps(raw.ops, parseOpts)
+    if (!ops) {
+      throw new Error("Invalid FugueDoc snapshot: malformed ops array")
+    }
+    let pending: FugueOp[] = []
+    if (raw.pending !== undefined) {
+      const parsedPending = parseFugueOps(raw.pending, parseOpts)
+      if (!parsedPending) {
+        throw new Error("Invalid FugueDoc snapshot: malformed pending array")
+      }
+      pending = parsedPending
+    }
+    const effectiveReplicaId = overrideReplicaId ?? raw.replicaId
+    const doc = new FugueDoc(effectiveReplicaId)
+    doc.applyRemoteOps(ops)
+    if (pending.length > 0) {
+      doc.applyRemoteOps(pending)
+    }
+    for (const op of doc.pending) {
+      if (op.tag === "insert" && op.id.replica === effectiveReplicaId) {
+        doc.counter = Math.max(doc.counter, op.id.counter)
+      }
+    }
+    if (overrideReplicaId === undefined || overrideReplicaId === raw.replicaId) {
+      doc.counter = Math.max(doc.counter, raw.counter)
     }
     return doc
   }
@@ -1057,6 +1182,7 @@ export class FugueDoc {
 
 /** Convert a UTF-16 code-unit offset (e.g. HTML `<textarea>` `selectionStart`) to a code-point offset. */
 export function utf16ToCodePointOffset(text: string, utf16Offset: number): number {
+  assertSafeInt(utf16Offset, "utf16Offset")
   const clamped = Math.max(0, Math.min(utf16Offset, text.length))
   let cp = 0
   let i = 0
@@ -1070,6 +1196,7 @@ export function utf16ToCodePointOffset(text: string, utf16Offset: number): numbe
 
 /** Convert a code-point offset back to a UTF-16 code-unit offset. */
 export function codePointToUtf16Offset(text: string, cpOffset: number): number {
+  assertSafeInt(cpOffset, "cpOffset")
   let cp = 0
   let i = 0
   while (i < text.length && cp < cpOffset) {

@@ -1,4 +1,6 @@
 {
+  "string-semantics": "javascript-utf16",
+  "dafny-library": "local",
   "proof-files": {
     "src/fugue.ts": ["proofs/fugue_laws.dfy"]
   }

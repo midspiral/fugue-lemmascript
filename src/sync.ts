@@ -733,34 +733,22 @@ export class SyncClient {
 
   private anchorAfterLocalOps(ops: FugueOp[]): CursorAnchor | null {
     if (ops.length === 0) return null
-    let bestAnchor: CursorAnchor | null = null
-    let bestOffset = -1
-    let isInsertBatch = false
-
+    const anchors: CursorAnchor[] = []
     for (const op of ops) {
-      if (op.tag === "insert") {
-        isInsertBatch = true
-        const anchor: CursorAnchor = { id: op.id, bias: "right" }
-        const offset = this.doc.resolveAnchor(anchor)
-        if (bestAnchor === null || offset > bestOffset) {
-          bestAnchor = anchor
-          bestOffset = offset
-        }
+      if (op.tag === "insert") anchors.push({ id: op.id, bias: "right" })
+    }
+    const hasInserts = anchors.length > 0
+    if (!hasInserts) {
+      for (const op of ops) {
+        if (op.tag === "delete") anchors.push({ id: op.target, bias: "left" })
       }
     }
-    if (isInsertBatch && bestAnchor) return bestAnchor
-
-    for (const op of ops) {
-      if (op.tag === "delete") {
-        const anchor: CursorAnchor = { id: op.target, bias: "left" }
-        const offset = this.doc.resolveAnchor(anchor)
-        if (bestAnchor === null || offset < bestOffset) {
-          bestAnchor = anchor
-          bestOffset = offset
-        }
-      }
+    const offsets = this.doc.resolveAnchors(anchors)
+    let best = 0
+    for (let i = 1; i < offsets.length; i++) {
+      if (hasInserts ? offsets[i] > offsets[best] : offsets[i] < offsets[best]) best = i
     }
-    return bestAnchor
+    return anchors[best]
   }
 
   undo(chunkSize?: number): {

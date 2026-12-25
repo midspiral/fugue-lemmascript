@@ -1253,3 +1253,30 @@ test("Wave 2: 150,000-character paste + undo + redo completes without RangeError
   assert.equal(doc.length, 150_000)
   assert.equal(doc.toString(), payload)
 })
+
+test("Wave 2 follow-up: FugueDoc.resolveAnchors matches scalar resolveAnchor across biases, tombstones, and missing IDs", () => {
+  const d = new FugueDoc(3)
+  const peer = new FugueDoc(8)
+  peer.applyRemoteOps(d.insert(0, "a🚲x".repeat(60)))
+  d.applyRemoteOps(peer.insert(42, "中".repeat(100)))
+  for (const change of [
+    () => d.delete(30, 111),
+    () => d.replace(44, 55, "🌴".repeat(70)),
+    () => d.undo(),
+    () => d.redo(),
+    () => d.delete(0, d.length),
+  ]) {
+    change()
+    const ids = [...d.getTree().map((n) => n.id), { replica: 999, counter: 1 }]
+    const anchors = ids.flatMap((id) =>
+      (["left", "right"] as const).map((bias) => ({ id, bias })),
+    )
+    for (const count of [1, 32, 33, anchors.length]) {
+      const sample = anchors.slice(0, count)
+      assert.deepEqual(
+        d.resolveAnchors(sample),
+        sample.map((a) => d.resolveAnchor(a)),
+      )
+    }
+  }
+})

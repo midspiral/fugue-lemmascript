@@ -538,6 +538,24 @@ export class FugueDoc {
     return resolveAnchorFast(this.nodes, layout.order, anchor.id, anchor.bias)
   }
 
+  /** Resolve a group against one layout, keeping the scalar resolver for small edits. */
+  resolveAnchors(anchors: readonly CursorAnchor[]): number[] {
+    if (anchors.length <= 32) return anchors.map((anchor) => this.resolveAnchor(anchor))
+    const { order, vis } = this.ensureLayout()
+    // Use the same prefix counts as resolveAnchorFast, including tombstones.
+    const before = new Array<number>(this.nodes.length)
+    let visible = 0
+    for (const i of order) {
+      before[i] = visible
+      if (!this.nodes[i].deleted) visible++
+    }
+    return anchors.map(({ id, bias }) => {
+      const i = binaryFindNode(this.nodes, id)
+      if (i < 0 || before[i] === undefined) return vis.length
+      return before[i] + (bias === "right" && !this.nodes[i].deleted ? 1 : 0)
+    })
+  }
+
   /**
    * Apply remote operations in ANY order (including duplicates or out-of-order ops
    * whose causal parents have not yet arrived).

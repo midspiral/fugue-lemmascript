@@ -1054,10 +1054,10 @@ export class FugueDoc {
           }
         }
       }
-      // If an earlier character in this entry was already deleted remotely, anchor the
-      // redo inverse at the first character actually removed so redo puts it back in place.
+      // Capture the current gap before removal. Even if the first character survived,
+      // a peer may have deleted its original left neighbor in a different undo group.
       let inverseAnchor = entry.anchor
-      if (removedIds.length > 0 && !idEq(removedIds[0], entry.ids[0])) {
+      if (removedIds.length > 0) {
         const firstIdx = this.resolveAnchor({ id: removedIds[0], bias: "left" })
         inverseAnchor = this.createAnchor(firstIdx, "right")
       }

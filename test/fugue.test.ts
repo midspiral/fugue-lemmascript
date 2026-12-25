@@ -1281,6 +1281,42 @@ test("Wave 2 follow-up: FugueDoc.resolveAnchors matches scalar resolveAnchor acr
   }
 })
 
+test("Undo and Redo preserve a peer's prefix", () => {
+  const a = new FugueDoc(1)
+  const b = new FugueDoc(2)
+  b.applyRemoteOps(a.insert(0, "b"))
+  a.applyRemoteOps(b.insert(0, "a"))
+  assert.equal(a.toString(), "ab")
+  b.applyRemoteOps(a.undo())
+  assert.equal(b.toString(), "a")
+  b.applyRemoteOps(a.redo())
+  assert.equal(a.toString(), "ab")
+  assert.ok(FugueDoc.treesEqual(a, b))
+})
+
+test("Redo keeps a later insertion in place after a peer deletes its left neighbor", () => {
+  const a = new FugueDoc(1)
+  const b = new FugueDoc(2)
+  const check = (text: string) => {
+    assert.equal(a.toString(), text)
+    assert.equal(b.toString(), text)
+    assert.ok(FugueDoc.treesEqual(a, b))
+  }
+  b.applyRemoteOps(a.insert(0, "ab"))
+  b.applyRemoteOps(a.insert(1, "X"))
+  check("aXb")
+  a.applyRemoteOps(b.delete(0, 1))
+  check("Xb")
+  b.applyRemoteOps(a.undo())
+  check("b")
+  b.applyRemoteOps(a.undo())
+  check("")
+  b.applyRemoteOps(a.redo())
+  check("b")
+  b.applyRemoteOps(a.redo())
+  check("Xb")
+})
+
 test("Wave 3: collaborative redo preserves peer deletions without resurrecting remotely deleted chars", () => {
   // 1. Exact reviewer repro: A inserts "ab", B deletes "b", A receives deletion -> Undo -> Redo MUST yield "a" (not "ab")!
   {

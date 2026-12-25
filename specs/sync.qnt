@@ -191,6 +191,15 @@ module fugue_sync {
     res.cnt
   }
 
+  // Capture the gap at deletion time, even if a peer has moved the left boundary.
+  pure def inverseAtRemoval(
+    pNodes: Set[NodeId], pMeta: NodeId -> NodeMeta, pDel: Set[NodeId], entry: UndoItem
+  ): UndoItem = {
+    val vis = visibleList(pNodes, pMeta, pDel)
+    val pos = resolveAnchorPos(pNodes, pMeta, pDel, { id: entry.id, bias: "left" })
+    { kind: entry.kind, id: entry.id, ch: entry.ch, anchor: makeRightAnchor(vis, pos) }
+  }
+
   pure def remapOne(id: NodeId, oldId: NodeId, newId: NodeId): NodeId =
     if (id == oldId) newId else id
 
@@ -339,6 +348,9 @@ module fugue_sync {
       val entry = stack[stack.length() - 1]
       val restUndo = stack.slice(0, stack.length() - 1)
       if (entry.kind == "insert") {
+        // A peer may already have removed the target. Pop this action either way,
+        // but only emit a delete and record an inverse for a visible character.
+        val removed = not(pDel.contains(entry.id))
         val op = Del({ target: entry.id })
         all {
           nodes' = nodes,
@@ -346,11 +358,13 @@ module fugue_sync {
           deleted' = deleted.set(peer, pDel.union(Set(entry.id))),
           counter' = counter,
           undoStack' = undoStack.set(peer, restUndo),
-          redoStack' = redoStack.set(peer, redoStack.get(peer).append(entry)),
+          redoStack' = if (removed)
+            redoStack.set(peer, redoStack.get(peer).append(inverseAtRemoval(pNodes, pMeta, pDel, entry)))
+          else redoStack,
           pending' = pending,
-          netOps' = netOps.union(Set(op)),
+          netOps' = if (removed) netOps.union(Set(op)) else netOps,
           hadPendingBuffer' = hadPendingBuffer,
-          hadInsertUndo' = true,
+          hadInsertUndo' = (hadInsertUndo or removed),
           hadDeleteUndo' = hadDeleteUndo,
           hadRedo' = hadRedo,
           hadLeftAttach' = hadLeftAttach,
@@ -431,20 +445,25 @@ module fugue_sync {
           }
         }
       } else {
+        // A peer may already have removed the target. Pop this action either way,
+        // but only emit a delete and record an inverse for a visible character.
+        val removed = not(pDel.contains(entry.id))
         val op = Del({ target: entry.id })
         all {
           nodes' = nodes,
           meta' = meta,
           deleted' = deleted.set(peer, pDel.union(Set(entry.id))),
           counter' = counter,
-          undoStack' = undoStack.set(peer, undoStack.get(peer).append(entry)),
+          undoStack' = if (removed)
+            undoStack.set(peer, undoStack.get(peer).append(inverseAtRemoval(pNodes, pMeta, pDel, entry)))
+          else undoStack,
           redoStack' = redoStack.set(peer, restRedo),
           pending' = pending,
-          netOps' = netOps.union(Set(op)),
+          netOps' = if (removed) netOps.union(Set(op)) else netOps,
           hadPendingBuffer' = hadPendingBuffer,
           hadInsertUndo' = hadInsertUndo,
           hadDeleteUndo' = hadDeleteUndo,
-          hadRedo' = true,
+          hadRedo' = (hadRedo or removed),
           hadLeftAttach' = hadLeftAttach,
           hadDivergentOffline' = hadDivergentOffline,
         }
@@ -647,5 +666,40 @@ module fugue_sync {
         hadDeleteUndo' = hadDeleteUndo, hadRedo' = hadRedo,
         hadLeftAttach' = hadLeftAttach, hadDivergentOffline' = hadDivergentOffline,
       })
+  }
+
+  run undoAfterPeerDeleteTest = {
+    init
+      .then(localInsert(1, 0, "a"))
+      .then(deltaSync(1, 2))
+      .then(localDelete(2, 0))
+      .then(deltaSync(2, 1))
+      .then(localUndo(1))
+      .expect(undoStack.get(1).length() == 0 and redoStack.get(1).length() == 0 and SyncSafetyInv)
+  }
+
+  run redoAfterPeerDeleteTest = {
+    init
+      .then(localInsert(2, 0, "a"))
+      .then(deltaSync(2, 1))
+      .then(localDelete(1, 0))
+      .then(localUndo(1))
+      .then(deltaSync(1, 2))
+      .then(localDelete(2, 0))
+      .then(deltaSync(2, 1))
+      .then(localRedo(1))
+      .expect(undoStack.get(1).length() == 0 and redoStack.get(1).length() == 0 and SyncSafetyInv)
+  }
+
+  run redoKeepsPeerPrefixTest = {
+    init
+      .then(localInsert(1, 0, "b"))
+      .then(deltaSync(1, 2))
+      .then(localInsert(2, 0, "a"))
+      .then(deltaSync(2, 1))
+      .then(localUndo(1))
+      .then(localRedo(1))
+      .expect(visibleList(nodes.get(1), meta.get(1), deleted.get(1)) ==
+        List({ replica: 2, counter: 1 }, { replica: 1, counter: 2 }) and SyncSafetyInv)
   }
 }

@@ -1235,3 +1235,21 @@ test("Wave 1 P1 #1: selection-aware planTextEdit/applyTextEdit preserves non-int
     })
   }
 })
+
+test("Wave 2: 150,000-character paste + undo + redo completes without RangeError stack overflow", () => {
+  const doc = new FugueDoc(1)
+  const payload = "a".repeat(150_000)
+  const insOps = doc.insert(0, payload)
+  assert.equal(insOps.length, 150_000)
+  assert.equal(doc.length, 150_000)
+
+  const undoOps = doc.undo()
+  assert.equal(undoOps.length, 150_000)
+  assert.equal(doc.toString(), "")
+  assert.equal(doc.canRedo(), true)
+
+  const redoOps = doc.redo()
+  assert.equal(redoOps.length, 150_000)
+  assert.equal(doc.length, 150_000)
+  assert.equal(doc.toString(), payload)
+})

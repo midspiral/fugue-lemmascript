@@ -980,7 +980,7 @@ export class FugueDoc {
         ...tail,
         ...inverseReversed,
       ])
-      allOps.push(...step.ops)
+      for (let i = 0; i < step.ops.length; i++) allOps.push(step.ops[i])
       nextUndo = step.nextUndo
       nextRedo = step.nextRedo
       remaining = step.nextExtra.slice(0, tail.length)
@@ -1010,7 +1010,7 @@ export class FugueDoc {
         ...tail,
         ...inverseForward,
       ])
-      allOps.push(...step.ops)
+      for (let i = 0; i < step.ops.length; i++) allOps.push(step.ops[i])
       nextUndo = step.nextUndo
       nextRedo = step.nextRedo
       remaining = step.nextExtra.slice(0, tail.length)

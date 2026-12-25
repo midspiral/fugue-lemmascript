@@ -193,3 +193,22 @@ Running log of real-world integration issues, API friction, and design lessons d
   - Fallback value-only diff (`applyTextEdit` without selection hints) on legacy 4-node surrogate-pair emoji snapshots (`😀😁` opposite deletes).
   - Preserving unrecognized pre-v3 (`version: 2`, `docJson`/`pendingEdits`) payloads under `chorus_room_v2_*` until confirmed removal or sign-out.
 - **Separate future milestone (`v0.3`):** Compact wire/storage representation & realistic large-document capacity scaling, plus pure-reducer browser/React layer (`EditorSession`).
+
+---
+
+## Waves 1–3 Summary & Verification Growth
+
+| Wave | Final Commits (`fugue` / `cocount` / `chorus`) | Deployed Cloudflare Versions |
+|---|---|---|
+| **Wave 1** (1.0–1.3) | `0f31ced` / `88de540` / `a8941de` | CoCount `57aa2339…` / Chorus `d2f765f5…` |
+| **Wave 2** (+ follow-up) | `a701d28` / `e7e9ba8` / `e459d99` | CoCount `940cd88b…` / Chorus `6d110f36…` |
+| **Wave 3** (+ follow-up) | `d15299f` / `7a14793` / `cbcb55f` | CoCount `33e2df4a…` / Chorus `f03651d7…` |
+
+| Suite | Pre-Wave 1 (`bea68fa` / `dd11b05` / `41ca5a5`) | Post-Wave 3 (`d15299f` / `7a14793` / `cbcb55f`) |
+|---|---|---|
+| `fugue-lemmascript` unit tests | 33 | **41** |
+| `fugue-lemmascript` Quint & MBT | 2 Quint scenarios, 60 doc MBT + 400 sync MBT | **5 Quint scenarios** (1,000 traces), **60 doc MBT** (1,740 steps), **400 sync MBT** (10,000 steps) |
+| `cocount-lemmascript` unit tests | 14 | **15** |
+| `cocount-lemmascript` Chromium Playwright | 5 | **13** |
+| `chorus-lemmascript` integration + MBT | 2 integration + 150 DO MBT | **2 integration** + **150 DO MBT** (3,150 steps) + **1,000 Quint traces** |
+| `chorus-lemmascript` Chromium Playwright | 0 | **13** |

@@ -4,7 +4,7 @@ An honest synthesis of what we learned building a formally verified text CRDT li
 
 The goal of this document is forward-looking: to capture the architectural and verification lessons that transfer to **future verified libraries and apps**—using an **incremental computing framework for spreadsheet-like apps** as a concrete design testbed.
 
-> For the Fugue-specific Dafny proof details and `v0.1`→`v0.2` scorecard, see [`RETROSPECTIVE.md`](RETROSPECTIVE.md). For the detailed Waves 1–3 commit/deploy audit trail across all three repos, see [`WAVE_INTERNAL.md`](WAVE_INTERNAL.md).
+> For the Fugue-specific Dafny proof details and `v0.1`→`v0.2` scorecard, see [`RETROSPECTIVE.md`](RETROSPECTIVE.md). For the chronological Waves 1–3 issue, commit, and deployment log across all three repos, see [`LOG.md`](LOG.md).
 
 ---
 

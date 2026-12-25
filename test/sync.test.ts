@@ -1909,4 +1909,99 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     deliverChunks(tinyRoom, "c", c, ins3.chunks)
     assert.equal(tinyRoom.getText(), "abc")
   }
+
+  // 6. Wave 1.2: > 256 dependent deferred peer batches never silently evict the oldest batch
+  {
+    const room = new SyncRoom({ roomId: "defer-260" })
+    const tabA = new SyncClient({ roomId: "defer-260" })
+    const tabB = new SyncClient({ roomId: "defer-260" })
+    const writerC = new SyncClient({ roomId: "defer-260" })
+    connectClient(room, "a", tabA)
+    connectClient(room, "b", tabB)
+    connectClient(room, "c", writerC)
+
+    // Writer C inserts parent "P" -> delivered to Tab A first (delayed to Tab B)
+    const insP = writerC.insert(0, "P")
+    const srvP = room.handleOps("c", insP.opsToSend)
+    assert.equal(srvP.ok, true)
+    if (!srvP.ok || !srvP.broadcast) throw new Error("expected broadcast for P")
+    writerC.onAck(srvP.ack.keys)
+    tabA.onRemoteOps(srvP.broadcast.ops)
+
+    // Tab A types 260 dependent single-char keystrokes after P and sends each over BC to Tab B
+    let notifications = 0
+    tabB.subscribe(() => {
+      notifications += 1
+    })
+    let expected = "P"
+    for (let i = 0; i < 260; i++) {
+      const ch = String.fromCharCode(97 + (i % 26))
+      const step = tabA.insert(tabA.getText().length, ch)
+      expected += ch
+      const bcRes = tabB.applyLocalPeerOps("defer-260", step.ops)
+      assert.equal(bcRes.deferred, true)
+      assert.equal(bcRes.applied, 0)
+    }
+    assert.equal(tabB.getPendingPeerBatchCount(), 260)
+    assert.equal(notifications, 260, "Deferring peer batches MUST fire subscribe() so storage persists them")
+    assert.equal(tabB.hasUnsyncedOps(), true)
+
+    // Now P arrives at Tab B via WebSocket -> all 260 drain atomically in ONE chunk!
+    const drained = tabB.onRemoteOps(srvP.broadcast.ops)
+    assert.equal(tabB.getPendingPeerBatchCount(), 0)
+    assert.equal(tabB.getText(), expected)
+    assert.equal(drained.peerOpsToSend.length, 260)
+    assert.equal(drained.peerChunks.length, 1, "260 drained keystrokes coalesce into 1 wire chunk")
+    deliverChunks(room, "b", tabB, drained.peerChunks)
+    assert.equal(room.getText(), expected)
+  }
+
+  // 7. Wave 1.2: Deferred peer replacement survives save()/load() reload before parent arrives
+  {
+    const room = new SyncRoom({ roomId: "defer-reload" })
+    const tabA = new SyncClient({ roomId: "defer-reload" })
+    const tabB = new SyncClient({ roomId: "defer-reload" })
+    const writerC = new SyncClient({ roomId: "defer-reload" })
+    connectClient(room, "a", tabA)
+    connectClient(room, "b", tabB)
+    connectClient(room, "c", writerC)
+
+    const seedX = tabA.insert(0, "X")
+    deliverChunks(room, "a", tabA, seedX.chunks, [
+      { id: "c", client: writerC },
+      { id: "b", client: tabB },
+    ])
+
+    const insP = writerC.insert(0, "P")
+    const srvP = room.handleOps("c", insP.opsToSend)
+    assert.equal(srvP.ok, true)
+    if (!srvP.ok || !srvP.broadcast) throw new Error("expected broadcast for P")
+    writerC.onAck(srvP.ack.keys)
+    tabA.onRemoteOps(srvP.broadcast.ops)
+
+    // Tab A replaces X -> A and broadcasts to Tab B before P reaches Tab B, then closes
+    const repA = tabA.replace(1, 1, "A")
+    let savedOnNotify: string | null = null
+    tabB.subscribe((c) => {
+      savedOnNotify = c.save()
+    })
+    const bcEarly = tabB.applyLocalPeerOps("defer-reload", repA.ops)
+    assert.equal(bcEarly.deferred, true)
+    assert.ok(savedOnNotify, "Deferring a peer batch must notify subscribers so save() captures it")
+
+    // Tab B disconnects and reloads from saved storage BEFORE P arrives
+    tabB.onDisconnect()
+    const reloaded = SyncClient.load(savedOnNotify!, { roomId: "defer-reload" })
+    assert.equal(reloaded.getPendingPeerBatchCount(), 1)
+    assert.equal(reloaded.hasUnsyncedOps(), true)
+    assert.equal(reloaded.getText(), "X")
+
+    // Reconnecting delivers P in welcome.delta -> drains persisted replacement -> uploads PA!
+    const w = connectClient(room, "b-reloaded", reloaded)
+    assert.equal(reloaded.getPendingPeerBatchCount(), 0)
+    assert.equal(reloaded.getText(), "PA")
+    assert.equal(w.opsToSend.length, 2)
+    deliverChunks(room, "b-reloaded", reloaded, w.chunks)
+    assert.equal(room.getText(), "PA")
+  }
 })

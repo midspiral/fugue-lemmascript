@@ -162,6 +162,8 @@ export interface SyncClientOptions {
   committedOps?: FugueOp[]
   /** Optional initial unacked local operations. */
   unsyncedOps?: FugueOp[]
+  /** Optional deferred same-room peer batches awaiting missing causal parents. */
+  pendingPeerBatches?: FugueOp[][]
   /** Optional initial accumulated rejection recovery text. */
   rejectedRecoveryText?: string
   /** Optional explicit replica ID (defaults to a fresh 52-bit CSPRNG safe integer). */
@@ -177,6 +179,7 @@ interface SerializedSyncClient {
   rejectedRecoveryText?: string
   committedOps: FugueOp[]
   unsyncedOps: FugueOp[]
+  pendingPeerBatches?: FugueOp[][]
 }
 
 function idKey(id: FugueId): string {
@@ -380,6 +383,12 @@ export class SyncClient {
         }
       }
     }
+    if (options.pendingPeerBatches && options.pendingPeerBatches.length > 0) {
+      for (const batch of options.pendingPeerBatches) {
+        if (batch.length > 0) this.pendingPeerBatches.push(batch.slice())
+      }
+      this.drainPendingPeerBatches(true)
+    }
   }
 
   subscribe(listener: (client: SyncClient) => void): () => void {
@@ -456,8 +465,12 @@ export class SyncClient {
     return this.unackedOps.slice()
   }
 
+  getPendingPeerBatchCount(): number {
+    return this.pendingPeerBatches.length
+  }
+
   hasUnsyncedOps(): boolean {
-    return this.unackedOps.length > 0
+    return this.unackedOps.length > 0 || this.pendingPeerBatches.length > 0
   }
 
   isConnected(): boolean {
@@ -785,8 +798,6 @@ export class SyncClient {
       return { applied: [], opsToSend: [], chunks: [] }
     }
     const allApplied: FugueOp[] = []
-    const allOpsToSend: FugueOp[] = []
-    const allChunks: FugueOp[][] = []
 
     let progressed = true
     while (progressed && this.pendingPeerBatches.length > 0) {
@@ -796,14 +807,7 @@ export class SyncClient {
         const checked = this.doc.applyBatchChecked(batch)
         if (checked.ok) {
           progressed = true
-          if (checked.applied.length > 0) {
-            for (const op of checked.applied) allApplied.push(op)
-            if (recordAsUnacked) {
-              const out = this.recordLocalOps(checked.applied, chunkSize)
-              for (const op of out.opsToSend) allOpsToSend.push(op)
-              for (const c of out.chunks) allChunks.push(c)
-            }
-          }
+          for (const op of checked.applied) allApplied.push(op)
         } else {
           stillPending.push(batch)
         }
@@ -811,7 +815,11 @@ export class SyncClient {
       this.pendingPeerBatches = stillPending
     }
 
-    return { applied: allApplied, opsToSend: allOpsToSend, chunks: allChunks }
+    if (recordAsUnacked && allApplied.length > 0) {
+      const out = this.recordLocalOps(allApplied, chunkSize)
+      return { applied: allApplied, opsToSend: out.opsToSend, chunks: out.chunks }
+    }
+    return { applied: allApplied, opsToSend: [], chunks: [] }
   }
 
   /**
@@ -893,31 +901,26 @@ export class SyncClient {
     }
     const checked = this.doc.applyBatchChecked(ops)
     if (!checked.ok) {
-      if (this.pendingPeerBatches.length >= 256) {
-        this.pendingPeerBatches.shift()
-      }
       this.pendingPeerBatches.push(ops.slice())
+      this.notify()
       return { applied: 0, deferred: true, opsToSend: [], chunks: [] }
     }
 
-    const out = this.recordLocalOps(checked.applied, chunkSize)
-    const drained = this.drainPendingPeerBatches(true, chunkSize)
-    const totalApplied = checked.applied.length + drained.applied.length
-    const opsToSend =
-      drained.opsToSend.length === 0
-        ? out.opsToSend
-        : [...out.opsToSend, ...drained.opsToSend]
-    const chunks =
-      drained.chunks.length === 0 ? out.chunks : [...out.chunks, ...drained.chunks]
+    const drained = this.drainPendingPeerBatches(false)
+    const combinedApplied =
+      drained.applied.length === 0
+        ? checked.applied
+        : [...checked.applied, ...drained.applied]
+    const out = this.recordLocalOps(combinedApplied, chunkSize)
 
-    if (totalApplied > 0) {
+    if (combinedApplied.length > 0) {
       this.notify()
     }
     return {
-      applied: totalApplied,
+      applied: combinedApplied.length,
       deferred: false,
-      opsToSend,
-      chunks,
+      opsToSend: out.opsToSend,
+      chunks: out.chunks,
     }
   }
 
@@ -1125,6 +1128,9 @@ export class SyncClient {
       rejectedRecoveryText: this.rejectedRecoveryText,
       committedOps: this.getCommittedOpLog(),
       unsyncedOps: this.unackedOps,
+      ...(this.pendingPeerBatches.length > 0
+        ? { pendingPeerBatches: this.pendingPeerBatches }
+        : {}),
     }
     return JSON.stringify(payload)
   }
@@ -1158,6 +1164,29 @@ export class SyncClient {
     })
     if (!committed || !unsynced) {
       throw new Error("Invalid serialized SyncClient snapshot")
+    }
+    let pendingPeerBatches: FugueOp[][] | undefined
+    if (parsed.pendingPeerBatches !== undefined) {
+      if (!Array.isArray(parsed.pendingPeerBatches)) {
+        throw new Error("Invalid serialized SyncClient snapshot")
+      }
+      pendingPeerBatches = []
+      let totalDeferredOps = 0
+      for (const rawBatch of parsed.pendingPeerBatches) {
+        const remaining = maxOps - totalDeferredOps
+        if (remaining < 0) {
+          throw new Error("Invalid serialized SyncClient snapshot")
+        }
+        const batch = parseFugueOps(rawBatch, {
+          maxOps: remaining,
+          allowLegacySurrogate: true,
+        })
+        if (!batch) {
+          throw new Error("Invalid serialized SyncClient snapshot")
+        }
+        totalDeferredOps += batch.length
+        if (batch.length > 0) pendingPeerBatches.push(batch)
+      }
     }
     const snapshotRoomId =
       typeof parsed.roomId === "string" && parsed.roomId.length > 0 ? parsed.roomId : null
@@ -1195,6 +1224,7 @@ export class SyncClient {
       roomEpoch,
       committedOps: committed,
       unsyncedOps: unsynced,
+      pendingPeerBatches,
       rejectedRecoveryText: parsed.rejectedRecoveryText ?? "",
       replicaId: options.replicaId,
     })

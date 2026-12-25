@@ -871,7 +871,12 @@ export class SyncClient {
       for (const batch of outboundBatches) {
         for (const op of batch) opsToSend.push(op)
       }
-      chunks = this.chunkBatchesForWire(outboundBatches, chunkSize)
+      // A replacement and its offline undo can both become ready on welcome.
+      // Keep a fitting mixed delta together. For larger deltas respect edit boundaries.
+      chunks =
+        this.serverMaxOpsPerMessage !== null && opsToSend.length <= this.serverMaxOpsPerMessage
+          ? this.chunkForWire(opsToSend, chunkSize)
+          : this.chunkBatchesForWire(outboundBatches, chunkSize)
     }
     this.unackedOps = opsToSend.slice()
     this.unackedKeys = new Set(opsToSend.map(fugueOpKey))

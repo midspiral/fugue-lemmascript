@@ -2070,4 +2070,57 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     assert.equal(srvWChunk1.ok, false)
     assert.equal(room.getText(), "PX")
   }
+
+  // 9. Wave 1.3 follow-up (P2): Reconnect after deferred replacement + offline undo at capacity
+  // keeps a fitting mixed delta in one message (never publishing the undone edit) while
+  // keeping an oversized pair (> maxOpsPerMessage) split on edit boundaries!
+  for (const size of [1, 3_999]) {
+    const roomId = `defer-reconnect-undo-${size}`
+    const maxNodes = 4
+    const writer = new FugueDoc(3)
+    const room = SyncRoom.fromOpBatches([writer.insert(0, "X")], {
+      roomId,
+      maxNodes,
+      maxOpsPerMessage: 4_000,
+    })
+    const join = (id: string, client = new SyncClient({ replicaId: Number(id), roomId })) => {
+      room.connect(id)
+      const hello = room.handleHello(id, client.createHelloMessage())
+      assert.equal(hello.ok, true)
+      if (!hello.ok) throw new Error("expected welcome")
+      return [client, client.onWelcome(hello.welcome)] as const
+    }
+    const [a] = join("1")
+    const [b] = join("2")
+    room.connect("3")
+    const srvP = room.handleOps("3", writer.insert(0, "P"))
+    assert.equal(srvP.ok, true)
+    if (!srvP.ok || !srvP.broadcast) throw new Error("expected broadcast for P")
+    assert.equal(maxNodes - room.getNodeCount(), 1)
+
+    a.onRemoteOps(srvP.broadcast.ops)
+    a.onDisconnect()
+    b.onDisconnect()
+    const edit = a.replace(1, 1, "Y".repeat(size))
+    const revert = a.undo()
+    assert.equal(a.getText(), "PX")
+    assert.equal(b.applyLocalPeerOps(roomId, edit.ops).deferred, true)
+    assert.equal(b.applyLocalPeerOps(roomId, revert.ops).deferred, true)
+
+    const [reloaded, { chunks }] = join("4", SyncClient.load(b.save(), { roomId }))
+    assert.equal(reloaded.getText(), "PX")
+    assert.deepEqual(
+      chunks.map((c) => c.length),
+      size === 1 ? [4] : [4_000, 4_000],
+    )
+    for (const chunk of chunks) {
+      const res = room.handleOps("4", chunk)
+      if (!res.ok) {
+        if (res.rejected) reloaded.onRejected(res.rejected)
+        break
+      }
+      reloaded.onAck(res.ack.keys)
+    }
+    assert.equal(room.getText(), "PX", "undone offline edit must not become visible on reconnect")
+  }
 })

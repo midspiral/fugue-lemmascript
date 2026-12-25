@@ -1567,4 +1567,70 @@ test("Integration hardening: generateReplicaId requires CSPRNG, applyLocalPeerOp
     assert.equal(room.getText(), "before after")
     assert.equal(client.getText(), "before after")
   }
+
+  // 4. handleOpsAsync passes brand-new `(replicaId, ownerId)` bindings in `meta.newReplicaOwners`
+  //    to `persistBatch` so callers persist ops + ownership atomically in one transaction!
+  {
+    const savedOps: FugueOp[][] = []
+    const savedOwners: Array<[number, string]> = []
+    let failFirst = true
+
+    const room = new SyncRoom<{ email: string }>({
+      roomId: "owner-tx",
+      getOwnerId: (_sid, meta) => meta?.email,
+    })
+    const alice = new SyncClient({ roomId: "owner-tx" })
+    room.connect("a1", { email: "alice@example.com" })
+    const h = room.handleHello("a1", alice.createHelloMessage())
+    if (h.ok) alice.onWelcome(h.welcome)
+
+    // Failed persist must NOT record replicaOwner in memory
+    const e1 = alice.insert(0, "hi")
+    const rFail = await room.handleOpsAsync("a1", e1.opsToSend, async (_ops, meta) => {
+      assert.deepEqual(meta.newReplicaOwners, [[alice.getReplicaId(), "alice@example.com"]])
+      if (failFirst) {
+        failFirst = false
+        throw new Error("tx aborted")
+      }
+    })
+    assert.equal(rFail.ok, false)
+    assert.deepEqual(room.getReplicaOwners(), [])
+
+    // Retry succeeds -> receives newReplicaOwners once and commits atomically
+    const rOk1 = await room.handleOpsAsync("a1", e1.opsToSend, async (ops, meta) => {
+      savedOps.push(ops)
+      savedOwners.push(...meta.newReplicaOwners)
+    })
+    assert.equal(rOk1.ok, true)
+    assert.deepEqual(savedOwners, [[alice.getReplicaId(), "alice@example.com"]])
+
+    // Second edit from same replica sends empty newReplicaOwners (already persisted!)
+    const e2 = alice.insert(2, "!")
+    const seenSecondMeta: Array<[number, string]> = []
+    const rOk2 = await room.handleOpsAsync("a1", e2.opsToSend, async (ops, meta) => {
+      savedOps.push(ops)
+      seenSecondMeta.push(...meta.newReplicaOwners)
+    })
+    assert.equal(rOk2.ok, true)
+    assert.deepEqual(seenSecondMeta, [])
+
+    // Rehydrated room with persisted savedOwners blocks spoofing by eve immediately!
+    const restarted = SyncRoom.fromOpBatches<{ email: string }>(savedOps, {
+      roomId: "owner-tx",
+      getOwnerId: (_sid, meta) => meta?.email,
+      replicaOwners: savedOwners,
+    })
+    restarted.connect("eve", { email: "eve@example.com" })
+    const spoof = restarted.handleOps("eve", [
+      {
+        tag: "insert",
+        id: { replica: alice.getReplicaId(), counter: 99 },
+        parent: { replica: 0, counter: 0 },
+        side: "right",
+        value: "X",
+      },
+    ])
+    assert.equal(spoof.ok, false)
+    if (!spoof.ok) assert.equal(spoof.rejected?.reason, "replica ownership mismatch")
+  }
 })

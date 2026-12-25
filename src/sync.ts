@@ -1065,6 +1065,11 @@ export type HandleOpsResult =
       reason?: string
     }
 
+export interface PersistBatchMeta {
+  /** Brand-new `(replicaId, ownerId)` bindings introduced by this batch (when `getOwnerId` is configured). */
+  newReplicaOwners: Array<[number, string]>
+}
+
 export type HandleOpsAsyncResult =
   | Extract<HandleOpsResult, { ok: true }>
   | {
@@ -1280,7 +1285,9 @@ export class SyncRoom<TMeta = unknown> {
             if (existingOwner !== undefined && existingOwner !== ownerId) {
               return reject("replica ownership mismatch")
             }
-            newReplicas.add(op.id.replica)
+            if (existingOwner === undefined) {
+              newReplicas.add(op.id.replica)
+            }
           }
           seenNewInserts.add(idKey(op.id))
         }
@@ -1338,7 +1345,7 @@ export class SyncRoom<TMeta = unknown> {
   handleOpsAsync(
     sessionId: string,
     rawOps: unknown,
-    persistBatch: (ops: FugueOp[]) => Promise<void> | void,
+    persistBatch: (ops: FugueOp[], meta: PersistBatchMeta) => Promise<void> | void,
   ): Promise<HandleOpsAsyncResult> {
     const run = async (): Promise<HandleOpsAsyncResult> => {
       const validated = this.validateOpsForSession(sessionId, rawOps)
@@ -1397,8 +1404,12 @@ export class SyncRoom<TMeta = unknown> {
       }
 
       if (newlyApplied.length > 0) {
+        const newReplicaOwners: Array<[number, string]> =
+          validated.ownerId !== undefined
+            ? Array.from(validated.newReplicas, (rep) => [rep, validated.ownerId!] as [number, string])
+            : []
         try {
-          await persistBatch(newlyApplied)
+          await persistBatch(newlyApplied, { newReplicaOwners })
         } catch (saveError) {
           return { ok: false, saveError, shouldCloseSocket: true }
         }

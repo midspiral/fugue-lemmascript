@@ -184,4 +184,12 @@ Running log of real-world integration issues, API friction, and design lessons d
 ### 32. One-time pre-v5 `sessionStorage` upgrade recovery (`chorus-lemmascript`) — **DONE (`f602891`)**
 - **Symptom:** Reloading a tab holding a previous-release `chorus_room_v2_<noteId>_<email>` (`version: 3`) snapshot left any unsynced draft orphaned under the old key while opening the upgraded v5 client blank.
 - **What was done:** Added read-only `extractLegacyRoomDraft` in `chorus-lemmascript/src/App.tsx` to extract ONLY the author's visible unsynced inserted characters (never replaying legacy provisional `999_999_999` IDs and never exposing committed text), delete the obsolete `chorus_room_v2_*` key immediately, and surface a one-time Copy/Dismiss banner persisted in `chorus_legacy_drafts_v1_<email>` (cleared on Dismiss and Sign Out). Verified in real-Miniflare Chromium Test 13.
+
+### 33. Wave 3 follow-up patches (`fugue@d15299f`, `cocount@7a14793`, `chorus@cbcb55f`) — **DONE**
+- **Quint empty-inverse parity (`d15299f`):** Updated `specs/sync.qnt` `localUndo` / `localRedo` delete branches so an already-deleted target pops without emitting a duplicate `Del` or pushing an empty inverse entry, adding `undoAfterPeerDeleteTest` and `redoAfterPeerDeleteTest` and restoring 60/60 document MBT (`npm run test:mbt`, 1,740 verified steps).
+- **Redo anchor refresh on all removals (`d15299f`):** Refreshed `inverseAnchor` to `createAnchor(resolveAnchor({ id: removedIds[0], bias: "left" }), "right")` for every non-empty removal in `FugueDoc.applyInverseEntry` (with matching `inverseAtRemoval` and `redoKeepsPeerPrefixTest` in `specs/sync.qnt`), cutting `redo-histories.test.mjs` failures from 472/10,000 to 0/10,000 while keeping 40k/150k undo/redo fast.
+- **Separate open follow-ups (intentionally outside Wave 3):**
+  - Multi-run undo groups for redo around an interior peer insertion/replacement (`abc` → B replaces `b` with `X` → `aXc` → A Undo → Redo).
+  - Fallback value-only diff (`applyTextEdit` without selection hints) on legacy 4-node surrogate-pair emoji snapshots (`😀😁` opposite deletes).
+  - Preserving unrecognized pre-v3 (`version: 2`, `docJson`/`pendingEdits`) payloads under `chorus_room_v2_*` until confirmed removal or sign-out.
 - **Separate future milestone (`v0.3`):** Compact wire/storage representation & realistic large-document capacity scaling, plus pure-reducer browser/React layer (`EditorSession`).

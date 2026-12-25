@@ -2123,4 +2123,48 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     }
     assert.equal(room.getText(), "PX", "undone offline edit must not become visible on reconnect")
   }
+
+  // 10. Wave 3: Delete legacy 2-node emoji -> ack -> SyncClient.undo() -> SyncRoom accepts strict live op!
+  {
+    const legacyOps: FugueOp[] = [
+      { tag: "insert", id: { replica: 10, counter: 1 }, parent: { replica: 0, counter: 0 }, side: "right", value: "A" },
+      { tag: "insert", id: { replica: 10, counter: 2 }, parent: { replica: 10, counter: 1 }, side: "right", value: "\uD83D" },
+      { tag: "insert", id: { replica: 10, counter: 3 }, parent: { replica: 10, counter: 2 }, side: "right", value: "\uDE00" },
+      { tag: "insert", id: { replica: 10, counter: 4 }, parent: { replica: 10, counter: 3 }, side: "right", value: "B" },
+    ]
+    const room = SyncRoom.fromOpBatches([legacyOps], {
+      roomId: "legacy-emoji-live-undo",
+      allowLegacySurrogate: false,
+    })
+    const alice = new SyncClient({ roomId: "legacy-emoji-live-undo" })
+    const bob = new SyncClient({ roomId: "legacy-emoji-live-undo" })
+    connectClient(room, "a", alice)
+    connectClient(room, "b", bob)
+    assert.equal(alice.getText(), "A😀B")
+    assert.equal(bob.getText(), "A😀B")
+
+    // Alice deletes legacy 2-node emoji and server acknowledges
+    const del = alice.delete(1, 2)
+    deliverChunks(room, "a", alice, del.chunks, [{ id: "b", client: bob }])
+    assert.equal(room.getText(), "AB")
+    assert.equal(bob.getText(), "AB")
+
+    // Alice undoes -> SyncRoom with strict live parsing MUST accept the normalized 1-node emoji!
+    const undo = alice.undo()
+    assert.equal(undo.ops.length, 1)
+    assert.equal(alice.getText(), "A😀B")
+    deliverChunks(room, "a", alice, undo.chunks, [{ id: "b", client: bob }])
+    assert.equal(room.getText(), "A😀B")
+    assert.equal(bob.getText(), "A😀B")
+    assert.equal(FugueDoc.treesEqual(alice.getDoc(), bob.getDoc()), true)
+
+    // Redo -> Undo round-trip also syncs cleanly under strict live parsing
+    const redo = alice.redo()
+    deliverChunks(room, "a", alice, redo.chunks, [{ id: "b", client: bob }])
+    assert.equal(room.getText(), "AB")
+    const undo2 = alice.undo()
+    deliverChunks(room, "a", alice, undo2.chunks, [{ id: "b", client: bob }])
+    assert.equal(room.getText(), "A😀B")
+    assert.equal(bob.getText(), "A😀B")
+  }
 })

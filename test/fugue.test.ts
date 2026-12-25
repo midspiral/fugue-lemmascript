@@ -1280,3 +1280,168 @@ test("Wave 2 follow-up: FugueDoc.resolveAnchors matches scalar resolveAnchor acr
     }
   }
 })
+
+test("Wave 3: collaborative redo preserves peer deletions without resurrecting remotely deleted chars", () => {
+  // 1. Exact reviewer repro: A inserts "ab", B deletes "b", A receives deletion -> Undo -> Redo MUST yield "a" (not "ab")!
+  {
+    const a = new FugueDoc(1)
+    const b = new FugueDoc(2)
+    b.applyRemoteOps(a.insert(0, "ab"))
+    assert.equal(a.toString(), "ab")
+    assert.equal(b.toString(), "ab")
+
+    const delB = b.delete(1, 1)
+    assert.equal(b.toString(), "a")
+    a.applyRemoteOps(delB)
+    assert.equal(a.toString(), "a")
+
+    const undoOps = a.undo()
+    assert.equal(undoOps.length, 1, "Undo should only delete still-visible 'a'")
+    assert.equal(a.toString(), "")
+    b.applyRemoteOps(undoOps)
+    assert.equal(b.toString(), "")
+
+    const redoOps = a.redo()
+    assert.equal(redoOps.length, 1, "Redo must only restore 'a', preserving B's deletion of 'b'")
+    assert.equal(a.toString(), "a")
+    b.applyRemoteOps(redoOps)
+    assert.equal(b.toString(), "a")
+    assert.equal(FugueDoc.treesEqual(a, b), true)
+  }
+
+  // 2. First character deleted by peer + middle insertion: "Xab" -> B inserts "M" & deletes "a" -> "XMb" -> A Undo -> Redo -> "XMb"
+  {
+    const a = new FugueDoc(1)
+    const b = new FugueDoc(2)
+    b.applyRemoteOps(a.insert(0, "X"))
+    b.applyRemoteOps(a.insert(1, "ab"))
+    a.applyRemoteOps(b.insert(2, "M"))
+    a.applyRemoteOps(b.delete(1, 1))
+    assert.equal(a.toString(), "XMb")
+    assert.equal(b.toString(), "XMb")
+
+    b.applyRemoteOps(a.undo())
+    assert.equal(a.toString(), "XM")
+    assert.equal(b.toString(), "XM")
+
+    b.applyRemoteOps(a.redo())
+    assert.equal(a.toString(), "XMb")
+    assert.equal(b.toString(), "XMb")
+    assert.equal(FugueDoc.treesEqual(a, b), true)
+  }
+
+  // 3. Entire edit already deleted by peer: Undo is a clean no-op and does not leave a broken empty Redo entry
+  {
+    const a = new FugueDoc(1)
+    const b = new FugueDoc(2)
+    b.applyRemoteOps(a.insert(0, "xy"))
+    a.applyRemoteOps(b.delete(0, 2))
+    assert.equal(a.toString(), "")
+    assert.deepEqual(a.undo(), [])
+    assert.equal(a.toString(), "")
+    assert.equal(a.canRedo(), false)
+    assert.deepEqual(a.redo(), [])
+  }
+
+  // 4. Symmetric Delete -> Undo -> peer deletes half -> Redo -> Undo preserves peer deletion
+  {
+    const a = new FugueDoc(1)
+    const b = new FugueDoc(2)
+    b.applyRemoteOps(a.insert(0, "ab"))
+    b.applyRemoteOps(a.delete(0, 2))
+    b.applyRemoteOps(a.undo()) // restores "ab"
+    assert.equal(a.toString(), "ab")
+    a.applyRemoteOps(b.delete(1, 1)) // B deletes 'b' -> "a"
+    assert.equal(a.toString(), "a")
+
+    b.applyRemoteOps(a.redo()) // re-deletes only visible 'a' -> ""
+    assert.equal(a.toString(), "")
+    assert.equal(b.toString(), "")
+
+    b.applyRemoteOps(a.undo()) // restores only 'a' -> "a"
+    assert.equal(a.toString(), "a")
+    assert.equal(b.toString(), "a")
+    assert.equal(FugueDoc.treesEqual(a, b), true)
+  }
+
+  // 5. Compound replace() collaborative redo: "ab" -> A replaces with "cd" -> B deletes "d" -> A Undo -> Redo MUST yield "c"!
+  {
+    const a = new FugueDoc(1)
+    const b = new FugueDoc(2)
+    b.applyRemoteOps(a.insert(0, "ab"))
+    b.applyRemoteOps(a.replace(0, 2, "cd"))
+    assert.equal(a.toString(), "cd")
+    a.applyRemoteOps(b.delete(1, 1))
+    assert.equal(a.toString(), "c")
+
+    b.applyRemoteOps(a.undo())
+    assert.equal(a.toString(), "ab")
+    assert.equal(b.toString(), "ab")
+
+    b.applyRemoteOps(a.redo())
+    assert.equal(a.toString(), "c")
+    assert.equal(b.toString(), "c")
+    assert.equal(FugueDoc.treesEqual(a, b), true)
+  }
+})
+
+test("Wave 3: legacy 2-node emoji undo normalizes to valid code-point insert and remaps 2-to-1 IDs across stacks and anchors", () => {
+  // Build a legacy 2-node surrogate pair for "😀" ("\uD83D", "\uDE00") sandwiched between "h" and "!"
+  const legacyOps: FugueOp[] = [
+    { tag: "insert", id: { replica: 1, counter: 1 }, parent: { replica: 0, counter: 0 }, side: "right", value: "h" },
+    { tag: "insert", id: { replica: 1, counter: 2 }, parent: { replica: 1, counter: 1 }, side: "right", value: "\uD83D" },
+    { tag: "insert", id: { replica: 1, counter: 3 }, parent: { replica: 1, counter: 2 }, side: "right", value: "\uDE00" },
+  ]
+
+  const doc = new FugueDoc(2)
+  doc.applyRemoteOps(legacyOps)
+  assert.equal(doc.toString(), "h😀")
+  assert.equal(doc.length, 3) // 1 + 2 legacy surrogate nodes
+
+  // Edit 1: type "!" right after legacy 2-node emoji (anchor points to low-surrogate node (1, 3)!)
+  const bangOps = doc.insert(3, "!")
+  assert.equal(doc.toString(), "h😀!")
+
+  // Edit 2: delete the 2-node emoji (nodes 1 and 2)
+  const delEmojiOps = doc.delete(1, 2)
+  assert.equal(doc.toString(), "h!")
+  assert.equal(delEmojiOps.length, 2)
+
+  // Undo Edit 2: MUST emit ONE valid code-point insert ("😀") that passes strict live parsing (allowLegacySurrogate: false)!
+  const undoEmojiOps = doc.undo()
+  assert.equal(doc.toString(), "h😀!")
+  assert.equal(undoEmojiOps.length, 1)
+  assert.equal(undoEmojiOps[0].tag, "insert")
+  if (undoEmojiOps[0].tag === "insert") {
+    assert.equal(undoEmojiOps[0].value, "😀")
+  }
+  assert.notEqual(
+    parseFugueOps(undoEmojiOps, { allowLegacySurrogate: false }),
+    null,
+    "Restored emoji insert MUST pass strict live wire parsing without lone surrogates!",
+  )
+
+  // Undo Edit 1 ("!") then Redo Edit 1 ("!") -> remapped anchor (1, 3) -> newEmojiId MUST keep "!" AFTER "😀"!
+  doc.undo()
+  assert.equal(doc.toString(), "h😀")
+  const redoBangOps = doc.redo()
+  assert.equal(doc.toString(), "h😀!")
+  assert.notEqual(parseFugueOps(redoBangOps, { allowLegacySurrogate: false }), null)
+
+  // Redo Edit 2 (re-delete normalized 1-node emoji) -> "h!", then Undo Edit 2 -> "h😀!" again!
+  const redoDelEmoji = doc.redo()
+  assert.equal(redoDelEmoji.length, 1)
+  assert.equal(doc.toString(), "h!")
+  const undoEmoji2 = doc.undo()
+  assert.equal(undoEmoji2.length, 1)
+  assert.equal(doc.toString(), "h😀!")
+  assert.notEqual(parseFugueOps(undoEmoji2, { allowLegacySurrogate: false }), null)
+
+  // Peer receiving all ops via strict live wire rules converges bit-for-bit!
+  const peer = new FugueDoc(3)
+  peer.applyRemoteOps(legacyOps)
+  peer.applyRemoteOps(bangOps)
+  peer.applyRemoteOps(delEmojiOps)
+  peer.applyRemoteOps(undoEmojiOps)
+  assert.equal(peer.toString(), "h😀!")
+})

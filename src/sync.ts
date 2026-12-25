@@ -757,8 +757,12 @@ export class SyncClient {
     chunks: FugueOp[][]
     caretAnchor: CursorAnchor | null
   } {
+    const hadUndo = this.doc.canUndo()
     const ops = this.doc.undo()
-    if (ops.length === 0) return { ops: [], opsToSend: [], chunks: [], caretAnchor: null }
+    if (ops.length === 0) {
+      if (hadUndo) this.notify()
+      return { ops: [], opsToSend: [], chunks: [], caretAnchor: null }
+    }
     const { opsToSend, chunks } = this.recordLocalOps(ops, chunkSize)
     const caretAnchor = this.anchorAfterLocalOps(ops)
     this.notify()
@@ -771,8 +775,12 @@ export class SyncClient {
     chunks: FugueOp[][]
     caretAnchor: CursorAnchor | null
   } {
+    const hadRedo = this.doc.canRedo()
     const ops = this.doc.redo()
-    if (ops.length === 0) return { ops: [], opsToSend: [], chunks: [], caretAnchor: null }
+    if (ops.length === 0) {
+      if (hadRedo) this.notify()
+      return { ops: [], opsToSend: [], chunks: [], caretAnchor: null }
+    }
     const { opsToSend, chunks } = this.recordLocalOps(ops, chunkSize)
     const caretAnchor = this.anchorAfterLocalOps(ops)
     this.notify()

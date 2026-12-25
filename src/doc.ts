@@ -88,6 +88,125 @@ function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff
 }
 
+function isLoneHighSurrogate(s: string): boolean {
+  return s.length === 1 && isHighSurrogate(s.charCodeAt(0))
+}
+
+function isLoneLowSurrogate(s: string): boolean {
+  return s.length === 1 && isLowSurrogate(s.charCodeAt(0))
+}
+
+/**
+ * Normalize legacy 2-node UTF-16 surrogate pairs (e.g. `["\uD83D", "\uDE00"]`) into valid
+ * single Unicode code points (`["😀"]`) before re-inserting on undo/redo so restored
+ * insert ops always satisfy strict live wire parsing (`isSingleCodePoint`).
+ */
+function normalizeRestoredUnits(
+  ids: FugueId[],
+  values: string[],
+): {
+  units: string[]
+  unitIndexForOld: number[]
+  normalized: boolean
+} {
+  let needsNormalization = false
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i]
+    if (v.length === 1) {
+      const code = v.charCodeAt(0)
+      if (isHighSurrogate(code) || isLowSurrogate(code)) {
+        needsNormalization = true
+        break
+      }
+    }
+  }
+  if (!needsNormalization) {
+    return { units: values, unitIndexForOld: [], normalized: false }
+  }
+
+  const units: string[] = []
+  const unitIndexForOld: number[] = new Array(ids.length)
+  let i = 0
+  while (i < values.length) {
+    const v = values[i]
+    if (isLoneHighSurrogate(v) && i + 1 < values.length && isLoneLowSurrogate(values[i + 1])) {
+      const unitIdx = units.length
+      units.push(v + values[i + 1])
+      if (i < ids.length) unitIndexForOld[i] = unitIdx
+      if (i + 1 < ids.length) unitIndexForOld[i + 1] = unitIdx
+      i += 2
+    } else if (isLoneHighSurrogate(v) || isLoneLowSurrogate(v)) {
+      const unitIdx = units.length
+      units.push("\uFFFD")
+      if (i < ids.length) unitIndexForOld[i] = unitIdx
+      i += 1
+    } else {
+      const unitIdx = units.length
+      units.push(v)
+      if (i < ids.length) unitIndexForOld[i] = unitIdx
+      i += 1
+    }
+  }
+  return { units, unitIndexForOld, normalized: true }
+}
+
+function remapStackWithMap(
+  stack: UndoEntry[],
+  idMap: Map<string, FugueId>,
+  collapsedValueByNewId: Map<string, string>,
+): UndoEntry[] {
+  if (stack.length === 0 || idMap.size === 0) return stack
+  const out: UndoEntry[] = new Array(stack.length)
+  for (let i = 0; i < stack.length; i++) {
+    const entry = stack[i]
+    const nextIds: FugueId[] = []
+    const nextValues: string[] = []
+    let j = 0
+    while (j < entry.ids.length) {
+      const mapped = idMap.get(idKey(entry.ids[j])) ?? entry.ids[j]
+      const mappedKey = idKey(mapped)
+      const collapsedVal = collapsedValueByNewId.get(mappedKey)
+      if (collapsedVal !== undefined) {
+        if (j + 1 < entry.ids.length) {
+          const nextMapped = idMap.get(idKey(entry.ids[j + 1])) ?? entry.ids[j + 1]
+          if (idEq(mapped, nextMapped)) {
+            nextIds.push(mapped)
+            nextValues.push(collapsedVal)
+            j += 2
+            continue
+          }
+        }
+        if (nextIds.length === 0 || !idEq(nextIds[nextIds.length - 1], mapped)) {
+          nextIds.push(mapped)
+          nextValues.push(collapsedVal)
+        }
+        j += 1
+        continue
+      }
+      nextIds.push(mapped)
+      nextValues.push(entry.values[j])
+      j += 1
+    }
+    const anchorMapped = idMap.get(idKey(entry.anchor.id)) ?? entry.anchor.id
+    out[i] = {
+      kind: entry.kind,
+      ids: nextIds,
+      values: nextValues,
+      anchor: { id: anchorMapped, bias: entry.anchor.bias },
+    }
+  }
+  return out
+}
+
+function remapGroupedStackWithMap(
+  stack: UndoEntry[][],
+  idMap: Map<string, FugueId>,
+  collapsedValueByNewId: Map<string, string>,
+): UndoEntry[][] {
+  if (stack.length === 0 || idMap.size === 0) return stack
+  return stack.map((group) => remapStackWithMap(group, idMap, collapsedValueByNewId))
+}
+
 /**
  * Remap an undo/redo stack using either Dafny-verified `remapUndoStack` (small batches)
  * or an equivalent O(M + K) Map-backed pass (huge batches like 20,000-char delete-undo).
@@ -912,13 +1031,16 @@ export class FugueDoc {
 
     if (isDeleteAction) {
       const ops: FugueOp[] = []
+      const removedIds: FugueId[] = []
+      const removedValues: string[] = []
       const nextNodes = this.nodes.slice()
-      for (const id of entry.ids) {
+      for (let i = 0; i < entry.ids.length; i++) {
+        const id = entry.ids[i]
         const idx = binaryFindNode(nextNodes, id)
         if (idx >= 0) {
           const cur = nextNodes[idx]
-          const op: FugueOp = { tag: "delete", target: id }
           if (!cur.deleted) {
+            const op: FugueOp = { tag: "delete", target: id }
             nextNodes[idx] = {
               id: cur.id,
               parent: cur.parent,
@@ -926,15 +1048,44 @@ export class FugueDoc {
               value: cur.value,
               deleted: true,
             }
+            ops.push(op)
+            removedIds.push(id)
+            removedValues.push(cur.value)
           }
-          ops.push(op)
         }
       }
-      this.nodes = nextNodes
-      for (const op of ops) this.recordOp(op)
-      this.invalidateCache()
+      // If an earlier character in this entry was already deleted remotely, anchor the
+      // redo inverse at the first character actually removed so redo puts it back in place.
+      let inverseAnchor = entry.anchor
+      if (removedIds.length > 0 && !idEq(removedIds[0], entry.ids[0])) {
+        const firstIdx = this.resolveAnchor({ id: removedIds[0], bias: "left" })
+        inverseAnchor = this.createAnchor(firstIdx, "right")
+      }
+      if (ops.length > 0) {
+        this.nodes = nextNodes
+        for (const op of ops) this.recordOp(op)
+        this.invalidateCache()
+      }
       return {
         ops,
+        inverse: {
+          kind: entry.kind,
+          ids: removedIds,
+          values: removedValues,
+          anchor: inverseAnchor,
+        },
+        nextUndo: otherUndo,
+        nextRedo: otherRedo,
+        nextExtra: extraEntries,
+      }
+    }
+
+    // Re-insert using left-neighbor "right" anchor and remap all stale IDs atomically.
+    // Normalize any legacy 2-node UTF-16 surrogate pairs into valid code points so live
+    // wire parsing accepts the restored ops, remapping 2-to-1 IDs across stacks and anchors.
+    if (entry.values.length === 0) {
+      return {
+        ops: [],
         inverse: entry,
         nextUndo: otherUndo,
         nextRedo: otherRedo,
@@ -942,18 +1093,49 @@ export class FugueDoc {
       }
     }
 
-    // Re-insert using left-neighbor "right" anchor and remap all stale IDs atomically
+    const norm = normalizeRestoredUnits(entry.ids, entry.values)
     const pos = this.resolveAnchor(entry.anchor)
-    const prepared = this.prepareInsert(pos, entry.values)
-    const nextUndo = remapGroupedStackFast(otherUndo, entry.ids, prepared.ids)
-    const nextRedo = remapGroupedStackFast(otherRedo, entry.ids, prepared.ids)
-    const nextExtra = remapStackFast(extraEntries, entry.ids, prepared.ids)
-    const remappedAnchor: CursorAnchor = {
-      id:
-        prepared.ids.length === entry.ids.length
-          ? remapIdFast(entry.anchor.id, entry.ids, prepared.ids)
-          : entry.anchor.id,
-      bias: entry.anchor.bias,
+    const prepared = this.prepareInsert(pos, norm.units)
+
+    let nextUndo: UndoEntry[][]
+    let nextRedo: UndoEntry[][]
+    let nextExtra: UndoEntry[]
+    let remappedAnchor: CursorAnchor
+
+    if (!norm.normalized) {
+      nextUndo = remapGroupedStackFast(otherUndo, entry.ids, prepared.ids)
+      nextRedo = remapGroupedStackFast(otherRedo, entry.ids, prepared.ids)
+      nextExtra = remapStackFast(extraEntries, entry.ids, prepared.ids)
+      remappedAnchor = {
+        id:
+          prepared.ids.length === entry.ids.length
+            ? remapIdFast(entry.anchor.id, entry.ids, prepared.ids)
+            : entry.anchor.id,
+        bias: entry.anchor.bias,
+      }
+    } else {
+      const idMap = new Map<string, FugueId>()
+      const collapsedValueByNewId = new Map<string, string>()
+      for (let i = 0; i < entry.ids.length; i++) {
+        const unitIdx = norm.unitIndexForOld[i]
+        if (unitIdx !== undefined && unitIdx < prepared.ids.length) {
+          const newId = prepared.ids[unitIdx]
+          idMap.set(idKey(entry.ids[i]), newId)
+          if (
+            (i + 1 < entry.ids.length && norm.unitIndexForOld[i + 1] === unitIdx) ||
+            norm.units[unitIdx] !== entry.values[i]
+          ) {
+            collapsedValueByNewId.set(idKey(newId), norm.units[unitIdx])
+          }
+        }
+      }
+      nextUndo = remapGroupedStackWithMap(otherUndo, idMap, collapsedValueByNewId)
+      nextRedo = remapGroupedStackWithMap(otherRedo, idMap, collapsedValueByNewId)
+      nextExtra = remapStackWithMap(extraEntries, idMap, collapsedValueByNewId)
+      remappedAnchor = {
+        id: idMap.get(idKey(entry.anchor.id)) ?? entry.anchor.id,
+        bias: entry.anchor.bias,
+      }
     }
 
     this.nodes = prepared.nextNodes
@@ -965,7 +1147,7 @@ export class FugueDoc {
       inverse: {
         kind: entry.kind,
         ids: prepared.ids,
-        values: entry.values,
+        values: norm.units,
         anchor: remappedAnchor,
       },
       nextUndo,
@@ -1002,12 +1184,18 @@ export class FugueDoc {
       nextUndo = step.nextUndo
       nextRedo = step.nextRedo
       remaining = step.nextExtra.slice(0, tail.length)
-      inverseReversed.splice(0, inverseReversed.length, ...step.nextExtra.slice(tail.length), step.inverse)
+      inverseReversed.splice(
+        0,
+        inverseReversed.length,
+        ...step.nextExtra.slice(tail.length),
+        ...(step.inverse.ids.length > 0 ? [step.inverse] : []),
+      )
     }
 
     this.undoStack = nextUndo
-    this.redoStack = [...nextRedo, inverseReversed.reverse()]
-    if (allOps.length > 0) this.notify()
+    this.redoStack =
+      inverseReversed.length > 0 ? [...nextRedo, inverseReversed.reverse()] : nextRedo
+    this.notify()
     return allOps
   }
 
@@ -1032,12 +1220,18 @@ export class FugueDoc {
       nextUndo = step.nextUndo
       nextRedo = step.nextRedo
       remaining = step.nextExtra.slice(0, tail.length)
-      inverseForward.splice(0, inverseForward.length, ...step.nextExtra.slice(tail.length), step.inverse)
+      inverseForward.splice(
+        0,
+        inverseForward.length,
+        ...step.nextExtra.slice(tail.length),
+        ...(step.inverse.ids.length > 0 ? [step.inverse] : []),
+      )
     }
 
-    this.undoStack = [...nextUndo, inverseForward]
+    this.undoStack =
+      inverseForward.length > 0 ? [...nextUndo, inverseForward] : nextUndo
     this.redoStack = nextRedo
-    if (allOps.length > 0) this.notify()
+    this.notify()
     return allOps
   }
 

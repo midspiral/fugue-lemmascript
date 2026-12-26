@@ -1,11 +1,17 @@
-// Lossless 400-trace Model-Based Testing (`quint-connect`) bridge for `v3` R2
+// Intent-level 400-trace Model-Based Testing (`quint-connect`) bridge for `v3` R2
 // compressed-wire `SyncClient` <-> `SyncRoom` (`src/sync.ts`) against `specs/sync_protocol.qnt`.
 //
 // Drives REAL `SyncClient` and REAL `SyncRoom` instances over REAL JSON-round-tripped
 // `v3` compressed wire messages (`hello`/`welcome` with `WireSpanSyncState`, `ops` with
 // `WirePackedOp[]`, `ack` with `WireIdSpan[]`, `rejected` with compressed `fullOps` +
 // `serverSyncState`, `SyncRoom.fromPackedBatches` on `roomRestart`, and `maxNodes = 3`
-// matching `MAX_SERVER_LOGICAL_NODES = 2` + ROOT!).
+// matching `MAX_SERVER_LOGICAL_NODES = 2` + ROOT).
+//
+// Scope note: `specs/sync_protocol.qnt` models per-intent persistence (`serverStartPersist(c, op)`),
+// so `splitToIntentWireOps` splits multi-intent coalesced reconnect runs from `onWelcome` back into
+// per-intent wire messages to match the intent-level model. Transactional batching of real coalesced
+// multi-intent reconnect frames at capacity is tested directly in `test/sync.test.ts`; full
+// frame-level Quint modeling is tracked as a follow-up.
 
 import { existsSync } from "node:fs"
 import { registerHooks } from "node:module"
@@ -603,6 +609,6 @@ const res = await runQuintMBT({
 })
 
 console.log(
-  `ok   lossless v3 R2 SyncClient<->SyncRoom MBT: replayed ${res.tracesReplayed} traces (${res.totalSteps} verified steps, JSON-round-tripped wire msgs + logical capacity + exact strings + treesEqual + zero doubled chars + cumulative recovery)`,
+  `ok   intent-level v3 R2 SyncClient<->SyncRoom MBT: replayed ${res.tracesReplayed} traces (${res.totalSteps} verified steps, JSON-round-tripped wire msgs + logical capacity + exact strings + treesEqual + zero doubled chars + cumulative recovery)`,
 )
 console.log("     action coverage:", res.actionCounts)

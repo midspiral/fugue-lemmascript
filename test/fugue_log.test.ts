@@ -694,3 +694,45 @@ test("R2 fugue_log: rangeStatusInIdSpans, lookupDvvPrefixBinary, MAX_SAFE_INT, a
     null,
   ) // exceeds maxEntries on logical deleted count
 })
+
+test("R2.1 review regressions: encodeIdSpan/encodePackedOp reject fractional IDs and malformed shapes", () => {
+  assert.throws(() => encodeIdSpans([{ replica: 1.5, start: 1, len: 1 }]))
+  assert.throws(() => encodeIdSpans([{ replica: 1, start: 1.5, len: 1 }]))
+  assert.throws(() => encodeIdSpans([{ replica: 1, start: 1, len: 1.5 }]))
+  assert.throws(() =>
+    encodePackedOp({
+      tag: "insertRun",
+      id: { replica: 1.5, counter: 1 },
+      parent: { replica: 0, counter: 0 },
+      side: "right",
+      values: ["a"],
+    }),
+  )
+  assert.throws(() =>
+    encodePackedOp({
+      tag: "insertRun",
+      id: { replica: 1, counter: 1 },
+      parent: { replica: 1.5, counter: 1 },
+      side: "right",
+      values: ["a"],
+    }),
+  )
+  assert.throws(() =>
+    encodePackedOp({
+      tag: "deleteRun",
+      replica: 1,
+      start: 1.5,
+      len: 1,
+      step: 1,
+    }),
+  )
+  assert.throws(() =>
+    encodePackedOp({
+      tag: "deleteRun",
+      replica: 1,
+      start: 1,
+      len: 1.5,
+      step: 1,
+    }),
+  )
+})

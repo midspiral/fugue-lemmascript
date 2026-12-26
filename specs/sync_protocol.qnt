@@ -19,8 +19,8 @@
 //
 // Verified THREE ways:
 //   - Exhaustively over 100% of reachable states via TLC (`npm run quint:verify`)
-//   - Mutation-tested (`npm run test:mutate`) proving TLC catches 9/9 real protocol bugs
-//   - Replayed losslessly against real `SyncClient` + `SyncRoom` over 400 MBT traces (`npm run test:sync-mbt`)
+//   - Mutation-tested (`npm run test:mutate`) proving TLC catches 12/12 bugs across 10/10 individual invariants
+//   - Intent-level MBT replaying 400 traces against real v3 `SyncClient` + `SyncRoom` (`npm run test:sync-mbt`)
 
 module sync_protocol {
   type OpId = { replica: int, counter: int }

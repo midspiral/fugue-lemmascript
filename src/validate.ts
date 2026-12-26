@@ -123,9 +123,60 @@ export type WirePackedOp =
   | ["i", number, number, number, number, "l" | "r", string]
   | ["d", number, number, number, 1 | -1]
 
+/**
+ * Strict JS runtime validator for an `IdSpan` object (enforces safe integers, unlike
+ * Dafny-generated `isValidIdSpan` which assumes mathematical `int` inputs).
+ */
+export function isStrictIdSpan(raw: unknown): raw is IdSpan {
+  if (!isPlainRecord(raw)) return false
+  if (!isSafePosInt(raw.replica) || !isSafePosInt(raw.start) || !isSafePosInt(raw.len)) {
+    return false
+  }
+  return isValidIdSpan(raw as unknown as IdSpan)
+}
+
+/**
+ * Strict JS runtime validator for a `PackedOp` object (enforces safe integers on all IDs,
+ * lengths, and steps, no root-left inserts, strict Unicode scalar values, and optional
+ * logical length bound — unlike Dafny-generated `isValidPackedOp` which assumes `int` inputs).
+ */
+export function isStrictPackedOp(raw: unknown, maxLogicalOps?: number): raw is PackedOp {
+  if (!isPlainRecord(raw)) return false
+  if (raw.tag === "insertRun") {
+    if (!isPlainRecord(raw.id) || !isPlainRecord(raw.parent)) return false
+    const rep = raw.id.replica
+    const cnt = raw.id.counter
+    const pRep = raw.parent.replica
+    const pCnt = raw.parent.counter
+    if (!isSafePosInt(rep) || !isSafePosInt(cnt)) return false
+    const parentIsRoot = pRep === 0 && pCnt === 0
+    if (!parentIsRoot && (!isSafePosInt(pRep) || !isSafePosInt(pCnt))) return false
+    if (raw.side !== "left" && raw.side !== "right") return false
+    if (parentIsRoot && raw.side === "left") return false
+    if (!Array.isArray(raw.values) || raw.values.length === 0) return false
+    if (maxLogicalOps !== undefined && raw.values.length > maxLogicalOps) return false
+    if (!isValidPackedOp(raw as unknown as PackedOp)) return false
+    for (let i = 0; i < raw.values.length; i++) {
+      if (typeof raw.values[i] !== "string" || !isSingleCodePoint(raw.values[i])) {
+        return false
+      }
+    }
+    return true
+  }
+  if (raw.tag === "deleteRun") {
+    if (!isSafePosInt(raw.replica) || !isSafePosInt(raw.start) || !isSafePosInt(raw.len)) {
+      return false
+    }
+    if (raw.step !== 1 && raw.step !== -1) return false
+    if (maxLogicalOps !== undefined && raw.len > maxLogicalOps) return false
+    return isValidPackedOp(raw as unknown as PackedOp)
+  }
+  return false
+}
+
 /** Encode a validated `IdSpan` as a compact `[replica, start, len]` tuple. */
 export function encodeIdSpan(span: IdSpan): WireIdSpan {
-  if (!isValidIdSpan(span)) {
+  if (!isStrictIdSpan(span)) {
     throw new Error(`Invalid IdSpan: ${JSON.stringify(span)}`)
   }
   return [span.replica, span.start, span.len]
@@ -140,20 +191,12 @@ export function encodeIdSpans(spans: readonly IdSpan[]): WireIdSpan[] {
   return out
 }
 
-/** Encode a validated `PackedOp` as a compact `WirePackedOp` tuple (strict Unicode scalar values). */
+/** Encode a validated `PackedOp` as a compact `WirePackedOp` tuple (strict Unicode scalar values & safe integers). */
 export function encodePackedOp(op: PackedOp): WirePackedOp {
-  if (!isValidPackedOp(op)) {
+  if (!isStrictPackedOp(op)) {
     throw new Error("Invalid PackedOp")
   }
   if (op.tag === "insertRun") {
-    if (op.parent.replica === 0 && op.parent.counter === 0 && op.side === "left") {
-      throw new Error("Invalid PackedOp: root cannot have a left child")
-    }
-    for (let i = 0; i < op.values.length; i++) {
-      if (!isSingleCodePoint(op.values[i])) {
-        throw new Error("Invalid PackedOp: insertRun requires valid Unicode scalar values")
-      }
-    }
     return [
       "i",
       op.id.replica,

@@ -22,12 +22,12 @@ A zero-dependency, zero-WASM local-first collaborative text CRDT in pure TypeScr
 9. **Undo Stale-ID Hygiene & Bounded Undo Text Restoration (`remapUndoStack`, `RemapStackEliminatesStaleIds`, `UndoSingleInsertRestoresText`, `UndoSingleDeleteRestoresText`, `UndoTwoConsecutiveDeletesRestoresExactOrder`):** Proves stale-ID elimination on remapping AND exact text restoration for undoing a single insert, undoing a single delete, and undoing two consecutive deletes (proving left-neighbor `"right"` anchors never scramble `"hi there"` → `"ih there"`). Arbitrary multi-step undo/redo sequences are covered by 600-run (`FugueDoc`) and 400-run (`SyncClient`) randomized fuzzing plus Quint MBT.
 10. **Causal Batch Validation & End-to-End DVV Delta Convergence (`applyOpBatchChecked`, `ApplyOpBatchCheckedExact`, `computeVerifiedSyncState`, `exportDeltaVerified`, `DvvExactMembership`, `ExportDeltaSoundAndComplete`, `ExportDeltaConverges`):** Proves atomic causal-batch validation (rejecting orphan/conflicting batches without mutating the tree), exact DVV membership/export completeness, and end-to-end bidirectional DVV delta sync convergence to identical canonical trees and rendered text.
 
-## Offline Sync, Exhaustive TLC, Mutation Testing & Lossless MBT
+## Offline Sync, Exhaustive TLC, Per-Invariant Mutation Testing & MBT
 
-- **Minimal DVV-Delegating Sync Architecture ([`src/sync.ts`](src/sync.ts)):** Rather than maintaining a complex unverified protocol for server-assigned replica IDs, provisional-ID remapping, fencing tokens, and browser Web Locks, every `SyncClient` mints a fresh immutable **52-bit CSPRNG `replicaId`** in memory (`1 .. 2^52 - 1`), never restores a `replicaId` from storage for new edits, and **never remaps ops**. Reconnects, reload-before-ack, half-open old sockets, concurrent `handleHello` during an in-flight `persistBatch`, room restarts without server counters, live cloned tabs, and multiple editors for the same note all delegate directly to Dafny's proved theorems (`ApplyOpIdempotent`, `StrongEventualConsistency`, and `ExportDeltaConverges` Theorem 18). Both `SyncRoom` and `SyncClient` (including `SyncClient.load()`) **require** a non-empty `roomId` (plus optional `roomEpoch` set from initial room creation for server purge/restore protection) so an offline client can never upload ops across mismatched notes or epochs, and `onRemoteOps` ignores broadcasts unless `connected`. Callers recover from `room_epoch_mismatch` cleanly via `client.resetForRoom(roomId, roomEpoch)` (preserving visible unacked characters in document order as recovery text and keeping the monotonic counter floor). Post-rejection rollbacks enter `awaitingResync` until a fresh `hello` → `welcome` completes (ignoring redundant multi-chunk `rejected` frames and stale acks while resyncing, extracting visible unacked text in document order, accumulating `getRejectedRecoveryText()` until `clearRejectedRecoveryText()`, and persisting recovery text across `save()`/`load()`); `"unknown session"` closes the socket instead of rolling back user edits. Optional `getOwnerId` guards cross-user replica spoofing on the server. *(Optional browser storage / WebSocket / React editor bindings are deferred to `v0.3` on branch `v0.3-browser`, where they will be redesigned as a pure reducer with their own Quint/TLC spec.)*
-- **Exhaustive TLC Protocol Model Checking ([`specs/sync_protocol.qnt`](specs/sync_protocol.qnt) + [`src/sync.ts`](src/sync.ts)):** Models the minimal immutable-ID DVV protocol (pre-welcome edits, sync `handleHello` racing with an in-flight `persistBatch`, late half-open packets kept live across both `silentDrop` and `reloadTabBeforeAck`, room restarts with zero server counters, live cloned tabs with zero Web Locks, and RBAC revocation with multi-chunk FIFO asynchronous `deliverRejected` frames racing against later server commits + post-rejection resync + cumulative recovery text persistence across reload/clone) and exhaustively checks **9 non-vacuous invariants** (`UniqueClientReplicasInv`, `PairwiseCompatibleInv`, `NoLostCommittedOpsInv`, `NoDoubledIntentsOnServerInv`, `NoDoubledIntentsOnClientInv`, `NoLostLiveEditsInv`, `NoUnauthorizedCommitInv`, `NoLostRejectionRecoveryInv`, `SyncedClientMatchesServerInv`) across **9,857,658 distinct reachable states (104,175,173 states generated, depth 39, 0 states left on queue, 0 violations)** via `lemmascript-quint verify --verifier=tlc`. **Finite TLC bounds:** `3` client slots (`"a"`, `"b"`, `"c"`), up to `2` insert edits (no deletes), immutable client replica IDs `{2, 3, 4}`, up to `2` concurrent queued `rejected` frames, and up to `1` room restart.
-- **Negative-Control Mutation Testing ([`scripts/mutate-protocol.mjs`](scripts/mutate-protocol.mjs)):** Injects **9 real protocol bugs** (restoring original `replicaId` on clone/second editor, remapping unacked ops to new IDs on reconnect, resetting `clientCounter` after rejection, mutating `serverOps` when `persistBatch` fails, skipping DVV `exportDelta` on `welcome`, omitting RBAC `canWrite` check, staying connected after a stale rejection snapshot without sending a fresh `hello`, overwriting rejection recovery text instead of accumulating, and dropping persisted recovery text on tab reload) into `specs/sync_protocol.qnt` and proves TLC catches **9/9** mutants (non-vacuous invariants).
-- **Lossless 400-Trace Sync Protocol MBT ([`test/sync_mbt.mjs`](test/sync_mbt.mjs)):** Replays **400 traces / 10,000 verified steps** against real `SyncClient` + `SyncRoom` instances (covering all 14 actions including multi-chunk async `deliverRejected`, `isAwaitingResync()`, `getRejectedRecoveryText()`, sync `handleHello` during `persistBatch`, half-open stale packets after silent drop and reload, live clones without Web Locks, room restarts, and RBAC revocation), asserting exact character multisets (zero doubled chars), exact string equality, `FugueDoc.treesEqual`, and `PairwiseCompatible` on every step.
+- **Minimal DVV-Delegating Sync Architecture ([`src/sync.ts`](src/sync.ts)):** Rather than maintaining a complex unverified protocol for server-assigned replica IDs, provisional-ID remapping, fencing tokens, and browser Web Locks, every `SyncClient` mints a fresh immutable **52-bit CSPRNG `replicaId`** in memory (`1 .. 2^52 - 1`), never restores a `replicaId` from storage for new edits, and **never remaps ops**. Reconnects, reload-before-ack, half-open old sockets, concurrent `handleHello` during an in-flight `persistBatch`, room restarts without server counters, live cloned tabs, and multiple editors for the same note all delegate directly to Dafny's proved theorems (`ApplyOpIdempotent`, `StrongEventualConsistency`, and `ExportDeltaConverges` Theorem 18), paired with the `v3` compressed wire protocol and interval DVV (`src/fugue_log.ts`, 149 VCs, 0 errors, 0 axioms). Both `SyncRoom` and `SyncClient` (including `SyncClient.load()`) **require** a non-empty `roomId` (plus optional `roomEpoch` set from initial room creation for server purge/restore protection) so an offline client can never upload ops across mismatched notes or epochs, and `onRemoteOps` ignores broadcasts unless `connected`. Callers recover from `room_epoch_mismatch` cleanly via `client.resetForRoom(roomId, roomEpoch)` (preserving visible unacked characters in document order as recovery text and keeping the monotonic counter floor). Post-rejection rollbacks enter `awaitingResync` until a fresh `hello` → `welcome` completes (ignoring redundant multi-chunk `rejected` frames and stale acks while resyncing, extracting visible unacked text in document order, accumulating `getRejectedRecoveryText()` until `clearRejectedRecoveryText()`, and persisting recovery text across `save()`/`load()`); `"unknown session"` closes the socket instead of rolling back user edits. Optional `getOwnerId` guards cross-user replica spoofing on the server.
+- **Exhaustive TLC Protocol Model Checking ([`specs/sync_protocol.qnt`](specs/sync_protocol.qnt) + [`src/sync.ts`](src/sync.ts)):** Models the minimal immutable-ID DVV protocol (pre-welcome edits, multi-character runs with logical capacity limits, sync `handleHello` racing with an in-flight `persistBatch`, late half-open packets kept live across both `silentDrop` and `reloadTabBeforeAck`, room restarts with zero server counters, live cloned tabs with zero Web Locks, and RBAC revocation with multi-chunk FIFO asynchronous `deliverRejected` frames racing against later server commits + post-rejection resync + cumulative recovery text persistence across reload/clone) and exhaustively checks **10 individually non-vacuous invariants** (`UniqueClientReplicasInv`, `PairwiseCompatibleInv`, `NoLostCommittedOpsInv`, `NoDoubledIntentsOnServerInv`, `NoDoubledIntentsOnClientInv`, `NoLostLiveEditsInv`, `NoUnauthorizedCommitInv`, `NoLostRejectionRecoveryInv`, `SyncedClientMatchesServerInv`, `LogicalCapacityInv`) across **9,977,254 distinct reachable states (103,429,363 states generated, depth 39, 0 states left on queue, 0 violations)** via `lemmascript-quint verify --verifier=tlc`. **Finite TLC bounds:** `3` client slots (`"a"`, `"b"`, `"c"`), up to `2` insert intents (no deletes; intent 2 has logical length `1` or `2` with `MAX_SERVER_LOGICAL_NODES = 2`), immutable client replica IDs `{2, 3, 4}`, up to `2` concurrent queued `rejected` frames, and up to `1` room restart.
+- **Individual Per-Invariant Mutation Testing ([`scripts/mutate-protocol.mjs`](scripts/mutate-protocol.mjs)):** Injects **12 real protocol bugs** (including R2 logical-cap bypass, ack-span mismatch, and partial-overlap reconnect loss) into `specs/sync_protocol.qnt` and checks each mutant against its **specific individual target invariant** (`--invariant=<targetInvariant>`), proving TLC catches **12/12** mutants across all **10/10** individual invariants.
+- **400-Trace Intent-Level Sync Protocol MBT ([`test/sync_mbt.mjs`](test/sync_mbt.mjs)):** Replays **400 traces / 10,000 verified steps** against real `SyncClient` + `SyncRoom` instances over real JSON-round-tripped `v3` wire messages (covering all 14 actions including multi-chunk async `deliverRejected`, `isAwaitingResync()`, `getRejectedRecoveryText()`, sync `handleHello` during `persistBatch`, half-open stale packets after silent drop and reload, live clones without Web Locks, `SyncRoom.fromPackedBatches` room restarts, and RBAC revocation), asserting exact character multisets (zero doubled chars), exact string equality, `FugueDoc.treesEqual`, and `PairwiseCompatible` on every step. Because `specs/sync_protocol.qnt` models per-intent persistence, the driver splits coalesced multi-intent reconnect runs back into per-intent messages; real coalesced frame-level transactional rejection at capacity is tested directly in `test/sync.test.ts` (full frame-level Quint modeling is a follow-up).
 - **Adversarial Stateful Fuzzer & `FugueDoc` Quint MBT ([`test/sync.test.ts`](test/sync.test.ts), [`specs/sync.qnt`](specs/sync.qnt), [`test/mbt.mjs`](test/mbt.mjs)):** Runs a **200-run × 40-step (8,000-step)** adversarial randomized stateful fuzzer over `SyncClient` + `SyncRoom` (chunked pastes, multi-chunk rejections, viewer RBAC toggles, `roomId` switch attempts, `roomEpoch` bumps + `resetForRoom`, clones, reloads, restarts, and DB write failures), simulates **1,000 Quint `FugueDoc` traces**, and replays **60 traces / 1,740 verified steps** directly through `FugueDoc`'s public methods (`insert`, `delete`, `undo`, `redo`, `applyRemoteOps`, `getSyncState`, `exportDelta`, `applyDelta`).
 
 ## Using as a Library (From Source)
@@ -92,10 +92,11 @@ import {
   coalesceNextWireBatch,
   parseClientMessage,
   parseServerMessage,
+  type WirePackedOp,
 } from "fugue-lemmascript"
 
 // ── Server (e.g. Cloudflare Durable Object, Node, Bun) ──────────────────────
-const room = SyncRoom.fromOpBatches(savedBatches, { roomId: noteId, roomEpoch: "1" })
+const room = SyncRoom.fromPackedBatches(savedPackedBatches, { roomId: noteId, roomEpoch: "1" })
 
 function onServerOpen(sid: string, userMeta: unknown) {
   room.connect(sid, userMeta)
@@ -108,7 +109,7 @@ async function onServerMessage(sid: string, raw: unknown) {
     if (res.ok) sendToClient(sid, res.welcome)
     else closeClientSocket(sid, 1011)
   } else if (msg.type === "ops") {
-    const res = await room.handleOpsAsync(sid, msg.ops, persistBatch)
+    const res = await room.handleOpsAsync(sid, msg.ops, persistPackedBatch)
     if (res.ok) {
       sendToClient(sid, res.ack)
       if (res.broadcast) broadcastToOthers(sid, res.broadcast)
@@ -127,7 +128,7 @@ function onServerClose(sid: string) {
 const client = savedSnapshot
   ? SyncClient.load(savedSnapshot)
   : new SyncClient({ roomId: noteId, roomEpoch: "1" })
-let outboundQueue: FugueOp[][] = []
+let outboundQueue: WirePackedOp[][] = []
 let chunkInFlight = false
 
 function pumpQueue() {
@@ -137,7 +138,7 @@ function pumpQueue() {
   chunkInFlight = true
   sendToServer({ type: "ops", ops: next })
 }
-function enqueueChunks(chunks: FugueOp[][]) {
+function enqueueChunks(chunks: WirePackedOp[][]) {
   for (const ops of chunks) if (ops.length > 0) outboundQueue.push(ops)
   pumpQueue()
 }
@@ -178,7 +179,7 @@ function onClientMessage(raw: unknown) {
     client.onRemoteOps(msg.ops)
   } else if (msg.type === "ack") {
     chunkInFlight = false
-    if (client.onAck(msg.keys).needsResync) {
+    if (client.onAck(msg).needsResync) {
       resetQueue()
       sendToServer(client.createHelloMessage())
     } else {
@@ -198,7 +199,7 @@ function onClientClose() {
 }
 ```
 
-- **Cloudflare Durable Objects (Hibernatable WebSockets):** Store `{ sid, roomId }` (plus any auth metadata) with `server.serializeAttachment(...)` on WebSocket upgrade. When the DO wakes from hibernation and rebuilds `SyncRoom.fromOpBatches(...)`, iterate `ctx.getWebSockets()` and call `room.connect(att.sid, att.meta)` (which is idempotent) so already-open sockets can continue sending `ops` seamlessly without an `"unknown session"` close.
+- **Cloudflare Durable Objects (Hibernatable WebSockets):** Store `{ sid, roomId }` (plus any auth metadata) with `server.serializeAttachment(...)` on WebSocket upgrade. When the DO wakes from hibernation and rebuilds `SyncRoom.fromPackedBatches(...)`, iterate `ctx.getWebSockets()` and call `room.connect(att.sid, att.meta)` (which is idempotent) so already-open sockets can continue sending `ops` seamlessly without an `"unknown session"` close.
 - **Offline same-browser tab sync (`BroadcastChannel`):** While `onRemoteOps(ops)` ignores server wire broadcasts unless `connected`, trusted same-room offline peers can integrate ops via `client.applyLocalPeerOps(roomId, ops)` (throws if `roomId` mismatches, fires `subscribe()`, and leaves `unackedOps` intact until server ack).
 
 For low-level local documents, use `applyTextDiff` and `subscribe`:
@@ -228,15 +229,20 @@ and import `"fugue-lemmascript/dist"`.
 src/fugue.ts          LemmaScript-verified canonical Fugue CRDT tree core
 src/fugue.dfy         Generated Dafny + additions-only acyclicity & tree-preservation proofs
 proofs/fugue_laws.dfy SEC, Complete Strong List Spec, Non-Interleaving, Anchors, End-to-End DVV Convergence & Bounded Undo Restoration (15,292 total VCs, 0 axioms)
-src/doc.ts            Ergonomic `FugueDoc` (Dotted Version Vector delta sync, O((N+M) log(N+M)) batch fast paths, causal buffer, cursor anchors, single-press local undo/redo, subscribe, applyTextDiff, JSON persistence)
-src/validate.ts       Strict untrusted JSON validators (`parseFugueOp`, `parseSyncState`, `isSingleCodePoint`) and `chunkOps`
-src/sync.ts           Minimal DVV-delegating `SyncClient` & `SyncRoom` (immutable 52-bit CSPRNG replica IDs, required `roomId` on both room & client, `roomEpoch` + `resetForRoom`, connected-guarded `onRemoteOps`, document-order visible recovery text persisted across `save`/`load`, post-rejection resync, RBAC `canWrite` + `getOwnerId`, transactional `handleOpsAsync`)
+src/fugue_log.ts      LemmaScript-verified R1/R2 operation-log compression, interval DVV & compressed causal delta export
+src/fugue_log.dfy     Generated Dafny + additions-only R1/R2 refinement proofs
+proofs/fugue_log_laws.dfy Exact R1/R2 round-trip, interval-DVV membership & causal delta proofs (149 total VCs, 0 axioms)
+src/doc.ts            Ergonomic `FugueDoc` (interval-DVV delta sync, O((N+M) log(N+M)) batch fast paths, causal buffer, cursor anchors, single-press local undo/redo, subscribe, applyTextDiff, JSON persistence)
+src/validate.ts       Strict untrusted JSON validators (`parseFugueOp`, `parseSpanSyncState`, `parsePackedLog`, `isSingleCodePoint`) and `chunkOps`
+src/sync.ts           Minimal DVV-delegating `SyncClient` & `SyncRoom` (immutable 52-bit CSPRNG replica IDs, `v3` compressed wire protocol, required `roomId`, `roomEpoch` + `resetForRoom`, connected-guarded `onRemoteOps`, document-order visible recovery text persisted across `save`/`load`, post-rejection resync, RBAC `canWrite` + `getOwnerId`, transactional `handleOpsAsync`)
 src/index.ts          Public core entrypoint (zero runtime dependencies)
 specs/sync.qnt        Quint `FugueDoc` offline/out-of-order/undo sync spec
-specs/sync_protocol.qnt Exhaustive TLC protocol spec for `SyncClient` <-> `SyncRoom` (9,857,658 distinct states, depth 39, 9 invariants)
-scripts/mutate-protocol.mjs Negative-control mutation suite proving TLC catches 9/9 real protocol bugs
+specs/sync_protocol.qnt Exhaustive TLC protocol spec for `SyncClient` <-> `SyncRoom` (9,977,254 distinct states, depth 39, 10 invariants)
+scripts/mutate-protocol.mjs Individual per-invariant mutation suite proving TLC catches 12/12 real protocol bugs across 10/10 invariants
+scripts/bench-r1.ts   Reproducible R1 snapshot compression benchmark (`npm run bench:r1`)
+scripts/bench-r2.ts   Reproducible R2 wire payload benchmark (`npm run bench:r2`)
 test/mbt.mjs          `quint-connect` MBT replaying 60 traces (1,740 steps) against real `FugueDoc`s
-test/sync_mbt.mjs     Lossless `quint-connect` MBT replaying 400 traces (10,000 steps) against real `SyncClient` + `SyncRoom`
+test/sync_mbt.mjs     Intent-level `quint-connect` MBT replaying 400 traces (10,000 steps) against real `v3` `SyncClient` + `SyncRoom`
 test/fugue.test.ts    Non-interleaving, 3-replica chaos fuzzer, anchors, undo/redo (600-run fuzz), DVV, batch fast-path differential check, validators
 test/sync.test.ts     `SyncClient` / `SyncRoom` scenarios + 200-run (8,000-step) adversarial stateful fuzzer (pre-welcome, reload with half-open socket, live cloned tab, silent drop, sync `handleHello` during `persistBatch`, room restart, required `roomId`, `roomEpoch` + `resetForRoom`, multi-chunk rejection recovery, post-rejection resync, unknown-session close, save failure, RBAC + `getOwnerId`, chunked paste, 400-run reconnect undo fuzz)
 examples/editor/      Standalone React + Vite example app consuming `"fugue-lemmascript": "file:../.."` (Offline/Partition Studio + Multi-Tab `BroadcastChannel` editor)
@@ -254,13 +260,15 @@ npm run build:lib      # Emit dist/index.js + dist/index.d.ts for plain Node ESM
 npm run example:node   # Run minimal Node.js sync example (examples/node-sync.ts)
 npm --prefix examples/editor install && npm run dev   # Run standalone React/Vite demo
 npm run build:example  # Typecheck + single-file build of examples/editor
-npm run verify:core    # Regenerate src/fugue.dfy.gen & verify all 15,292 Dafny VCs (CI pins Z3 4.16.0)
-npm run quint:check    # Quint typecheck + 2 scenarios + 1,000-trace sync simulation
-npm run quint:verify   # Exhaustive TLC model checking of specs/sync_protocol.qnt (9,857,658 states)
-npm run test:mutate    # Negative-control mutation test proving TLC catches 9/9 protocol bugs
-npm test               # Core CRDT + SyncClient/SyncRoom unit, chaos, undo & adversarial stateful fuzz suites
+npm run verify:core    # Regenerate .dfy.gen & verify all Dafny VCs (src/fugue.ts 15,292 + src/fugue_log.ts 149; CI pins Z3 4.16.0)
+npm run quint:check    # Quint typecheck + 5 scenarios + 1,000-trace sync simulation
+npm run quint:verify   # Exhaustive TLC model checking of specs/sync_protocol.qnt (9,977,254 states)
+npm run test:mutate    # Individual per-invariant mutation suite proving TLC catches 12/12 bugs across 10/10 invariants
+npm test               # Core CRDT + fugue_log + SyncClient/SyncRoom unit, differential, chaos, undo & stateful fuzz suites
 npm run test:mbt       # Replay 60 Quint traces (1,740 steps) against 2 real FugueDocs
-npm run test:sync-mbt  # Lossless 400-trace (10,000-step) MBT driving real SyncClient <-> SyncRoom
+npm run test:sync-mbt  # Intent-level 400-trace (10,000-step) v3 wire MBT driving real SyncClient <-> SyncRoom
+npm run bench:r1       # Run reproducible R1 snapshot compression benchmarks
+npm run bench:r2       # Run reproducible R2 wire payload benchmarks
 npm run verify:all     # Everything end-to-end (build, Dafny, Quint, TLC, mutation, tests, MBT, examples)
 ```
 

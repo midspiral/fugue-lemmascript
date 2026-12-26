@@ -49,7 +49,8 @@ import {
   encodeIdSpans,
   encodePackedLog,
   fromWireSpanSyncState,
-  isSingleCodePoint,
+  isStrictPackedOp,
+  parseFugueOp,
   parseIdSpanPair,
   parsePackedLog,
   parseSortedIdSpans,
@@ -1957,19 +1958,27 @@ export class SyncRoom<TMeta = unknown> {
     const packedBatches: PackedOp[][] = []
     for (const batch of batches) {
       const arr = Array.isArray(batch) ? (batch as FugueOp[]) : Array.from(batch)
-      if (!allSafeFugueOps(arr)) {
+      const strictOps: FugueOp[] = new Array(arr.length)
+      for (let i = 0; i < arr.length; i++) {
+        const parsed = parseFugueOp(arr[i])
+        if (!parsed) {
+          throw new Error("Invalid FugueOp batch in SyncRoom.fromOpBatches")
+        }
+        strictOps[i] = parsed
+      }
+      if (!allSafeFugueOps(strictOps)) {
         throw new Error("Invalid FugueOp batch in SyncRoom.fromOpBatches")
       }
-      packedBatches.push(packLog(arr, DEFAULT_MAX_RUN_LEN))
+      packedBatches.push(packLog(strictOps, DEFAULT_MAX_RUN_LEN))
     }
     return SyncRoom.fromPackedBatches(packedBatches, options)
   }
 
   /**
    * Rehydrate a `SyncRoom` from persisted compressed `PackedOp[]` batches (`v0.3` R1).
-   * Strictly validates every run (bounds, no root-left, valid Unicode scalar values, and
-   * `maxNodes` capacity) and replays the complete history atomically via `applyBatchChecked`
-   * (rejecting missing parents and conflicting duplicate insertions).
+   * Strictly validates every run (safe integers on all IDs/lengths/steps, bounds, no root-left,
+   * valid Unicode scalar values, and `maxNodes` capacity) and replays the complete history
+   * atomically via `applyBatchChecked` (rejecting missing parents and conflicting duplicates).
    */
   static fromPackedBatches<TMeta = unknown>(
     batches: Iterable<readonly PackedOp[]>,
@@ -1979,29 +1988,20 @@ export class SyncRoom<TMeta = unknown> {
     const allOps: FugueOp[] = []
     for (const batch of batches) {
       const arr = Array.isArray(batch) ? (batch as PackedOp[]) : Array.from(batch)
-      if (!isValidPackedLog(arr)) {
-        throw new Error("Invalid PackedOp batch in SyncRoom.fromPackedBatches")
-      }
       for (let i = 0; i < arr.length; i++) {
         const op = arr[i]
+        if (!isStrictPackedOp(op)) {
+          throw new Error("Invalid PackedOp batch in SyncRoom.fromPackedBatches")
+        }
         const logicalLen = packedOpLogicalLen(op)
         if (logicalLen >= room.maxNodes) {
           throw new Error(
             `PackedOp batch exceeds room document size limit (${room.maxNodes} nodes)`,
           )
         }
-        if (op.tag === "insertRun") {
-          if (op.parent.replica === 0 && op.parent.counter === 0 && op.side === "left") {
-            throw new Error("Invalid PackedOp batch: root cannot have a left child")
-          }
-          for (let k = 0; k < op.values.length; k++) {
-            if (!isSingleCodePoint(op.values[k])) {
-              throw new Error(
-                "Invalid PackedOp batch: insertRun requires valid Unicode scalar values",
-              )
-            }
-          }
-        }
+      }
+      if (!isValidPackedLog(arr)) {
+        throw new Error("Invalid PackedOp batch in SyncRoom.fromPackedBatches")
       }
       const unpacked = unpackLog(arr)
       for (let i = 0; i < unpacked.length; i++) allOps.push(unpacked[i])

@@ -3186,3 +3186,174 @@ test("R2 acceptance: v3 compressed wire payloads at 250k scale, logical cap enfo
     assert.deepEqual(doc.getPackedOpLog(), packLog(doc.getOpLog()))
   }
 })
+
+test("R2.1 review regressions: defensive cloning on getPackedOpLog/exportPackedDelta, strict fractional-ID rejection in SyncRoom, and real coalesced reconnect rejection at capacity", () => {
+  // 1. P1: Mutating getPackedOpLog() or exportPackedDelta() MUST NOT corrupt cached state
+  //    or cause permanent replica divergence ("abc" vs "aXc" with empty deltas both ways)!
+  {
+    const a = new FugueDoc(1)
+    a.insert(0, "abc")
+
+    // Mutate returned getPackedOpLog() array and inner insertRun values/id
+    const packed = a.getPackedOpLog()
+    assert.equal(packed.length, 1)
+    assert.equal(packed[0].tag, "insertRun")
+    if (packed[0].tag === "insertRun") {
+      packed[0].values[1] = "X"
+      packed[0].id.counter = 999
+    }
+    packed.push({ tag: "deleteRun", replica: 1, start: 1, len: 1, step: 1 })
+
+    // Mutate returned exportPackedDelta() (100%-unknown fast path!)
+    const emptyState = new FugueDoc(2).getSyncState()
+    const delta1 = a.exportPackedDelta(emptyState)
+    assert.equal(delta1.length, 1)
+    if (delta1[0].tag === "insertRun") {
+      assert.deepEqual(delta1[0].values, ["a", "b", "c"])
+      delta1[0].values[1] = "Y"
+    }
+    delta1.pop()
+
+    // Replica B syncing from A MUST still receive intact "abc" and converge bit-for-bit!
+    const b = new FugueDoc(2)
+    const deltaForB = a.exportPackedDelta(b.getSyncState())
+    b.applyPackedDelta(deltaForB)
+    assert.equal(a.toString(), "abc")
+    assert.equal(b.toString(), "abc")
+    assert.equal(FugueDoc.treesEqual(a, b), true)
+    assert.deepEqual(a.exportDelta(b.getSyncState()), [])
+    assert.deepEqual(b.exportDelta(a.getSyncState()), [])
+
+    // Mutating SyncRoom.getPackedOpLog() MUST NOT corrupt subsequent fresh welcomes!
+    const room = new SyncRoom({ roomId: "immutable-room-cache" })
+    const writer = new SyncClient({ roomId: "immutable-room-cache", replicaId: 10 })
+    connectClient(room, "w", writer)
+    deliverChunks(room, "w", writer, writer.insert(0, "abc").chunks)
+
+    const roomPacked = room.getPackedOpLog()
+    if (roomPacked[0].tag === "insertRun") {
+      roomPacked[0].values[1] = "Z"
+    }
+    roomPacked.length = 0
+
+    const reader = new SyncClient({ roomId: "immutable-room-cache", replicaId: 11 })
+    connectClient(room, "r", reader)
+    assert.equal(reader.getText(), "abc")
+    assert.equal(FugueDoc.treesEqual(reader.getDoc(), room.getDoc()), true)
+  }
+
+  // 2. P2: SyncRoom.fromPackedBatches, SyncRoom.fromOpBatches, and FugueDoc.applyPackedBatchChecked
+  //    strictly reject fractional / NaN / Infinity IDs so welcome messages always pass parseServerMessage!
+  {
+    const badPackedCases: PackedOp[] = [
+      {
+        tag: "insertRun",
+        id: { replica: 1.5, counter: 1 },
+        parent: { replica: 0, counter: 0 },
+        side: "right",
+        values: ["a"],
+      },
+      {
+        tag: "insertRun",
+        id: { replica: 1, counter: 1.5 },
+        parent: { replica: 0, counter: 0 },
+        side: "right",
+        values: ["a"],
+      },
+      {
+        tag: "insertRun",
+        id: { replica: 1, counter: 1 },
+        parent: { replica: 1.5, counter: 1 },
+        side: "right",
+        values: ["a"],
+      },
+      {
+        tag: "insertRun",
+        id: { replica: Number.NaN, counter: 1 },
+        parent: { replica: 0, counter: 0 },
+        side: "right",
+        values: ["a"],
+      },
+      {
+        tag: "deleteRun",
+        replica: 1.5,
+        start: 1,
+        len: 1,
+        step: 1,
+      },
+      {
+        tag: "deleteRun",
+        replica: 1,
+        start: 1.5,
+        len: 1,
+        step: 1,
+      },
+      {
+        tag: "deleteRun",
+        replica: 1,
+        start: 1,
+        len: 1.5,
+        step: 1,
+      },
+      {
+        tag: "deleteRun",
+        replica: 1,
+        start: 1,
+        len: 1,
+        step: 1.5,
+      },
+    ]
+
+    for (const bad of badPackedCases) {
+      assert.throws(() => SyncRoom.fromPackedBatches([[bad]], { roomId: "bad-frac" }))
+      const doc = new FugueDoc(1)
+      assert.equal(doc.applyPackedBatchChecked([bad]).ok, false)
+    }
+
+    const badOpCases: FugueOp[] = [
+      {
+        tag: "insert",
+        id: { replica: 1.5, counter: 1 },
+        parent: { replica: 0, counter: 0 },
+        side: "right",
+        value: "a",
+      },
+      {
+        tag: "insert",
+        id: { replica: 1, counter: 1.5 },
+        parent: { replica: 0, counter: 0 },
+        side: "right",
+        value: "a",
+      },
+      { tag: "delete", target: { replica: 1.5, counter: 1 } },
+      { tag: "delete", target: { replica: 1, counter: 1.5 } },
+    ]
+    for (const bad of badOpCases) {
+      assert.throws(() => SyncRoom.fromOpBatches([[bad]], { roomId: "bad-op-frac" }))
+    }
+  }
+
+  // 3. P2 runtime check: real coalesced multi-intent reconnect run ("A" + "BY" -> "ABY")
+  //    at maxNodes = 3 rejects atomically as a single frame (room stays "", recovery is "ABY")!
+  {
+    const room = new SyncRoom({ roomId: "coalesced-cap", maxNodes: 3 }) // ROOT + 2 chars
+    const client = new SyncClient({ roomId: "coalesced-cap", replicaId: 2 })
+    client.insert(0, "A")
+    client.insert(1, "BY")
+    assert.equal(client.getText(), "ABY")
+
+    const w = connectClient(room, "c1", client)
+    assert.equal(w.chunks.length, 1, "two consecutive offline edits coalesce into 1 wire chunk")
+    assert.equal(w.chunks[0].length, 1, "coalesced into 1 insertRun tuple")
+    assert.equal(w.chunks[0][0][6], "ABY")
+
+    const srv = room.handleOps("c1", w.chunks[0])
+    assert.equal(srv.ok, false)
+    assert.equal(room.getText(), "", "entire coalesced 3-char run must reject atomically at maxNodes=3")
+    if (!srv.ok && srv.rejected) {
+      const rb = client.onRejected(srv.rejected)
+      assert.equal(rb.rejectedText, "ABY")
+      assert.equal(client.getRejectedRecoveryText(), "ABY")
+    }
+  }
+})

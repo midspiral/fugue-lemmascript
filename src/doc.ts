@@ -62,6 +62,7 @@ import {
 import {
   encodePackedLog,
   fromWireSpanSyncState,
+  isStrictPackedOp,
   parsePackedLog,
   splitUnicodeScalarsStrict,
   toWireSpanSyncState,
@@ -88,6 +89,33 @@ function opKey(op: FugueOp): string {
   return op.tag === "insert"
     ? `I:${op.id.replica}:${op.id.counter}`
     : `D:${op.target.replica}:${op.target.counter}`
+}
+
+function clonePackedOp(op: PackedOp): PackedOp {
+  if (op.tag === "insertRun") {
+    return {
+      tag: "insertRun",
+      id: { replica: op.id.replica, counter: op.id.counter },
+      parent: { replica: op.parent.replica, counter: op.parent.counter },
+      side: op.side,
+      values: op.values.slice(),
+    }
+  }
+  return {
+    tag: "deleteRun",
+    replica: op.replica,
+    start: op.start,
+    len: op.len,
+    step: op.step,
+  }
+}
+
+function clonePackedLog(log: readonly PackedOp[]): PackedOp[] {
+  const out: PackedOp[] = new Array(log.length)
+  for (let i = 0; i < log.length; i++) {
+    out[i] = clonePackedOp(log[i])
+  }
+  return out
 }
 
 function isHighSurrogate(code: number): boolean {
@@ -977,13 +1005,21 @@ export class FugueDoc {
     return { ok: true, applied: newlyApplied }
   }
 
-  /** Return the document's causal op log compressed via Dafny-verified `packLog` (cached at default `maxRunLen`). */
+  private getCachedPackedOpLog(): readonly PackedOp[] {
+    if (!this.cachedPackedOpLog) {
+      this.cachedPackedOpLog = packLog(this.opHistory, DEFAULT_MAX_RUN_LEN)
+    }
+    return this.cachedPackedOpLog
+  }
+
+  /**
+   * Return a fresh copy of the document's causal op log compressed via Dafny-verified `packLog`
+   * (backed by an internal cache at default `maxRunLen`; mutating the returned array or runs
+   * cannot corrupt internal document state).
+   */
   getPackedOpLog(maxRunLen = DEFAULT_MAX_RUN_LEN): PackedOp[] {
     if (maxRunLen === DEFAULT_MAX_RUN_LEN) {
-      if (!this.cachedPackedOpLog) {
-        this.cachedPackedOpLog = packLog(this.opHistory, DEFAULT_MAX_RUN_LEN)
-      }
-      return this.cachedPackedOpLog
+      return clonePackedLog(this.getCachedPackedOpLog())
     }
     return packLog(this.opHistory, maxRunLen)
   }
@@ -1012,15 +1048,17 @@ export class FugueDoc {
   }
 
   /**
-   * Export only the operations missing from `remoteState` as compressed `PackedOp[]`
+   * Export only the operations missing from `remoteState` as a fresh compressed `PackedOp[]`
    * in exact causal order, backed directly by Dafny-verified `exportSpanDelta` (Theorem R2.3).
+   * Returns defensive copies so caller mutations cannot corrupt internal caches.
    */
   exportPackedDelta(remoteState: SyncState, maxRunLen = DEFAULT_MAX_RUN_LEN): PackedOp[] {
-    return exportSpanDelta(
-      this.getPackedOpLog(maxRunLen),
-      fromWireSpanSyncState(remoteState),
-      maxRunLen,
-    )
+    const source =
+      maxRunLen === DEFAULT_MAX_RUN_LEN
+        ? (this.getCachedPackedOpLog() as PackedOp[])
+        : packLog(this.opHistory, maxRunLen)
+    const raw = exportSpanDelta(source, fromWireSpanSyncState(remoteState), maxRunLen)
+    return maxRunLen === DEFAULT_MAX_RUN_LEN ? clonePackedLog(raw) : raw
   }
 
   /**
@@ -1028,7 +1066,13 @@ export class FugueDoc {
    * Backed by Dafny-verified `exportSpanDelta` + `unpackLog`.
    */
   exportDelta(remoteState: SyncState): FugueOp[] {
-    return unpackLog(this.exportPackedDelta(remoteState))
+    return unpackLog(
+      exportSpanDelta(
+        this.getCachedPackedOpLog() as PackedOp[],
+        fromWireSpanSyncState(remoteState),
+        DEFAULT_MAX_RUN_LEN,
+      ),
+    )
   }
 
   /** Apply an exported delta from another peer. */
@@ -1043,6 +1087,10 @@ export class FugueDoc {
 
   /** Atomically validate and apply a compressed `PackedOp[]` batch. */
   applyPackedBatchChecked(batch: PackedOp[]): { ok: boolean; applied: FugueOp[] } {
+    if (!Array.isArray(batch)) return { ok: false, applied: [] }
+    for (let i = 0; i < batch.length; i++) {
+      if (!isStrictPackedOp(batch[i])) return { ok: false, applied: [] }
+    }
     return this.applyBatchChecked(unpackLog(batch))
   }
 
@@ -1307,7 +1355,7 @@ export class FugueDoc {
       version: 2,
       replicaId: this.replicaId,
       counter: this.counter,
-      ops: encodePackedLog(packLog(this.opHistory, DEFAULT_MAX_RUN_LEN)),
+      ops: encodePackedLog(this.getCachedPackedOpLog()),
       ...(this.pending.length > 0
         ? { pending: encodePackedLog(packLog(this.pending, DEFAULT_MAX_RUN_LEN)) }
         : {}),

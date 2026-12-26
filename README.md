@@ -5,7 +5,7 @@
 
 A local-first collaborative text CRDT in TypeScript with no runtime dependencies. It implements [standard Fugue](FUGUE.md) and stores text as a compressed tree of spans. See [DESIGN_RLE.md](DESIGN_RLE.md) for the representation and benchmarks.
 
-**[Try the live demo](https://midspiral.github.io/fugue-lemmascript/)** · [Tutorial](TUTORIAL.md) · [What is proved?](VERIFICATION.md) · [Retrospective](RETROSPECTIVE.md)
+**[Try the live demo](https://midspiral.github.io/fugue-lemmascript/)** · [Tutorial](TUTORIAL.md) · [What is proved?](VERIFICATION.md) · [Retrospective](RETROSPECTIVE.md) · [Lessons](LESSONS.md)
 
 ## What is proved?
 
@@ -235,6 +235,7 @@ scripts/bench-r4.ts   Reproducible R4 span-backed runtime, 250k sync & `editing-
 test/mbt.mjs          `quint-connect` MBT replaying 60 traces (1,740 steps) against real `FugueDoc`s
 test/sync_mbt.mjs     Intent-level `quint-connect` MBT replaying 400 traces (10,000 steps) against real `v3` `SyncClient` + `SyncRoom`
 test/fugue.test.ts    Non-interleaving, 3-replica chaos fuzzer, anchors, undo/redo (600-run fuzz), DVV, batch fast-path differential check, validators
+test/fugue_log.test.ts R1/R2 packed-log, interval-DVV, causal-delta & compact-codec unit, boundary, and differential tests
 test/fugue_rle.test.ts R3/R4 span-tree, `IdSpan` algebra, `FugueDoc` vs. `src/fugue.ts` differential fuzzers, 10k-backspace & 250k paste/undo/redo tests
 test/sync.test.ts     `SyncClient` / `SyncRoom` scenarios + 200-run (8,000-step) adversarial stateful fuzzer (pre-welcome, reload with half-open socket, live cloned tab, silent drop, sync `handleHello` during `persistBatch`, room restart, required `roomId`, `roomEpoch` + `resetForRoom`, multi-chunk rejection recovery, post-rejection resync, unknown-session close, save failure, RBAC + `getOwnerId`, chunked paste, 400-run reconnect undo fuzz)
 examples/editor/      Standalone React + Vite example app consuming `"fugue-lemmascript": "file:../.."` (Offline/Partition Studio + Multi-Tab `BroadcastChannel` editor)
@@ -244,6 +245,7 @@ DESIGN_RLE.md         Phase 2 (`v0.3`) verified RLE compression & span refinemen
 FUGUE.md              Provenance, arXiv citation, and exact fidelity comparison against the Fugue paper & FugueMax
 TUTORIAL.md           Zero-background hands-on walkthrough of Fugue + LemmaScript/Quint
 RETROSPECTIVE.md      Honest verification scorecard, Dafny proof friction, and the DVV gap bug catch
+LESSONS.md            Boundary information-loss lessons from building Fugue, CoCount, and Chorus
 ```
 
 ## Commands
@@ -257,7 +259,7 @@ npm run build:example  # Typecheck + single-file build of examples/editor
 npm run verify:core    # Regenerate .dfy.gen & verify all Dafny VCs (src/fugue.ts 15,292 + src/fugue_log.ts 149 + src/fugue_rle.ts 872; CI pins Z3 4.16.0)
 npm run quint:check    # Quint typecheck + 5 scenarios + 1,000-trace sync simulation
 npm run quint:verify   # Exhaustive TLC model checking of specs/sync_protocol.qnt (9,977,254 states)
-npm run test:mutate    # Individual per-invariant mutation suite proving TLC catches 12/12 bugs across 10/10 invariants
+npm run test:mutate    # Check 12 changes to the protocol model against 10 individual invariants
 npm test               # Core CRDT + fugue_log + fugue_rle + SyncClient/SyncRoom unit, differential, chaos, undo & stateful fuzz suites
 npm run test:mbt       # Replay 60 Quint traces (1,740 steps) against 2 real FugueDocs
 npm run test:sync-mbt  # Intent-level 400-trace (10,000-step) v3 wire MBT driving real SyncClient <-> SyncRoom

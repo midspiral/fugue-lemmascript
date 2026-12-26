@@ -266,7 +266,8 @@ npm run test:sync-mbt  # Intent-level 400-trace (10,000-step) v3 wire MBT drivin
 npm run bench:r1       # Run reproducible R1 snapshot compression benchmarks
 npm run bench:r2       # Run reproducible R2 wire payload benchmarks
 npm run bench:r4       # Run reproducible R4 span-backed runtime, 250k sync & optional --traces-dir benchmarks
-npm run verify:all     # Everything end-to-end (build, Dafny, Quint, TLC, mutation, tests, MBT, examples)
+npm run check:docs     # Verify local doc links, Markdown heading anchors, and line-anchored source symbols
+npm run verify:all     # Everything end-to-end (build, doc links, Dafny, Quint, TLC, mutation, tests, MBT, examples)
 ```
 
 ## Scope & Limitations

@@ -71,62 +71,59 @@ Follow the [CI setup][ci] for the toolchain, then run the commands below from th
 | `npm test` | Unit, differential, randomized and regression tests |
 | `npm run test:mutate` | Check [12 changes to the protocol model][mutants] against their target invariants |
 
-Source links point to [revision `6370db4`][revision].
-
-[export]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L3853
-[selection]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/test/fugue.test.ts#L1024
-[core]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/src/fugue.ts
-[causal]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L466
-[ready]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/src/fugue.ts#L323
-[compatible]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L199
-[sec]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L542
-[commute]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L437
-[repeat]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L157
-[exchange]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L4578
-[membership]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L3745
-[order]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L4391
-[contents]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L4481
-[siblings]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L1231
-[forward]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L1550
-[backward]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L3614
-[place]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L3428
-[delete]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L1769
-[anchor]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L1401
-[bounds]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/src/fugue.dfy#L792
-[undoins]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L3884
-[undodel]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L3929
-[undotwo]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L4139
-[batch]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_laws.dfy#L3682
-[pack]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_log_laws.dfy#L331
-[compactlog]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_log_laws.dfy#L350
-[interval]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_log_laws.dfy#L844
-[filter]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_log_laws.dfy#L868
-[split]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_rle_laws.dfy#L1379
-[compact]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_rle_laws.dfy#L1406
-[spanbatch]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_rle_laws.dfy#L3019
-[traversal]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_rle_laws.dfy#L4729
-[render]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_rle_laws.dfy#L4740
-[plan]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_rle_laws.dfy#L4749
-[spananchor]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_rle_laws.dfy#L4764
-[mirror]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/proofs/fugue_rle_laws.dfy#L1713
-[transfer]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/DESIGN_RLE.md#L349
-[logtest]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/test/fugue_log.test.ts#L486
-[treetest]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/test/fugue_rle.test.ts#L573
-[layout]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/src/doc.ts#L1177
-[runtimeexport]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/src/doc.ts#L3418
-[summary]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/src/doc.ts#L3402
-[stage]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/src/doc.ts#L2745
-[summarytest]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/test/fugue_rle.test.ts#L1024
-[edittest]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/test/fugue_rle.test.ts#L1112
-[stagetest]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/test/sync.test.ts#L3469
-[invariants]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/specs/sync_protocol.qnt#L824
-[protocol]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/specs/sync_protocol.qnt#L30
-[document]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/specs/sync.qnt#L30
-[wire]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/test/sync_mbt.mjs#L10
-[capacity]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/test/sync.test.ts#L3336
-[async]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/src/sync.ts#L2410
-[sync]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/src/sync.ts#L2381
-[ci]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/.github/workflows/verify.yml
-[replay]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/test/mbt.mjs#L69
-[mutants]: https://github.com/midspiral/fugue-lemmascript/blob/6370db430b8030bb88c468b7bf862e06e949ae8e/scripts/mutate-protocol.mjs#L32
-[revision]: https://github.com/midspiral/fugue-lemmascript/commit/6370db430b8030bb88c468b7bf862e06e949ae8e
+[export]: proofs/fugue_laws.dfy#L3853 "method {:isolate_assertions} ExportDeltaSoundAndComplete("
+[selection]: test/fugue.test.ts#L1024 "Alice deletes first 'a'"
+[core]: src/fugue.ts
+[causal]: proofs/fugue_laws.dfy#L466 "ghost predicate CausalTrace("
+[ready]: src/fugue.ts#L323 "export function canApplyOp("
+[compatible]: proofs/fugue_laws.dfy#L199 "ghost predicate OpsCompatible("
+[sec]: proofs/fugue_laws.dfy#L542 "StrongEventualConsistency(nodes: seq<FugueNode>"
+[commute]: proofs/fugue_laws.dfy#L437 "lemma ApplyOpCommutative("
+[repeat]: proofs/fugue_laws.dfy#L157 "lemma ApplyOpIdempotent("
+[exchange]: proofs/fugue_laws.dfy#L4578 "ExportDeltaConverges("
+[membership]: proofs/fugue_laws.dfy#L3745 "method {:isolate_assertions} DvvExactMembership("
+[order]: proofs/fugue_laws.dfy#L4391 "ReplicasAgreeOnListOrder("
+[contents]: proofs/fugue_laws.dfy#L4481 "TraceContents(nodes: seq<FugueNode>"
+[siblings]: proofs/fugue_laws.dfy#L1231 "lemma FugueNonInterleaving("
+[forward]: proofs/fugue_laws.dfy#L1550 "lemma PlanInsertAfterFreshNode("
+[backward]: proofs/fugue_laws.dfy#L3614 "PlanInsertBeforeFreshNode("
+[place]: proofs/fugue_laws.dfy#L3428 "lemma {:isolate_assertions} PlanInsertExactPlacement("
+[delete]: proofs/fugue_laws.dfy#L1769 "RenderAfterDelete(nodes: seq<FugueNode>"
+[anchor]: proofs/fugue_laws.dfy#L1401 "lemma CreateResolveAnchorRoundTrip("
+[bounds]: src/fugue.dfy#L792 "function resolveAnchor("
+[undoins]: proofs/fugue_laws.dfy#L3884 "UndoSingleInsertRestoresText("
+[undodel]: proofs/fugue_laws.dfy#L3929 "lemma {:isolate_assertions} UndoSingleDeleteRestoresText("
+[undotwo]: proofs/fugue_laws.dfy#L4139 "UndoTwoConsecutiveDeletesRestoresExactOrder("
+[batch]: proofs/fugue_laws.dfy#L3682 "method {:isolate_assertions} ApplyOpBatchCheckedExact("
+[pack]: proofs/fugue_log_laws.dfy#L331 "method UnpackPackRoundTrip("
+[compactlog]: proofs/fugue_log_laws.dfy#L350 "method CompactPackedLogPreservesUnpack("
+[interval]: proofs/fugue_log_laws.dfy#L844 "method SpanDvvExactTreeMembership("
+[filter]: proofs/fugue_log_laws.dfy#L868 "method ExportSpanDeltaExact("
+[split]: proofs/fugue_rle_laws.dfy#L1379 "method SplitPreservesSemantics("
+[compact]: proofs/fugue_rle_laws.dfy#L1406 "method CompactSpansPreservesSemantics("
+[spanbatch]: proofs/fugue_rle_laws.dfy#L3019 "method ApplySpanBatchCheckedRefinesCore("
+[traversal]: proofs/fugue_rle_laws.dfy#L4729 "method TraverseSpansRefinesCore("
+[render]: proofs/fugue_rle_laws.dfy#L4740 "method RenderSpanTextRefinesCore("
+[plan]: proofs/fugue_rle_laws.dfy#L4749 "method PlanInsertSpanRefinesCore("
+[spananchor]: proofs/fugue_rle_laws.dfy#L4764 "method CreateSpanAnchorRefinesCore("
+[mirror]: proofs/fugue_rle_laws.dfy#L1713 "ghost function RefCanApplyBatchFrom("
+[transfer]: DESIGN_RLE.md#6-exact-theorem-transfer-matrix
+[logtest]: test/fugue_log.test.ts#L486 "R2 fugue_log: 500-seed differential fuzzing"
+[treetest]: test/fugue_rle.test.ts#L573 "R3 fugue_rle: 500-seed multi-replica differential fuzzer"
+[layout]: src/doc.ts#L1177 "private ensureLayout(): SpanLayout"
+[runtimeexport]: src/doc.ts#L3418 "exportPackedDelta(remoteState: SyncState"
+[summary]: src/doc.ts#L3402 "getSyncState(): SyncState"
+[stage]: src/doc.ts#L2745 "private preparePackedBatch("
+[summarytest]: test/fugue_rle.test.ts#L1024 "R4 FugueDoc: computeSpanSyncStateFromSpans"
+[edittest]: test/fugue_rle.test.ts#L1112 "R4 FugueDoc: differential fuzzing of span-backed FugueDoc"
+[stagetest]: test/sync.test.ts#L3469 "A staged batch cannot overwrite a local edit or expose the live tree"
+[invariants]: specs/sync_protocol.qnt#L824 "val ProtocolSafetyInv: bool"
+[protocol]: specs/sync_protocol.qnt#L30 "pure val CLIENTS: Set[str]"
+[document]: specs/sync.qnt#L30 "pure val PEERS: Set[PeerId]"
+[wire]: test/sync_mbt.mjs#L10 "models per-intent persistence"
+[capacity]: test/sync.test.ts#L3336 "real coalesced multi-intent reconnect run"
+[async]: src/sync.ts#L2410 "handleOpsAsync("
+[sync]: src/sync.ts#L2381 "handleOps(sessionId: string, rawOps: unknown)"
+[ci]: .github/workflows/verify.yml
+[replay]: test/mbt.mjs#L69 "function extractSpecState(s)"
+[mutants]: scripts/mutate-protocol.mjs#L32 "const MUTANTS = ["

@@ -45,7 +45,8 @@
     "test:mbt": "node test/mbt.mjs",
     "test:sync-mbt": "node test/sync_mbt.mjs",
     "test:mutate": "node scripts/mutate-protocol.mjs",
-    "verify:all": "npm run build && npm run verify:core && npm run quint:check && npm run quint:verify && npm run test:mutate && npm test && npm run test:mbt && npm run test:sync-mbt && npm run example:node && npm run build:example"
+    "check:docs": "node .github/scripts/check-doc-links.mjs",
+    "verify:all": "npm run build && npm run check:docs && npm run verify:core && npm run quint:check && npm run quint:verify && npm run test:mutate && npm test && npm run test:mbt && npm run test:sync-mbt && npm run example:node && npm run build:example"
   },
   "devDependencies": {
     "@informalsystems/quint": "latest",

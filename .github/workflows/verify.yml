@@ -11,10 +11,101 @@ permissions:
   contents: read
 
 jobs:
-  dafny:
-    name: Dafny Proofs (16,313 VCs, Z3 4.16.0)
+  tests-and-mbt:
+    name: Build, Tests, Quint & MBT (~90s)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install library and example dependencies
+        run: |
+          npm ci
+          npm --prefix examples/editor ci
+
+      - uses: actions/checkout@v6
+        with:
+          repository: midspiral/lemmascript-quint
+          ref: main
+          path: .tooling/lemmascript-quint
+
+      - name: Build lemmascript-quint
+        working-directory: .tooling/lemmascript-quint
+        run: npm ci && npm run build
+
+      - name: Run build, Quint sim, tests, MBT & examples
+        env:
+          LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/.tooling/lemmascript-quint
+        run: |
+          npm run build
+          npm run quint:check
+          npm test
+          npm run test:mbt
+          npm run test:sync-mbt
+          npm run example:node
+          npm run build:example
+
+      - name: Smoke-test plain Node ESM dist export
+        run: |
+          node --input-type=module -e 'import { FugueDoc, SyncClient, SyncRoom, applyTextDiff } from "./dist/index.js"; const d = new FugueDoc(1); applyTextDiff(d, "ok"); if (d.toString() !== "ok") process.exit(1); const r = new SyncRoom({ roomId: "ci" }); const c = new SyncClient({ roomId: "ci" }); r.connect("s"); const h = r.handleHello("s", c.createHelloMessage()); if (!h.ok || c.onWelcome(h.welcome).mismatch) process.exit(1);'
+
+  tlc:
+    name: Exhaustive TLC (9.98M states)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Setup Java (for exhaustive TLC model checking)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install library dependencies
+        run: npm ci
+
+      - uses: actions/checkout@v6
+        with:
+          repository: midspiral/lemmascript-quint
+          ref: main
+          path: .tooling/lemmascript-quint
+
+      - name: Build lemmascript-quint
+        working-directory: .tooling/lemmascript-quint
+        run: npm ci && npm run build
+
+      - name: Run exhaustive TLC verification
+        env:
+          LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/.tooling/lemmascript-quint
+        run: npm run quint:verify
+
+  dafny:
+    name: Dafny Proofs (${{ matrix.label }}, Z3 4.16.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: core 15,292 VCs
+            targets: src/fugue.ts
+            check_files: src/fugue.dfy proofs/fugue_laws.dfy
+          - label: RLE 1,021 VCs
+            targets: src/fugue_log.ts src/fugue_rle.ts
+            check_files: src/fugue_log.dfy proofs/fugue_log_laws.dfy src/fugue_rle.dfy proofs/fugue_rle_laws.dfy
     steps:
       - uses: actions/checkout@v6
 
@@ -56,63 +147,11 @@ jobs:
         working-directory: .tooling/LemmaScript
         run: npm ci && npm run build
 
-      - name: Verify all 16,313 Dafny VCs
+      - name: Verify Dafny VCs (${{ matrix.label }})
         env:
           LEMMASCRIPT_ROOT: ${{ github.workspace }}/.tooling/LemmaScript
           DAFNY_SOLVER_PATH: ${{ github.workspace }}/.tooling/z3/z3-4.16.0-x64-glibc-2.39/bin/z3
-        run: npm run verify:core
+        run: node scripts/verify.mjs dafny ${{ matrix.targets }}
 
       - name: Ensure committed proof files are clean
-        run: git diff --exit-code -- src/fugue.dfy proofs/fugue_laws.dfy src/fugue_log.dfy proofs/fugue_log_laws.dfy src/fugue_rle.dfy proofs/fugue_rle_laws.dfy
-
-  protocol-and-tests:
-    name: TLC, Mutants, MBT, Tests & Examples
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: npm
-
-      - name: Setup Java (for exhaustive TLC model checking)
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '21'
-
-      - name: Install library and example dependencies
-        run: |
-          npm ci
-          npm --prefix examples/editor ci
-
-      - uses: actions/checkout@v6
-        with:
-          repository: midspiral/lemmascript-quint
-          ref: main
-          path: .tooling/lemmascript-quint
-
-      - name: Build lemmascript-quint
-        working-directory: .tooling/lemmascript-quint
-        run: npm ci && npm run build
-
-      - name: Run build, Quint, TLC, mutation suite, tests, MBT & examples
-        env:
-          LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/.tooling/lemmascript-quint
-        run: |
-          npm run build
-          npm run quint:check
-          npm run quint:verify
-          npm run test:mutate
-          npm test
-          npm run test:mbt
-          npm run test:sync-mbt
-          npm run example:node
-          npm run build:example
-
-      - name: Smoke-test plain Node ESM dist export
-        run: |
-          node --input-type=module -e 'import { FugueDoc, SyncClient, SyncRoom, applyTextDiff } from "./dist/index.js"; const d = new FugueDoc(1); applyTextDiff(d, "ok"); if (d.toString() !== "ok") process.exit(1); const r = new SyncRoom({ roomId: "ci" }); const c = new SyncClient({ roomId: "ci" }); r.connect("s"); const h = r.handleHello("s", c.createHelloMessage()); if (!h.ok || c.onWelcome(h.welcome).mismatch) process.exit(1);'
+        run: git diff --exit-code -- ${{ matrix.check_files }}

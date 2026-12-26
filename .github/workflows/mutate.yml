@@ -1,0 +1,57 @@
+name: Protocol Mutants
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - specs/sync_protocol.qnt
+      - scripts/mutate-protocol.mjs
+      - .github/workflows/mutate.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - specs/sync_protocol.qnt
+      - scripts/mutate-protocol.mjs
+      - .github/workflows/mutate.yml
+
+permissions:
+  contents: read
+
+jobs:
+  mutate:
+    name: Individual Per-Invariant TLC Mutants (12/12)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Setup Java (for TLC mutation checks)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install library dependencies
+        run: npm ci
+
+      - uses: actions/checkout@v6
+        with:
+          repository: midspiral/lemmascript-quint
+          ref: main
+          path: .tooling/lemmascript-quint
+
+      - name: Build lemmascript-quint
+        working-directory: .tooling/lemmascript-quint
+        run: npm ci && npm run build
+
+      - name: Run 12 individual per-invariant TLC mutants
+        env:
+          LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/.tooling/lemmascript-quint
+        run: npm run test:mutate

@@ -3357,3 +3357,76 @@ test("R2.1 review regressions: defensive cloning on getPackedOpLog/exportPackedD
     }
   }
 })
+
+test("R4 SyncClient & SyncRoom: span-native 250k lifecycle, save/load, transactional handleOpsAsync failure, and span-native recovery", async () => {
+  const N = 250_000
+  const room = new SyncRoom({
+    roomId: "r4-250k",
+    maxNodes: 300_000,
+    maxOpsPerMessage: 300_000,
+  })
+  const c1 = new SyncClient({ roomId: "r4-250k", replicaId: 1001 })
+  connectClient(room, "s1", c1)
+
+  // 1. Insert 250k chars, send via handleOpsAsync (test rollback on persist failure first!)
+  const ins = c1.insert(0, "a".repeat(N), N)
+  assert.equal(c1.getDoc().spanCount, 2)
+  assert.equal(c1.getUnackedLogicalCount(), N)
+  assert.equal(c1.getUnsyncedPackedOps().length, 25)
+
+  const failRes = await room.handleOpsAsync("s1", ins.chunks[0], async () => {
+    throw new Error("simulated SQLite write error")
+  })
+  assert.equal(failRes.ok, false)
+  assert.equal(room.getNodeCount(), 1, "failed persistBatch must leave SyncRoom span tree untouched")
+
+  // 2. Retry persist -> succeeds, commits staged spans in O(1), acks in O(log S)
+  let persistedCount = 0
+  const okRes = await room.handleOpsAsync("s1", ins.chunks[0], async (ops) => {
+    persistedCount += ops.length
+  })
+  assert.equal(okRes.ok, true)
+  assert.equal(persistedCount, 25)
+  assert.equal(room.getNodeCount(), N + 1)
+  assert.ok(room.getDoc().spanCount <= 30, `expected <= 30 spans on room, got ${room.getDoc().spanCount}`)
+  if (okRes.ok) {
+    const ackRes = c1.onAck(okRes.ack)
+    assert.equal(ackRes.needsResync, false)
+  }
+  assert.equal(c1.getUnackedLogicalCount(), 0)
+
+  // 3. Delete all 250k chars -> single whole-span delete, persist, ack, save/load round-trip
+  const del = c1.delete(0, N, N)
+  const delRes = await room.handleOpsAsync("s1", del.chunks[0], async () => {})
+  assert.equal(delRes.ok, true)
+  if (delRes.ok) {
+    assert.equal(c1.onAck(delRes.ack).needsResync, false)
+  }
+  assert.equal(room.getText(), "")
+  assert.ok(room.getDoc().spanCount <= 30)
+
+  // 4. Snapshot save/load stays compact and fast at 250k paste + delete
+  const saved = c1.save()
+  assert.ok(Buffer.byteLength(saved, "utf8") < 300 * 1024, "250k paste+delete snapshot < 300 KiB")
+  const reloaded = SyncClient.load(saved, { replicaId: 1002 })
+  assert.equal(reloaded.getText(), "")
+  assert.equal(reloaded.getNodeCount(), N + 1)
+  assert.equal(FugueDoc.treesEqual(reloaded.getDoc(), room.getDoc()), true)
+
+  // 5. Offline unacked draft rejected on capacity -> span-native visible recovery text
+  const smallRoom = new SyncRoom({ roomId: "r4-cap", maxNodes: 5 })
+  const c2 = new SyncClient({ roomId: "r4-cap", replicaId: 2001 })
+  connectClient(smallRoom, "s2", c2)
+  deliverChunks(smallRoom, "s2", c2, c2.insert(0, "ab").chunks)
+  c2.onDisconnect()
+  c2.insert(1, "XYZ") // local text "aXYZb"
+  c2.delete(2, 1) // delete 'Y' -> local text "aXZb", visible unacked text should be "XZ"!
+  const w = connectClient(smallRoom, "s2", c2)
+  const rej = smallRoom.handleOps("s2", w.chunks[0])
+  assert.equal(rej.ok, false)
+  if (!rej.ok && rej.rejected) {
+    const rb = c2.onRejected(rej.rejected)
+    assert.equal(rb.rejectedText, "XZ", "span-native recovery must exclude locally deleted unacked chars")
+    assert.equal(rb.restoredText, "ab")
+  }
+})

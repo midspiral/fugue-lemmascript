@@ -21,8 +21,18 @@ import {
   type FugueId,
   type FugueNode,
 } from "../src/fugue.js"
-import { FugueDoc } from "../src/doc.js"
-import { packLog, unpackLog, unpackOp, type PackedOp } from "../src/fugue_log.js"
+import {
+  computeSpanSyncStateFromSpans,
+  countIdSpans,
+  FugueDoc,
+  intersectIdSpans,
+  intersectOneIdSpan,
+  mergeUnsortedIdSpans,
+  subtractIdSpans,
+  subtractOneIdSpan,
+  unionIdSpans,
+} from "../src/doc.js"
+import { computeSpanSyncState, packLog, unpackLog, unpackOp, type IdSpan, type PackedOp } from "../src/fugue_log.js"
 import {
   applySpanBatchChecked,
   applySpanDeleteChecked,
@@ -1009,4 +1019,215 @@ test("R3.1 review regressions: defensive cloning, fractional coordinate rejectio
   assert.equal(wideIdx.rights[0][0], 1)
   assert.equal(wideIdx.rights[0][W - 1], W)
   assert.ok(wideMs < 500, `buildSpanChildIndex on 20k wide siblings took ${wideMs.toFixed(1)}ms`)
+})
+
+test("R4 FugueDoc: computeSpanSyncStateFromSpans & IdSpan algebra match reference oracles across 300 seeds", () => {
+  // 1. computeSpanSyncStateFromSpans === computeSpanSyncState(expandSpans(spans))
+  for (let seed = 1; seed <= 300; seed++) {
+    const rng = mulberry32(seed * 9973 + 5)
+    const doc = new FugueDoc(1)
+    const peer = new FugueDoc(2)
+    for (let step = 0; step < 12; step++) {
+      const target = rng() < 0.5 ? doc : peer
+      if (rng() < 0.7 || target.length === 0) {
+        const pos = Math.floor(rng() * (target.length + 1))
+        const len = 1 + Math.floor(rng() * 4)
+        target.insert(pos, "x".repeat(len))
+      } else {
+        const pos = Math.floor(rng() * target.length)
+        const cnt = 1 + Math.floor(rng() * Math.min(3, target.length - pos))
+        target.delete(pos, cnt)
+      }
+      if (rng() < 0.35) {
+        const d1 = doc.exportPackedDelta(peer.getSyncState())
+        const d2 = peer.exportPackedDelta(doc.getSyncState())
+        peer.applyPackedDelta(d1)
+        doc.applyPackedDelta(d2)
+      }
+    }
+    for (const d of [doc, peer]) {
+      const spans = d.getSpanTree()
+      assert.equal(isSpanTreeValid(spans), true)
+      assert.deepEqual(
+        computeSpanSyncStateFromSpans(spans),
+        computeSpanSyncState(expandSpans(spans)),
+      )
+    }
+  }
+
+  // 2. IdSpan set algebra differential check vs naive Set<string> across 200 seeds
+  const toSet = (spans: readonly IdSpan[]): Set<string> => {
+    const out = new Set<string>()
+    for (const sp of spans) {
+      for (let k = 0; k < sp.len; k++) out.add(`${sp.replica}:${sp.start + k}`)
+    }
+    return out
+  }
+  const setsEqual = (a: Set<string>, b: Set<string>): boolean => {
+    if (a.size !== b.size) return false
+    for (const x of a) if (!b.has(x)) return false
+    return true
+  }
+  for (let seed = 1; seed <= 200; seed++) {
+    const rng = mulberry32(seed * 4099 + 11)
+    const makeRandomSpans = (): IdSpan[] => {
+      const raw: IdSpan[] = []
+      const count = Math.floor(rng() * 12)
+      for (let i = 0; i < count; i++) {
+        raw.push({
+          replica: 1 + Math.floor(rng() * 3),
+          start: 1 + Math.floor(rng() * 25),
+          len: 1 + Math.floor(rng() * 6),
+        })
+      }
+      return mergeUnsortedIdSpans(raw)
+    }
+    const a = makeRandomSpans()
+    const b = makeRandomSpans()
+    const sa = toSet(a)
+    const sb = toSet(b)
+
+    const u = unionIdSpans(a, b)
+    const expectedUnion = new Set([...sa, ...sb])
+    assert.equal(setsEqual(toSet(u), expectedUnion), true)
+    assert.equal(countIdSpans(u), expectedUnion.size)
+
+    const sub = subtractIdSpans(a, b)
+    const expectedSub = new Set([...sa].filter((x) => !sb.has(x)))
+    assert.equal(setsEqual(toSet(sub), expectedSub), true)
+    assert.equal(countIdSpans(sub), expectedSub.size)
+
+    const inter = intersectIdSpans(a, b)
+    const expectedInter = new Set([...sa].filter((x) => sb.has(x)))
+    assert.equal(setsEqual(toSet(inter), expectedInter), true)
+    assert.equal(countIdSpans(inter), expectedInter.size)
+
+    for (const sp of a) {
+      assert.deepEqual(intersectOneIdSpan(sp, b), intersectIdSpans([sp], b))
+      assert.deepEqual(subtractOneIdSpan(sp, b), subtractIdSpans([sp], b))
+    }
+  }
+})
+
+test("R4 FugueDoc: differential fuzzing of span-backed FugueDoc (fast paths, compact undo/redo, treesEqual) vs untouched src/fugue.ts", () => {
+  const ALPHABET = ["a", "b", "c", "😀", "z"]
+  for (let seed = 1; seed <= 200; seed++) {
+    const rng = mulberry32(seed * 6151 + 29)
+    const a = new FugueDoc(1)
+    const b = new FugueDoc(2)
+
+    for (let step = 0; step < 30; step++) {
+      const d = rng() < 0.6 ? a : b
+      const act = rng()
+      if (act < 0.30) {
+        // Sequential append (exercises Fast Path 1!)
+        const ch = ALPHABET[Math.floor(rng() * ALPHABET.length)]
+        d.insert(d.length, ch)
+      } else if (act < 0.45 && d.length > 0) {
+        // Repeated Backspace at end (exercises Fast Path 2!)
+        d.delete(d.length - 1, 1)
+      } else if (act < 0.55 && d.length > 0) {
+        // Forward Delete at 0 (exercises Fast Path 2b / Fast Path 3!)
+        d.delete(0, 1)
+      } else if (act < 0.72) {
+        // Arbitrary interior insert / replace
+        const pos = Math.floor(rng() * (d.length + 1))
+        const del = d.length > pos && rng() < 0.4 ? 1 + Math.floor(rng() * Math.min(3, d.length - pos)) : 0
+        const len = 1 + Math.floor(rng() * 4)
+        let str = ""
+        for (let k = 0; k < len; k++) str += ALPHABET[Math.floor(rng() * ALPHABET.length)]
+        if (del > 0) d.replace(pos, del, str)
+        else d.insert(pos, str)
+      } else if (act < 0.82 && d.canUndo()) {
+        d.undo()
+      } else if (act < 0.88 && d.canRedo()) {
+        d.redo()
+      } else {
+        // Sync deltas both ways
+        const da = a.exportPackedDelta(b.getSyncState())
+        const db = b.exportPackedDelta(a.getSyncState())
+        b.applyPackedDelta(da)
+        a.applyPackedDelta(db)
+      }
+
+      // Span tree validity must hold after EVERY SINGLE step!
+      assert.equal(isSpanTreeValid(d.getSpanTree()), true, `seed ${seed} step ${step}: invalid spans`)
+    }
+
+    // Final convergence + exact refinement vs untouched src/fugue.ts
+    b.applyPackedDelta(a.exportPackedDelta(b.getSyncState()))
+    a.applyPackedDelta(b.exportPackedDelta(a.getSyncState()))
+    assert.equal(a.toString(), b.toString(), `seed ${seed}: text diverged`)
+    assert.equal(FugueDoc.treesEqual(a, b), true, `seed ${seed}: treesEqual failed`)
+
+    const coreA = applyOpBatchChecked(makeInitialTree(), a.getOpLog())
+    assert.equal(coreA.ok, true)
+    assert.deepEqual(expandSpans(a.getSpanTree()), coreA.nodes, `seed ${seed}: expandSpans != core`)
+    assert.equal(a.toString(), renderText(coreA.nodes), `seed ${seed}: renderText mismatch`)
+  }
+
+  // Explicitly verify FugueDoc.treesEqual across DIFFERENT span boundaries!
+  const doc1 = new FugueDoc(1)
+  doc1.insert(0, "abcdefghij") // 1 span of len 10
+  assert.equal(doc1.spanCount, 2)
+
+  const doc2 = new FugueDoc(2)
+  // Apply ops 1..10 interleaved with a split-inducing peer insert then check another pair:
+  // Apply doc1's ops in chunks with maxCoalesce = 1 via save/load or single-char apply
+  const ops = doc1.getOpLog()
+  const doc3 = new FugueDoc(3)
+  // Apply [0,1,2,3,4], then [5,6,7,8,9] after splitting by a peer op on neither — instead apply
+  // odd/even out-of-order so spans differ before compact()
+  for (let i = ops.length - 1; i >= 0; i--) {
+    doc3.applyRemoteOps([ops[i]])
+  }
+  assert.equal(FugueDoc.treesEqual(doc1, doc3), true)
+  doc3.compact()
+  assert.equal(FugueDoc.treesEqual(doc1, doc3), true)
+})
+
+test("R4 FugueDoc: 10,000 individual backspaces stay bounded and fast, and 250k paste/delete/undo/redo stays compressed", () => {
+  // 1. Reviewer's 10,000 individual backspaces benchmark
+  const bs = new FugueDoc(1)
+  bs.insert(0, "a".repeat(10_000))
+  assert.equal(bs.spanCount, 2)
+  const t0 = performance.now()
+  for (let i = 10_000; i > 0; i--) {
+    bs.delete(i - 1, 1)
+  }
+  const bsMs = performance.now() - t0
+  assert.equal(bs.toString(), "")
+  assert.equal(bs.nodeCount, 10_001)
+  assert.ok(bs.spanCount <= 50, `expected bounded tombstone spans <= 50, got ${bs.spanCount}`)
+  assert.ok(bs.getPackedOpLogLength() <= 4, `expected compressed descending deleteRun, got ${bs.getPackedOpLogLength()}`)
+  assert.equal(isSpanTreeValid(bs.getSpanTree()), true)
+  assert.ok(bsMs < 500, `10,000 backspaces took ${bsMs.toFixed(1)}ms`)
+
+  const tComp = performance.now()
+  bs.compact()
+  const compMs = performance.now() - tComp
+  assert.equal(isSpanTreeValid(bs.getSpanTree()), true)
+  assert.ok(compMs < 200, `compact() after 10k backspaces took ${compMs.toFixed(1)}ms`)
+
+  // 2. 250,000-character paste + full delete + undo + redo stays compressed in spans, log, and undo stack
+  const big = new FugueDoc(1)
+  const payload = "x".repeat(250_000)
+  big.insert(0, payload)
+  assert.equal(big.spanCount, 2, "250k paste is 1 live SpanNode (+ ROOT)")
+  assert.equal(big.getPackedOpLogLength(), 25, "250k paste is 25 PackedOp runs (10k each)")
+  assert.equal(big.length, 250_000)
+
+  big.delete(0, 250_000)
+  assert.equal(big.spanCount, 2, "whole-span delete flips 1 boolean (still 2 spans)")
+  assert.equal(big.length, 0)
+  assert.equal(big.toString(), "")
+
+  big.undo()
+  assert.equal(big.length, 250_000)
+  assert.equal(big.spanCount, 3, "tombstoned 250k + restored 250k = 3 spans total")
+
+  big.redo()
+  assert.equal(big.length, 0)
+  assert.ok(big.spanCount <= 30, `expected <= 30 spans after 250k undo/redo, got ${big.spanCount}`)
+  assert.equal(isSpanTreeValid(big.getSpanTree()), true)
 })

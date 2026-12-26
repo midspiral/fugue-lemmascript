@@ -1,6 +1,6 @@
 {
   "name": "fugue-lemmascript",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "A formally verified, zero-dependency local-first Fugue text CRDT in TypeScript (LemmaScript + Dafny + Quint).",
   "license": "MIT",
   "type": "module",
@@ -41,6 +41,7 @@
     "test": "tsx --test test/fugue.test.ts test/fugue_log.test.ts test/fugue_rle.test.ts test/sync.test.ts",
     "bench:r1": "tsx scripts/bench-r1.ts",
     "bench:r2": "tsx scripts/bench-r2.ts",
+    "bench:r4": "tsx scripts/bench-r4.ts",
     "test:mbt": "node test/mbt.mjs",
     "test:sync-mbt": "node test/sync_mbt.mjs",
     "test:mutate": "node scripts/mutate-protocol.mjs",

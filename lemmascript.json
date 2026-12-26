@@ -1,6 +1,7 @@
 {
   "proof-files": {
     "src/fugue.ts": ["proofs/fugue_laws.dfy"],
-    "src/fugue_log.ts": ["proofs/fugue_log_laws.dfy"]
+    "src/fugue_log.ts": ["proofs/fugue_log_laws.dfy"],
+    "src/fugue_rle.ts": ["proofs/fugue_rle_laws.dfy"]
   }
 }

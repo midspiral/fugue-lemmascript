@@ -51,7 +51,7 @@ if (mode === "quint-run") {
     rmSync("_apalache-out", { recursive: true, force: true })
   }
 } else {
-  for (const target of ["src/fugue.ts", "src/fugue_log.ts"]) {
+  for (const target of ["src/fugue.ts", "src/fugue_log.ts", "src/fugue_rle.ts"]) {
     const args = [resolveLscCli(), "check", "--backend=" + mode]
     if (mode === "dafny" && process.env.DAFNY_SOLVER_PATH) {
       args.push(`--extra-flags=--solver-path:${process.env.DAFNY_SOLVER_PATH}`)

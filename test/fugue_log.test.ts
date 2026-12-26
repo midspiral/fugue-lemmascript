@@ -12,6 +12,7 @@ import {
   type FugueOp,
 } from "../src/fugue.js"
 import {
+  allSafeFugueOps,
   appendPackedOp,
   applyPackedBatchChecked,
   compactPackedLog,
@@ -23,6 +24,7 @@ import {
   isValidIdSpan,
   isValidPackedLog,
   isValidPackedOp,
+  isValidSortedIds,
   isValidSortedIdSpans,
   MAX_SAFE_INT,
   packedLogLogicalLen,
@@ -436,4 +438,33 @@ test("R1 validate codecs: strict Unicode scalars, sorted disjoint IdSpans, and l
   const validPair = parseIdSpanPair({ i: [[1, 1, 60]], d: [[1, 1, 40]] }, { maxLogicalIds: 100 })
   assert.notEqual(validPair, null)
   assert.equal(validPair!.totalLogicalIds, 100)
+})
+
+test("R1.1 fugue_log: iterative validators handle 40,000+ entries without stack overflow", () => {
+  const count = 40_000
+  const ids: FugueId[] = new Array(count)
+  const spans: IdSpan[] = new Array(count)
+  const ops: FugueOp[] = new Array(count)
+  const packed: PackedOp[] = new Array(count)
+  for (let i = 0; i < count; i++) {
+    const c = i * 2 + 1 // alternating counters -> non-coalescable 40,000 spans / runs
+    ids[i] = { replica: 1, counter: c }
+    spans[i] = { replica: 1, start: c, len: 1 }
+    ops[i] = { tag: "delete", target: { replica: 1, counter: c } }
+    packed[i] = { tag: "deleteRun", replica: 1, start: c, len: 1, step: 1 }
+  }
+
+  assert.equal(isValidSortedIds(ids), true)
+  assert.equal(isValidSortedIdSpans(spans), true)
+  assert.equal(allSafeFugueOps(ops), true)
+  assert.equal(isValidPackedLog(packed), true)
+
+  // Also catches an invalid entry at the very end of a 40,000-element input without stack overflow
+  const badSpans = spans.slice()
+  badSpans[count - 1] = { replica: 1, start: 1, len: 1 }
+  assert.equal(isValidSortedIdSpans(badSpans), false)
+
+  const badPacked = packed.slice()
+  badPacked[count - 1] = { tag: "deleteRun", replica: 1, start: 1, len: 2, step: -1 }
+  assert.equal(isValidPackedLog(badPacked), false)
 })

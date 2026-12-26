@@ -79,7 +79,7 @@ function validSortedIdSpansFrom(spans: seq<IdSpan>, idx: int): bool
   ((idx == |spans|) || (if !(isValidIdSpan(spans[idx])) then false else (if ((idx + 1) < |spans|) then (if !(isValidIdSpan(spans[(idx + 1)])) then false else (if !(idSpanLess(spans[idx], spans[(idx + 1)])) then false else validSortedIdSpansFrom(spans, (idx + 1)))) else validSortedIdSpansFrom(spans, (idx + 1)))))
 }
 
-function isValidSortedIdSpans(spans: seq<IdSpan>): bool
+function isValidSortedIdSpansSpec(spans: seq<IdSpan>): bool
 {
   validSortedIdSpansFrom(spans, 0)
 }
@@ -103,7 +103,7 @@ function validSortedIdsFrom(ids: seq<FugueId>, idx: int): bool
   ((idx == |ids|) || (if !(isSafePositiveId(ids[idx])) then false else (if (((idx + 1) < |ids|) && !(fugueIdLess(ids[idx], ids[(idx + 1)]))) then false else validSortedIdsFrom(ids, (idx + 1)))))
 }
 
-function isValidSortedIds(ids: seq<FugueId>): bool
+function isValidSortedIdsSpec(ids: seq<FugueId>): bool
 {
   validSortedIdsFrom(ids, 0)
 }
@@ -190,7 +190,7 @@ function allValidPackedOpsFrom(log: seq<PackedOp>, idx: int): bool
   ((idx == |log|) || (isValidPackedOp(log[idx]) && allValidPackedOpsFrom(log, (idx + 1))))
 }
 
-function isValidPackedLog(log: seq<PackedOp>): bool
+function isValidPackedLogSpec(log: seq<PackedOp>): bool
 {
   allValidPackedOpsFrom(log, 0)
 }
@@ -203,7 +203,7 @@ function allSafeFugueOpsFrom(ops: seq<FugueOp>, idx: int): bool
   ((idx == |ops|) || (isSafeFugueOp(ops[idx]) && allSafeFugueOpsFrom(ops, (idx + 1))))
 }
 
-function allSafeFugueOps(ops: seq<FugueOp>): bool
+function allSafeFugueOpsSpec(ops: seq<FugueOp>): bool
 {
   allSafeFugueOpsFrom(ops, 0)
 }
@@ -292,7 +292,7 @@ function extendPackedOp(prev: PackedOp, op: FugueOp, maxRunLen: int): PackedOp
 }
 
 function appendPackedOp(log: seq<PackedOp>, op: FugueOp, maxCoalesceLen: int): seq<PackedOp>
-  requires isValidPackedLog(log)
+  requires isValidPackedLogSpec(log)
   requires isSafeFugueOp(op)
   requires (maxCoalesceLen >= 1)
 {
@@ -308,10 +308,10 @@ function appendPackedOp(log: seq<PackedOp>, op: FugueOp, maxCoalesceLen: int): s
 }
 
 lemma appendPackedOp_ensures(log: seq<PackedOp>, op: FugueOp, maxCoalesceLen: int)
-  requires isValidPackedLog(log)
+  requires isValidPackedLogSpec(log)
   requires isSafeFugueOp(op)
   requires (maxCoalesceLen >= 1)
-  ensures isValidPackedLog(appendPackedOp(log, op, maxCoalesceLen))
+  ensures isValidPackedLogSpec(appendPackedOp(log, op, maxCoalesceLen))
   ensures (unpackLogSpec(appendPackedOp(log, op, maxCoalesceLen), 0) == (unpackLogSpec(log, 0) + [op]))
 {
   AllValidPackedOpsChar(log, 0);
@@ -337,8 +337,64 @@ lemma appendPackedOp_ensures(log: seq<PackedOp>, op: FugueOp, maxCoalesceLen: in
 
 const MAX_SAFE_INT: int := 9007199254740991
 
+method isValidSortedIdSpans(spans: seq<IdSpan>) returns (res: bool)
+  ensures (res == isValidSortedIdSpansSpec(spans))
+{
+  var i := 0;
+  while (i < |spans|)
+    invariant (0 <= i)
+    invariant (i <= |spans|)
+    invariant validSortedIdSpansFrom(spans, 0) <==> validSortedIdSpansFrom(spans, i)
+    decreases (|spans| - i)
+  {
+    var i_t0 := isValidIdSpan(spans[i]);
+    if !(i_t0) {
+      return false;
+    }
+    if ((i + 1) < |spans|) {
+      var i_t1 := isValidIdSpan(spans[(i + 1)]);
+      if !(i_t1) {
+        return false;
+      }
+      var i_t2 := idSpanLess(spans[i], spans[(i + 1)]);
+      if !(i_t2) {
+        return false;
+      }
+    }
+    i := (i + 1);
+  }
+  return true;
+}
+
+method isValidSortedIds(ids: seq<FugueId>) returns (res: bool)
+  ensures (res == isValidSortedIdsSpec(ids))
+{
+  var i := 0;
+  while (i < |ids|)
+    invariant (0 <= i)
+    invariant (i <= |ids|)
+    invariant validSortedIdsFrom(ids, 0) <==> validSortedIdsFrom(ids, i)
+    decreases (|ids| - i)
+  {
+    var i_t3 := isSafePositiveId(ids[i]);
+    if !(i_t3) {
+      return false;
+    }
+    var i_branch0 := ((i + 1) < |ids|);
+    if i_branch0 {
+      var i_t4 := fugueIdLess(ids[i], ids[(i + 1)]);
+      i_branch0 := !(i_t4);
+    }
+    if i_branch0 {
+      return false;
+    }
+    i := (i + 1);
+  }
+  return true;
+}
+
 method isIdInIdSpans(spans: seq<IdSpan>, target: FugueId) returns (res: bool)
-  requires isValidSortedIdSpans(spans)
+  requires isValidSortedIdSpansSpec(spans)
   ensures (res == idInSpansLinearFrom(spans, target, 0))
 {
   ValidSortedIdSpansChar(spans, 0);
@@ -355,8 +411,8 @@ method isIdInIdSpans(spans: seq<IdSpan>, target: FugueId) returns (res: bool)
   {
     var mid := (lo + JSFloorDiv((hi - lo), 2));
     var sp := spans[mid];
-    var i_t0 := idInSpan(sp, target);
-    if i_t0 {
+    var i_t5 := idInSpan(sp, target);
+    if i_t5 {
       assert idInSpan(spans[mid], target);
       return true;
     }
@@ -384,8 +440,8 @@ method isIdInIdSpans(spans: seq<IdSpan>, target: FugueId) returns (res: bool)
 }
 
 method packSortedIdsToSpans(ids: seq<FugueId>) returns (res: seq<IdSpan>)
-  requires isValidSortedIds(ids)
-  ensures isValidSortedIdSpans(res)
+  requires isValidSortedIdsSpec(ids)
+  ensures isValidSortedIdSpansSpec(res)
   ensures forall x: FugueId :: (idInSpansLinearFrom(res, x, 0) <==> idInIdsLinearFrom(ids, x, 0))
 {
   ValidSortedIdsChar(ids, 0);
@@ -394,7 +450,7 @@ method packSortedIdsToSpans(ids: seq<FugueId>) returns (res: seq<IdSpan>)
   while (i < |ids|)
     invariant (0 <= i)
     invariant (i <= |ids|)
-    invariant isValidSortedIdSpans(out)
+    invariant isValidSortedIdSpansSpec(out)
     invariant |out| > 0 ==> (i > 0 && isValidIdSpan(out[|out| - 1]) &&
       (out[|out| - 1].replica < ids[i - 1].replica ||
         (out[|out| - 1].replica == ids[i - 1].replica && out[|out| - 1].start + (out[|out| - 1].len - 1) == ids[i - 1].counter)))
@@ -461,8 +517,8 @@ method unpackOp(p: PackedOp) returns (res: seq<FugueOp>)
   ensures (|res| == packedOpLogicalLen(p))
 {
   var out: seq<FugueOp> := [];
-  var i_t1 := packedOpLogicalLen(p);
-  var n := i_t1;
+  var i_t6 := packedOpLogicalLen(p);
+  var n := i_t6;
   var k := 0;
   while (k < n)
     invariant (0 <= k)
@@ -471,17 +527,55 @@ method unpackOp(p: PackedOp) returns (res: seq<FugueOp>)
     invariant out == unpackOpFrom(p, 0)[..k]
     decreases (n - k)
   {
-    var i_t2 := unpackOpAt(p, k);
+    var i_t7 := unpackOpAt(p, k);
     UnpackOpFromPrefixStep(p, k);
-    out := (out + [i_t2]);
+    out := (out + [i_t7]);
     k := (k + 1);
   }
   assert out == unpackOpFrom(p, 0)[..n] == unpackOpFrom(p, 0);
   return out;
 }
 
+method isValidPackedLog(log: seq<PackedOp>) returns (res: bool)
+  ensures (res == isValidPackedLogSpec(log))
+{
+  var i := 0;
+  while (i < |log|)
+    invariant (0 <= i)
+    invariant (i <= |log|)
+    invariant allValidPackedOpsFrom(log, 0) <==> allValidPackedOpsFrom(log, i)
+    decreases (|log| - i)
+  {
+    var i_t8 := isValidPackedOp(log[i]);
+    if !(i_t8) {
+      return false;
+    }
+    i := (i + 1);
+  }
+  return true;
+}
+
+method allSafeFugueOps(ops: seq<FugueOp>) returns (res: bool)
+  ensures (res == allSafeFugueOpsSpec(ops))
+{
+  var i := 0;
+  while (i < |ops|)
+    invariant (0 <= i)
+    invariant (i <= |ops|)
+    invariant allSafeFugueOpsFrom(ops, 0) <==> allSafeFugueOpsFrom(ops, i)
+    decreases (|ops| - i)
+  {
+    var i_t9 := isSafeFugueOp(ops[i]);
+    if !(i_t9) {
+      return false;
+    }
+    i := (i + 1);
+  }
+  return true;
+}
+
 method unpackLog(log: seq<PackedOp>) returns (res: seq<FugueOp>)
-  requires isValidPackedLog(log)
+  requires isValidPackedLogSpec(log)
   ensures (res == unpackLogSpec(log, 0))
 {
   AllValidPackedOpsChar(log, 0);
@@ -495,8 +589,8 @@ method unpackLog(log: seq<PackedOp>) returns (res: seq<FugueOp>)
     decreases (|log| - i)
   {
     var p := log[i];
-    var i_t3 := packedOpLogicalLen(p);
-    var n := i_t3;
+    var i_t10 := packedOpLogicalLen(p);
+    var n := i_t10;
     ghost var outBefore := out;
     var k := 0;
     while (k < n)
@@ -505,9 +599,9 @@ method unpackLog(log: seq<PackedOp>) returns (res: seq<FugueOp>)
       invariant out == outBefore + unpackOpFrom(p, 0)[..k]
       decreases (n - k)
     {
-      var i_t4 := unpackOpAt(p, k);
+      var i_t11 := unpackOpAt(p, k);
       UnpackOpFromPrefixStep(p, k);
-      out := (out + [i_t4]);
+      out := (out + [i_t11]);
       k := (k + 1);
     }
     assert out == outBefore + unpackOpFrom(p, 0);
@@ -517,7 +611,7 @@ method unpackLog(log: seq<PackedOp>) returns (res: seq<FugueOp>)
 }
 
 method packedLogLogicalLen(log: seq<PackedOp>) returns (res: int)
-  requires isValidPackedLog(log)
+  requires isValidPackedLogSpec(log)
   ensures (res == |unpackLogSpec(log, 0)|)
 {
   AllValidPackedOpsChar(log, 0);
@@ -530,17 +624,17 @@ method packedLogLogicalLen(log: seq<PackedOp>) returns (res: int)
     invariant total + |unpackLogSpec(log, i)| == |unpackLogSpec(log, 0)|
     decreases (|log| - i)
   {
-    var i_t5 := packedOpLogicalLen(log[i]);
-    total := (total + i_t5);
+    var i_t12 := packedOpLogicalLen(log[i]);
+    total := (total + i_t12);
     i := (i + 1);
   }
   return total;
 }
 
 method packLog(ops: seq<FugueOp>, maxRunLen: int) returns (res: seq<PackedOp>)
-  requires allSafeFugueOps(ops)
+  requires allSafeFugueOpsSpec(ops)
   requires (maxRunLen >= 1)
-  ensures isValidPackedLog(res)
+  ensures isValidPackedLogSpec(res)
   ensures (unpackLogSpec(res, 0) == ops)
 {
   AllSafeFugueOpsChar(ops, 0);
@@ -549,7 +643,7 @@ method packLog(ops: seq<FugueOp>, maxRunLen: int) returns (res: seq<PackedOp>)
   while (i < |ops|)
     invariant (0 <= i)
     invariant (i <= |ops|)
-    invariant isValidPackedLog(out)
+    invariant isValidPackedLogSpec(out)
     invariant unpackLogSpec(out, 0) == ops[..i]
     decreases (|ops| - i)
   {
@@ -670,13 +764,13 @@ method packLog(ops: seq<FugueOp>, maxRunLen: int) returns (res: seq<PackedOp>)
 }
 
 method compactPackedLog(log: seq<PackedOp>, maxRunLen: int) returns (res: seq<PackedOp>)
-  requires isValidPackedLog(log)
+  requires isValidPackedLogSpec(log)
   requires (maxRunLen >= 1)
-  ensures isValidPackedLog(res)
+  ensures isValidPackedLogSpec(res)
   ensures (unpackLogSpec(res, 0) == unpackLogSpec(log, 0))
 {
   UnpackLogSpecSafe(log, 0);
-  var i_t7 := unpackLog(log);
-  var i_t6 := packLog(i_t7, maxRunLen);
-  return i_t6;
+  var i_t14 := unpackLog(log);
+  var i_t13 := packLog(i_t14, maxRunLen);
+  return i_t13;
 }

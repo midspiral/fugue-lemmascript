@@ -22,6 +22,8 @@ import {
   SYNC_CLIENT_SNAPSHOT_VERSION,
   SyncClient,
   SyncRoom,
+  applyTextDiff,
+  applyTextEdit,
   coalesceNextWireBatch,
   fugueOpKey,
   generateReplicaId,
@@ -2728,5 +2730,271 @@ test("R1 acceptance: History A vs. History B replacement atomicity (in-memory & 
     )
     // PackLog round-trip helper smoke check
     assert.deepEqual(packLog(restored.getOpLog()), packed)
+  }
+})
+
+test("R1.1 review regressions: 40k/20k alternating-delete stack safety, strict SyncRoom.fromPackedBatches, and local lone-surrogate rejection", () => {
+  // 1. P1: 40,000 inserted chars + 20,000 alternating unacked deletions (20,000 non-coalescable
+  //    delete IdSpans AND 20,000 PackedOp runs) MUST save/load cleanly on BOTH SyncClient.load()
+  //    AND SyncRoom.fromPackedBatches() without RangeError stack overflow!
+  {
+    const n = 40_000
+    const ops: FugueOp[] = new Array(n + n / 2)
+    for (let i = 0; i < n; i++) {
+      ops[i] = {
+        tag: "insert",
+        id: { replica: 1, counter: i + 1 },
+        parent: i === 0 ? { replica: 0, counter: 0 } : { replica: 1, counter: i },
+        side: "right",
+        value: i % 2 === 0 ? "a" : "b",
+      }
+    }
+    const delSpans: Array<{ replica: number; start: number; len: number }> = []
+    for (let i = 0; i < n / 2; i++) {
+      const counter = i * 2 + 1 // delete every even index (all 'a's -> leaves 20,000 'b's)
+      ops[n + i] = { tag: "delete", target: { replica: 1, counter } }
+      delSpans.push({ replica: 1, start: counter, len: 1 })
+    }
+
+    const client = new SyncClient({
+      roomId: "stack-40k-alt",
+      replicaId: 1,
+      causalOps: ops,
+      unacked: { inserts: [], deletes: delSpans },
+    })
+    assert.equal(client.getText().length, 20_000)
+    assert.equal(client.getUnsyncedOps().length, 20_000)
+
+    const saved = client.save()
+    const reloaded = SyncClient.load(saved, { replicaId: 2 })
+    assert.equal(reloaded.getText(), "b".repeat(20_000))
+    assert.equal(reloaded.getUnsyncedOps().length, 20_000)
+    assert.equal(reloaded.getCommittedOpLog().length, 40_000)
+
+    // Same 20,000-run packed log restores cleanly in SyncRoom.fromPackedBatches
+    const packed = packLog(ops)
+    assert.equal(packed.length, 4 + 20_000)
+    const room = SyncRoom.fromPackedBatches([packed], {
+      roomId: "stack-40k-alt",
+      maxNodes: 50_000,
+    })
+    assert.equal(room.getText(), "b".repeat(20_000))
+    assert.equal(room.getNodeCount(), 40_001)
+  }
+
+  // 2. P2: SyncRoom.fromPackedBatches strictly rejects over-capacity docs, invalid Unicode values,
+  //    root-left inserts, missing parents, and conflicting duplicate insertions!
+  {
+    // 2a. Over-capacity: single run >= maxNodes AND combined multi-batch > maxNodes
+    assert.throws(
+      () =>
+        SyncRoom.fromPackedBatches(
+          [
+            [
+              {
+                tag: "insertRun",
+                id: { replica: 1, counter: 1 },
+                parent: { replica: 0, counter: 0 },
+                side: "right",
+                values: ["a", "b", "c", "d"],
+              },
+            ],
+          ],
+          { roomId: "cap", maxNodes: 4 }, // root + 4 inserts = 5 > 4
+        ),
+      /size limit/,
+    )
+    assert.throws(
+      () =>
+        SyncRoom.fromPackedBatches(
+          [
+            [
+              {
+                tag: "insertRun",
+                id: { replica: 1, counter: 1 },
+                parent: { replica: 0, counter: 0 },
+                side: "right",
+                values: ["a", "b"],
+              },
+            ],
+            [
+              {
+                tag: "insertRun",
+                id: { replica: 1, counter: 3 },
+                parent: { replica: 1, counter: 2 },
+                side: "right",
+                values: ["c", "d"],
+              },
+            ],
+          ],
+          { roomId: "cap-multi", maxNodes: 4 }, // 1 + 2 + 2 = 5 > 4
+        ),
+      /size limit/,
+    )
+    assert.throws(
+      () =>
+        SyncRoom.fromPackedBatches(
+          [[{ tag: "deleteRun", replica: 1, start: 1, len: 100, step: 1 }]],
+          { roomId: "cap-del", maxNodes: 10 },
+        ),
+      /size limit/,
+    )
+
+    // 2b. Invalid Unicode values (lone surrogate, multi-codepoint, empty) & root-left
+    for (const badVal of ["\uD83D", "\uDE00", "ab", ""]) {
+      assert.throws(() =>
+        SyncRoom.fromPackedBatches(
+          [
+            [
+              {
+                tag: "insertRun",
+                id: { replica: 1, counter: 1 },
+                parent: { replica: 0, counter: 0 },
+                side: "right",
+                values: [badVal],
+              },
+            ],
+          ],
+          { roomId: "bad-unicode" },
+        ),
+      )
+    }
+    assert.throws(() =>
+      SyncRoom.fromPackedBatches(
+        [
+          [
+            {
+              tag: "insertRun",
+              id: { replica: 1, counter: 1 },
+              parent: { replica: 0, counter: 0 },
+              side: "left",
+              values: ["a"],
+            },
+          ],
+        ],
+        { roomId: "root-left" },
+      ),
+    )
+
+    // 2c. Missing parent (orphan insert & orphan delete)
+    assert.throws(() =>
+      SyncRoom.fromPackedBatches(
+        [
+          [
+            {
+              tag: "insertRun",
+              id: { replica: 1, counter: 2 },
+              parent: { replica: 1, counter: 1 },
+              side: "right",
+              values: ["b"],
+            },
+          ],
+        ],
+        { roomId: "orphan-ins" },
+      ),
+    )
+    assert.throws(() =>
+      SyncRoom.fromPackedBatches(
+        [[{ tag: "deleteRun", replica: 1, start: 1, len: 1, step: 1 }]],
+        { roomId: "orphan-del" },
+      ),
+    )
+
+    // 2d. Conflicting duplicate insertion (same ID with different value / parent / side)
+    assert.throws(() =>
+      SyncRoom.fromPackedBatches(
+        [
+          [
+            {
+              tag: "insertRun",
+              id: { replica: 1, counter: 1 },
+              parent: { replica: 0, counter: 0 },
+              side: "right",
+              values: ["a"],
+            },
+          ],
+          [
+            {
+              tag: "insertRun",
+              id: { replica: 1, counter: 1 },
+              parent: { replica: 0, counter: 0 },
+              side: "right",
+              values: ["Z"],
+            },
+          ],
+        ],
+        { roomId: "conflict-dup" },
+      ),
+    )
+
+    // 2e. Benign exact duplicate batch within maxNodes is accepted idempotently
+    const okDup = SyncRoom.fromPackedBatches(
+      [
+        [
+          {
+            tag: "insertRun",
+            id: { replica: 1, counter: 1 },
+            parent: { replica: 0, counter: 0 },
+            side: "right",
+            values: ["a", "b"],
+          },
+        ],
+        [
+          {
+            tag: "insertRun",
+            id: { replica: 1, counter: 1 },
+            parent: { replica: 0, counter: 0 },
+            side: "right",
+            values: ["a", "b"],
+          },
+        ],
+      ],
+      { roomId: "ok-dup", maxNodes: 3 },
+    )
+    assert.equal(okDup.getText(), "ab")
+  }
+
+  // 3. P2: Invalid local Unicode (lone UTF-16 surrogates) is rejected BEFORE mutating state,
+  //    so subsequent save()/load() can never be permanently broken!
+  {
+    const doc = new FugueDoc(1)
+    doc.insert(0, "hello 😀")
+    const beforeLogLen = doc.getOpLog().length
+    const beforeCounter = doc.getCounter()
+
+    assert.throws(() => doc.insert(0, "\uD83D"))
+    assert.throws(() => doc.insert(5, "a\uDE00b"))
+    assert.throws(() => doc.replace(0, 2, "\uD83D"))
+    assert.throws(() => applyTextDiff(doc, "hello \uD83D"))
+    assert.throws(() =>
+      applyTextEdit(doc, "hello 😀\uDE00", {
+        prevSelectionStart: 8,
+        prevSelectionEnd: 8,
+        inputType: "insertText",
+      }),
+    )
+
+    // Zero mutation occurred; doc.save() / FugueDoc.load() continue working cleanly
+    assert.equal(doc.toString(), "hello 😀")
+    assert.equal(doc.getOpLog().length, beforeLogLen)
+    assert.equal(doc.getCounter(), beforeCounter)
+    assert.equal(FugueDoc.load(doc.save()).toString(), "hello 😀")
+
+    // Same on SyncClient
+    const client = new SyncClient({ roomId: "unicode-guard", replicaId: 10 })
+    client.insert(0, "safe")
+    assert.throws(() => client.insert(4, "\uD83D"))
+    assert.throws(() => client.replace(0, 1, "\uDE00"))
+    assert.throws(() => client.applyLocalText("safe\uD83D"))
+    assert.throws(() =>
+      client.applyTextEdit("safe\uDE00", {
+        prevSelectionStart: 4,
+        prevSelectionEnd: 4,
+        inputType: "insertText",
+      }),
+    )
+    assert.equal(client.getText(), "safe")
+    const reloaded = SyncClient.load(client.save())
+    assert.equal(reloaded.getText(), "safe")
   }
 })

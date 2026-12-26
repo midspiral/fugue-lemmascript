@@ -136,7 +136,8 @@ This predicate (`isValidPackedOp`) is shared across the Dafny core and untrusted
 2. **`AppendPackedOpRefinesConcat`:** `unpackLog(appendPackedOp(log, op, maxCoalesceLen)) == unpackLog(log) + [op]`.
 3. **`CompactPackedLogPreservesUnpack`:** `unpackLog(compactPackedLog(log, maxRunLen)) == unpackLog(log)`.
 4. **`PackedLogLogicalLenExact`:** `logicalOpCount(log) == |unpackLog(log)|` (ensuring logical capacity limits never depend on compression ratio).
-5. **`ApplyPackedBatchCheckedRefinesCore`:** Atomic batch validation/application on `PackedOp[]` agrees exactly with `applyOpBatchChecked(nodes, unpackLog(batch))` (acceptance, rejection, unchanged state on failure, validity preservation).
+5. **`IterativeValidatorsExact`:** Iterative stack-safe runtime validators (`isValidSortedIdSpans`, `isValidSortedIds`, `isValidPackedLog`, `allSafeFugueOps`) agree identically with their recursive specifications.
+6. **`applyPackedBatchChecked` composition (not a separate Dafny lemma):** Implemented in [`src/fugue_log.ts`](src/fugue_log.ts) as a direct one-line TypeScript composition `applyOpBatchChecked(nodes, unpackLog(batch))` of two independently Dafny-verified functions (`unpackLog` in `src/fugue_log.dfy` and `applyOpBatchChecked` in `src/fugue.dfy`), keeping `src/fugue_log.dfy` free of cross-file `{:axiom}` stubs and `src/fugue.dfy` untouched.
 
 ### 3.4 Snapshot Semantics: Single Causal Log + Unacked & Atomic-Boundary Metadata
 
@@ -326,7 +327,7 @@ Rather than quoting aggregate verification condition counts, each refinement mil
 
 | Existing Theorem (`proofs/fugue_laws.dfy`) | Hypotheses Required | New Refinement Obligation | Transferred Guarantee |
 |---|---|---|---|
-| `ApplyOpBatchCheckedExact` | `isValidTree(nodes)` | `ApplyPackedBatchCheckedRefinesCore` (R1), `ApplySpanOpCheckedRefinesBatch` (R3) | Atomic accept/reject, unchanged state on failure, validity preservation for packed batches and span trees |
+| `ApplyOpBatchCheckedExact` | `isValidTree(nodes)` | `applyPackedBatchChecked` 1-line TS composition of verified `unpackLog` + `applyOpBatchChecked` (R1); `ApplySpanOpCheckedRefinesBatch` (R3) | Atomic accept/reject, unchanged state on failure, validity preservation for packed batches and span trees |
 | `ApplyOpIdempotent`, `ApplyOpCommutative`, `StrongEventualConsistency` | `isValidTree(base)`, `CausalTrace(base, ops1)`, `CausalTrace(base, ops2)`, `multiset(ops1) == multiset(ops2)`, `PairwiseCompatible(ops1 + ops2)` | `UnpackPackRoundTrip` (R1), `ApplySpanOpCheckedRefinesBatch` (R3) | Any causal delivery permutation of compatible packed/span ops with equal expanded op multisets converges to identical `expandSpans` trees and rendered text |
 | `TraversalBijection`, `VisibleIndexBijection`, `ReplicasAgreeOnListOrder` (17a), `TraceContents` (17b), `SubtreeContiguity`, `FugueNonInterleaving` | `isValidTree`, `CausalTrace`, `PairwiseCompatible` (per theorem) | `ValidSpanTreeExpandsValid`, `TraverseSpansRefinesCore`, `RenderSpanTextRefinesCore` (R3) | Full Strong List Specification and forward + backward non-interleaving hold for `SpanNode[]` |
 | `PlanInsertExactPlacement`, `PlanInsertAfterFreshNode`, `PlanInsertBeforeFreshNode`, `RenderAfterDelete` | `isValidTree(nodes)`, `0 <= visIdx <= visibleCount(nodes)`, `isValidNodeId(newId)`, `findNodeIndex(nodes, newId) < 0` (fresh ID) | `PlanInsertSpanRefinesCore`, `ApplySpanOpCheckedRefinesBatch` (R3) | Exact local insert/delete placement and non-interleaving attachment on `SpanNode[]` |
@@ -362,7 +363,7 @@ Each milestone delivers an independently useful, benchmarked, and reviewable res
 
 ### R1 · Verified Operation-Log Compression & Persistence
 - **Deliverables:** `src/fugue_log.ts`, `proofs/fugue_log_laws.dfy`, `v3` snapshot encoder/decoder in `src/validate.ts` and `src/sync.ts`.
-- **Proofs:** `UnpackPackRoundTrip`, `AppendPackedOpRefinesConcat`, `CompactPackedLogPreservesUnpack`, `PackedLogLogicalLenExact`, `ApplyPackedBatchCheckedRefinesCore`, plus overflow-safe interval checks.
+- **Proofs:** `UnpackPackRoundTrip`, `AppendPackedOpRefinesConcat`, `CompactPackedLogPreservesUnpack`, `PackedLogLogicalLenExact`, `PackSortedIdsMembershipExact`, `IterativeValidatorsExact`, plus overflow-safe interval checks (`applyPackedBatchChecked` is an unannotated 1-line TS composition of verified `unpackLog` and verified `applyOpBatchChecked`).
 - **Preserved semantics:** Single compressed `causalLog`, `unacked` ID spans, explicit `atomicGroups` (fixing the History A vs. History B replacement-boundary bug both in memory and across `save()`/`load()`), separate `pendingPeerBatches`, non-causal committed-subset reload, `roomId`, `roomEpoch`, `rejectedRecoveryText`, and strict Unicode scalar values.
 - **Acceptance:** Full Dafny verification + regression tests for History A vs. History B (in-memory reconnect and save/load) and non-causal committed `[Y]` with unacked `[X]` + differential round-trip fuzzing (including repeated Backspace descending deletes, emoji, and `MAX_SAFE_INT` edge cases) + measured snapshot benchmarks on 40k/250k pastes and real `editing-traces`.
 

@@ -51,7 +51,12 @@ import {
   type VerifiedSyncState,
 } from "./fugue.js"
 import { DEFAULT_MAX_RUN_LEN, packLog, unpackLog } from "./fugue_log.js"
-import { encodePackedLog, parsePackedLog, toWireSyncState } from "./validate.js"
+import {
+  encodePackedLog,
+  parsePackedLog,
+  splitUnicodeScalarsStrict,
+  toWireSyncState,
+} from "./validate.js"
 
 export type { ChildIndex, CursorAnchor, UndoEntry }
 
@@ -511,10 +516,14 @@ export class FugueDoc {
 
   /**
    * Insert `text` at visible node offset `index` (`0 <= index <= this.length`).
-   * Splits `text` by Unicode code point (never splitting UTF-16 surrogate pairs).
+   * Splits `text` by Unicode scalar value (rejecting lone UTF-16 surrogates so
+   * invalid values can never enter history or break subsequent `save()` calls).
    */
   insert(index: number, text: string, recordUndo = true): FugueOp[] {
-    const units = Array.from(text)
+    const units = splitUnicodeScalarsStrict(text)
+    if (!units) {
+      throw new Error("Invalid Unicode string: lone UTF-16 surrogates are not allowed")
+    }
     if (units.length === 0) return []
 
     const prepared = this.prepareInsert(index, units)
@@ -605,7 +614,10 @@ export class FugueDoc {
    * compound undo entry so Cmd/Ctrl+Z restores the replaced selection in ONE press.
    */
   replace(index: number, deleteCount: number, text: string, recordUndo = true): FugueOp[] {
-    const units = Array.from(text)
+    const units = splitUnicodeScalarsStrict(text)
+    if (!units) {
+      throw new Error("Invalid Unicode string: lone UTF-16 surrogates are not allowed")
+    }
     if (deleteCount <= 0 && units.length === 0) return []
     if (deleteCount <= 0) return this.insert(index, text, recordUndo)
     if (units.length === 0) return this.delete(index, deleteCount, recordUndo)
@@ -1310,7 +1322,10 @@ export class FugueDoc {
     const doc = new FugueDoc(overrideReplicaId ?? parsed.replicaId)
     const ops = unpackLog(packedOps)
     if (ops.length > 0) {
-      doc.applyRemoteOps(ops)
+      const checked = doc.applyBatchChecked(ops)
+      if (!checked.ok) {
+        throw new Error("Invalid serialized FugueDoc snapshot: non-causal or conflicting ops")
+      }
     }
     if (packedPending.length > 0) {
       doc.applyRemoteOps(unpackLog(packedPending))

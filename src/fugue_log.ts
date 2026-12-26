@@ -149,9 +149,27 @@ export function validSortedIdSpansFrom(spans: IdSpan[], idx: number): boolean {
 }
 
 //@ pure
-export function isValidSortedIdSpans(spans: IdSpan[]): boolean {
+export function isValidSortedIdSpansSpec(spans: IdSpan[]): boolean {
   //@ verify
   return validSortedIdSpansFrom(spans, 0)
+}
+
+/** Iterative, stack-safe validator proved equal to `isValidSortedIdSpansSpec(spans)`. */
+export function isValidSortedIdSpans(spans: IdSpan[]): boolean {
+  //@ verify
+  //@ ensures \result === isValidSortedIdSpansSpec(spans)
+  let i = 0
+  while (i < spans.length) {
+    //@ invariant 0 <= i && i <= spans.length
+    //@ decreases spans.length - i
+    if (!isValidIdSpan(spans[i])) return false
+    if (i + 1 < spans.length) {
+      if (!isValidIdSpan(spans[i + 1])) return false
+      if (!idSpanLess(spans[i], spans[i + 1])) return false
+    }
+    i = i + 1
+  }
+  return true
 }
 
 //@ pure
@@ -178,9 +196,24 @@ export function validSortedIdsFrom(ids: FugueId[], idx: number): boolean {
 }
 
 //@ pure
-export function isValidSortedIds(ids: FugueId[]): boolean {
+export function isValidSortedIdsSpec(ids: FugueId[]): boolean {
   //@ verify
   return validSortedIdsFrom(ids, 0)
+}
+
+/** Iterative, stack-safe validator proved equal to `isValidSortedIdsSpec(ids)`. */
+export function isValidSortedIds(ids: FugueId[]): boolean {
+  //@ verify
+  //@ ensures \result === isValidSortedIdsSpec(ids)
+  let i = 0
+  while (i < ids.length) {
+    //@ invariant 0 <= i && i <= ids.length
+    //@ decreases ids.length - i
+    if (!isSafePositiveId(ids[i])) return false
+    if (i + 1 < ids.length && !fugueIdLess(ids[i], ids[i + 1])) return false
+    i = i + 1
+  }
+  return true
 }
 
 //@ pure
@@ -197,7 +230,7 @@ export function idInIdsLinearFrom(ids: FugueId[], target: FugueId, idx: number):
 /** O(log S) binary search membership over sorted, disjoint `IdSpan[]`. */
 export function isIdInIdSpans(spans: IdSpan[], target: FugueId): boolean {
   //@ verify
-  //@ requires isValidSortedIdSpans(spans)
+  //@ requires isValidSortedIdSpansSpec(spans)
   //@ ensures \result === idInSpansLinearFrom(spans, target, 0)
   let lo = 0
   let hi = spans.length
@@ -227,14 +260,14 @@ export function isIdInIdSpans(spans: IdSpan[], target: FugueId): boolean {
  */
 export function packSortedIdsToSpans(ids: FugueId[]): IdSpan[] {
   //@ verify
-  //@ requires isValidSortedIds(ids)
-  //@ ensures isValidSortedIdSpans(\result)
+  //@ requires isValidSortedIdsSpec(ids)
+  //@ ensures isValidSortedIdSpansSpec(\result)
   //@ ensures forall(x: FugueId, idInSpansLinearFrom(\result, x, 0) <==> idInIdsLinearFrom(ids, x, 0))
   const out: IdSpan[] = []
   let i = 0
   while (i < ids.length) {
     //@ invariant 0 <= i && i <= ids.length
-    //@ invariant isValidSortedIdSpans(out)
+    //@ invariant isValidSortedIdSpansSpec(out)
     //@ decreases ids.length - i
     const r = ids[i].replica
     const start = ids[i].counter
@@ -367,9 +400,23 @@ export function allValidPackedOpsFrom(log: PackedOp[], idx: number): boolean {
 }
 
 //@ pure
-export function isValidPackedLog(log: PackedOp[]): boolean {
+export function isValidPackedLogSpec(log: PackedOp[]): boolean {
   //@ verify
   return allValidPackedOpsFrom(log, 0)
+}
+
+/** Iterative, stack-safe validator proved equal to `isValidPackedLogSpec(log)`. */
+export function isValidPackedLog(log: PackedOp[]): boolean {
+  //@ verify
+  //@ ensures \result === isValidPackedLogSpec(log)
+  let i = 0
+  while (i < log.length) {
+    //@ invariant 0 <= i && i <= log.length
+    //@ decreases log.length - i
+    if (!isValidPackedOp(log[i])) return false
+    i = i + 1
+  }
+  return true
 }
 
 //@ pure
@@ -383,9 +430,23 @@ export function allSafeFugueOpsFrom(ops: FugueOp[], idx: number): boolean {
 }
 
 //@ pure
-export function allSafeFugueOps(ops: FugueOp[]): boolean {
+export function allSafeFugueOpsSpec(ops: FugueOp[]): boolean {
   //@ verify
   return allSafeFugueOpsFrom(ops, 0)
+}
+
+/** Iterative, stack-safe validator proved equal to `allSafeFugueOpsSpec(ops)`. */
+export function allSafeFugueOps(ops: FugueOp[]): boolean {
+  //@ verify
+  //@ ensures \result === allSafeFugueOpsSpec(ops)
+  let i = 0
+  while (i < ops.length) {
+    //@ invariant 0 <= i && i <= ops.length
+    //@ decreases ops.length - i
+    if (!isSafeFugueOp(ops[i])) return false
+    i = i + 1
+  }
+  return true
 }
 
 //@ pure
@@ -402,7 +463,7 @@ export function unpackLogSpec(log: PackedOp[], idx: number): FugueOp[] {
 /** Iterative, stack-safe unpacking of a `PackedOp[]` log in exact causal order. */
 export function unpackLog(log: PackedOp[]): FugueOp[] {
   //@ verify
-  //@ requires isValidPackedLog(log)
+  //@ requires isValidPackedLogSpec(log)
   //@ ensures \result === unpackLogSpec(log, 0)
   const out: FugueOp[] = []
   let i = 0
@@ -426,7 +487,7 @@ export function unpackLog(log: PackedOp[]): FugueOp[] {
 /** Exact logical operation count of a `PackedOp[]` (proved equal to `unpackLog(log).length`). */
 export function packedLogLogicalLen(log: PackedOp[]): number {
   //@ verify
-  //@ requires isValidPackedLog(log)
+  //@ requires isValidPackedLogSpec(log)
   //@ ensures \result === unpackLogSpec(log, 0).length
   let total = 0
   let i = 0
@@ -538,8 +599,8 @@ export function appendPackedOp(
   maxCoalesceLen: number = DEFAULT_MAX_COALESCE_LEN,
 ): PackedOp[] {
   //@ verify
-  //@ requires isValidPackedLog(log) && isSafeFugueOp(op) && maxCoalesceLen >= 1
-  //@ ensures isValidPackedLog(\result)
+  //@ requires isValidPackedLogSpec(log) && isSafeFugueOp(op) && maxCoalesceLen >= 1
+  //@ ensures isValidPackedLogSpec(\result)
   //@ ensures unpackLogSpec(\result, 0) === unpackLogSpec(log, 0).concat([op])
   if (log.length > 0) {
     const last = log[log.length - 1]
@@ -561,14 +622,14 @@ export function packLog(
   maxRunLen: number = DEFAULT_MAX_RUN_LEN,
 ): PackedOp[] {
   //@ verify
-  //@ requires allSafeFugueOps(ops) && maxRunLen >= 1
-  //@ ensures isValidPackedLog(\result)
+  //@ requires allSafeFugueOpsSpec(ops) && maxRunLen >= 1
+  //@ ensures isValidPackedLogSpec(\result)
   //@ ensures unpackLogSpec(\result, 0) === ops
   const out: PackedOp[] = []
   let i = 0
   while (i < ops.length) {
     //@ invariant 0 <= i && i <= ops.length
-    //@ invariant isValidPackedLog(out)
+    //@ invariant isValidPackedLogSpec(out)
     //@ decreases ops.length - i
     const op = ops[i]
     if (op.tag === "insert") {
@@ -677,8 +738,8 @@ export function compactPackedLog(
   maxRunLen: number = DEFAULT_MAX_RUN_LEN,
 ): PackedOp[] {
   //@ verify
-  //@ requires isValidPackedLog(log) && maxRunLen >= 1
-  //@ ensures isValidPackedLog(\result)
+  //@ requires isValidPackedLogSpec(log) && maxRunLen >= 1
+  //@ ensures isValidPackedLogSpec(\result)
   //@ ensures unpackLogSpec(\result, 0) === unpackLogSpec(log, 0)
   return packLog(unpackLog(log), maxRunLen)
 }

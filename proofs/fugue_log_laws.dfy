@@ -80,10 +80,10 @@ lemma IdInIdsLinearChar(ids: seq<FugueId>, target: FugueId, idx: int)
 }
 
 lemma AppendValidIdSpan(spans: seq<IdSpan>, sp: IdSpan)
-  requires isValidSortedIdSpans(spans)
+  requires isValidSortedIdSpansSpec(spans)
   requires isValidIdSpan(sp)
   requires |spans| > 0 ==> idSpanLess(spans[|spans| - 1], sp)
-  ensures isValidSortedIdSpans(spans + [sp])
+  ensures isValidSortedIdSpansSpec(spans + [sp])
   ensures forall x: FugueId ::
     idInSpansLinearFrom(spans + [sp], x, 0) <==>
       (idInSpansLinearFrom(spans, x, 0) || idInSpan(sp, x))
@@ -180,7 +180,7 @@ lemma UnpackOpFromPrefixStep(p: PackedOp, k: int)
 lemma UnpackOpFromSafe(p: PackedOp, k: int)
   requires isValidPackedOp(p)
   requires 0 <= k <= packedOpLogicalLen(p)
-  ensures allSafeFugueOps(unpackOpFrom(p, k))
+  ensures allSafeFugueOpsSpec(unpackOpFrom(p, k))
   decreases packedOpLogicalLen(p) - k
 {
   var s := unpackOpFrom(p, k);
@@ -194,10 +194,10 @@ lemma UnpackOpFromSafe(p: PackedOp, k: int)
 }
 
 lemma UnpackLogSpecPrefix(log: seq<PackedOp>, i: int)
-  requires isValidPackedLog(log)
+  requires isValidPackedLogSpec(log)
   requires 0 <= i <= |log|
   requires allValidPackedOpsFrom(log, i)
-  ensures isValidPackedLog(log[..i])
+  ensures isValidPackedLogSpec(log[..i])
   ensures unpackLogSpec(log, 0) == unpackLogSpec(log[..i], 0) + unpackLogSpec(log, i)
 {
   AllValidPackedOpsChar(log, 0);
@@ -211,7 +211,7 @@ lemma UnpackLogSpecPrefix(log: seq<PackedOp>, i: int)
 lemma UnpackLogSpecSlice(log: seq<PackedOp>, idx: int)
   requires 0 <= idx <= |log|
   requires allValidPackedOpsFrom(log, idx)
-  ensures isValidPackedLog(log[idx..])
+  ensures isValidPackedLogSpec(log[idx..])
   ensures unpackLogSpec(log, idx) == unpackLogSpec(log[idx..], 0)
   decreases |log| - idx
 {
@@ -229,7 +229,7 @@ lemma UnpackLogSpecSlice(log: seq<PackedOp>, idx: int)
 lemma UnpackLogSpecShift(log: seq<PackedOp>, idx: int)
   requires 0 <= idx <= |log|
   requires allValidPackedOpsFrom(log, idx)
-  ensures isValidPackedLog(log[idx..])
+  ensures isValidPackedLogSpec(log[idx..])
   ensures unpackLogSpec(log, idx) == unpackLogSpec(log[idx..], 0)
   decreases |log| - idx
 {
@@ -245,8 +245,8 @@ lemma UnpackLogSpecShift(log: seq<PackedOp>, idx: int)
 }
 
 lemma UnpackLogSpecConcat(a: seq<PackedOp>, b: seq<PackedOp>)
-  requires isValidPackedLog(a) && isValidPackedLog(b)
-  ensures isValidPackedLog(a + b)
+  requires isValidPackedLogSpec(a) && isValidPackedLogSpec(b)
+  ensures isValidPackedLogSpec(a + b)
   ensures unpackLogSpec(a + b, 0) == unpackLogSpec(a, 0) + unpackLogSpec(b, 0)
   decreases |a|
 {
@@ -269,8 +269,8 @@ lemma UnpackLogSpecConcat(a: seq<PackedOp>, b: seq<PackedOp>)
 }
 
 lemma UnpackLogSpecAppend(log: seq<PackedOp>, p: PackedOp)
-  requires isValidPackedLog(log) && isValidPackedOp(p)
-  ensures isValidPackedLog(log + [p])
+  requires isValidPackedLogSpec(log) && isValidPackedOp(p)
+  ensures isValidPackedLogSpec(log + [p])
   ensures unpackLogSpec(log + [p], 0) == unpackLogSpec(log, 0) + unpackOpFrom(p, 0)
 {
   AllValidPackedOpsChar([p], 0);
@@ -281,7 +281,7 @@ lemma UnpackLogSpecAppend(log: seq<PackedOp>, p: PackedOp)
 lemma UnpackLogSpecSafe(log: seq<PackedOp>, idx: int)
   requires 0 <= idx <= |log|
   requires allValidPackedOpsFrom(log, idx)
-  ensures allSafeFugueOps(unpackLogSpec(log, idx))
+  ensures allSafeFugueOpsSpec(unpackLogSpec(log, idx))
   decreases |log| - idx
 {
   AllValidPackedOpsChar(log, idx);
@@ -329,7 +329,7 @@ lemma ExtendPackedOpUnpack(prev: PackedOp, op: FugueOp, maxRunLen: int)
 
 /** Theorem R1.1: `packLog` followed by `unpackLog` is an exact lossless identity. */
 method UnpackPackRoundTrip(ops: seq<FugueOp>, maxRunLen: int)
-  requires allSafeFugueOps(ops) && maxRunLen >= 1
+  requires allSafeFugueOpsSpec(ops) && maxRunLen >= 1
   ensures true
 {
   var packed := packLog(ops, maxRunLen);
@@ -339,8 +339,8 @@ method UnpackPackRoundTrip(ops: seq<FugueOp>, maxRunLen: int)
 
 /** Theorem R1.2: Bounded incremental append refines exact log concatenation. */
 lemma AppendPackedOpRefinesConcat(log: seq<PackedOp>, op: FugueOp, maxCoalesceLen: int)
-  requires isValidPackedLog(log) && isSafeFugueOp(op) && maxCoalesceLen >= 1
-  ensures isValidPackedLog(appendPackedOp(log, op, maxCoalesceLen))
+  requires isValidPackedLogSpec(log) && isSafeFugueOp(op) && maxCoalesceLen >= 1
+  ensures isValidPackedLogSpec(appendPackedOp(log, op, maxCoalesceLen))
   ensures unpackLogSpec(appendPackedOp(log, op, maxCoalesceLen), 0) == unpackLogSpec(log, 0) + [op]
 {
   appendPackedOp_ensures(log, op, maxCoalesceLen);
@@ -348,7 +348,7 @@ lemma AppendPackedOpRefinesConcat(log: seq<PackedOp>, op: FugueOp, maxCoalesceLe
 
 /** Theorem R1.3: Linear compaction preserves the exact unpacked operation sequence. */
 method CompactPackedLogPreservesUnpack(log: seq<PackedOp>, maxRunLen: int)
-  requires isValidPackedLog(log) && maxRunLen >= 1
+  requires isValidPackedLogSpec(log) && maxRunLen >= 1
   ensures true
 {
   var compacted := compactPackedLog(log, maxRunLen);
@@ -359,7 +359,7 @@ method CompactPackedLogPreservesUnpack(log: seq<PackedOp>, maxRunLen: int)
 
 /** Theorem R1.4: Logical operation count equals unpacked length (independent of compression). */
 method PackedLogLogicalLenExact(log: seq<PackedOp>)
-  requires isValidPackedLog(log)
+  requires isValidPackedLogSpec(log)
   ensures true
 {
   var n := packedLogLogicalLen(log);
@@ -369,10 +369,24 @@ method PackedLogLogicalLenExact(log: seq<PackedOp>)
 
 /** Theorem R1.5: `packSortedIdsToSpans` + binary search `isIdInIdSpans` preserve exact membership. */
 method PackSortedIdsMembershipExact(ids: seq<FugueId>, x: FugueId)
-  requires isValidSortedIds(ids)
+  requires isValidSortedIdsSpec(ids)
   ensures true
 {
   var spans := packSortedIdsToSpans(ids);
   var found := isIdInIdSpans(spans, x);
   assert found == idInIdsLinearFrom(ids, x, 0);
+}
+
+/** Theorem R1.6: Iterative stack-safe validators agree identically with their recursive specs. */
+method IterativeValidatorsExact(spans: seq<IdSpan>, ids: seq<FugueId>, log: seq<PackedOp>, ops: seq<FugueOp>)
+  ensures true
+{
+  var okSpans := isValidSortedIdSpans(spans);
+  assert okSpans == isValidSortedIdSpansSpec(spans);
+  var okIds := isValidSortedIds(ids);
+  assert okIds == isValidSortedIdsSpec(ids);
+  var okLog := isValidPackedLog(log);
+  assert okLog == isValidPackedLogSpec(log);
+  var okOps := allSafeFugueOps(ops);
+  assert okOps == allSafeFugueOpsSpec(ops);
 }

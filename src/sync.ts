@@ -36,6 +36,7 @@ import {
   isIdInIdSpans,
   isValidPackedLog,
   isValidSortedIdSpans,
+  packedOpLogicalLen,
   packLog,
   packSortedIdsToSpans,
   unpackLog,
@@ -48,6 +49,7 @@ import {
   encodeIdSpans,
   encodePackedLog,
   fromWireSyncState,
+  isSingleCodePoint,
   parseFugueOps,
   parseIdSpanPair,
   parsePackedLog,
@@ -1860,7 +1862,12 @@ export class SyncRoom<TMeta = unknown> {
     return room
   }
 
-  /** Rehydrate a `SyncRoom` from persisted compressed `PackedOp[]` batches (`v0.3` R1). */
+  /**
+   * Rehydrate a `SyncRoom` from persisted compressed `PackedOp[]` batches (`v0.3` R1).
+   * Strictly validates every run (bounds, no root-left, valid Unicode scalar values, and
+   * `maxNodes` capacity) and replays the complete history atomically via `applyBatchChecked`
+   * (rejecting missing parents and conflicting duplicate insertions).
+   */
   static fromPackedBatches<TMeta = unknown>(
     batches: Iterable<readonly PackedOp[]>,
     options: SyncRoomOptions<TMeta>,
@@ -1872,11 +1879,42 @@ export class SyncRoom<TMeta = unknown> {
       if (!isValidPackedLog(arr)) {
         throw new Error("Invalid PackedOp batch in SyncRoom.fromPackedBatches")
       }
+      for (let i = 0; i < arr.length; i++) {
+        const op = arr[i]
+        const logicalLen = packedOpLogicalLen(op)
+        if (logicalLen >= room.maxNodes) {
+          throw new Error(
+            `PackedOp batch exceeds room document size limit (${room.maxNodes} nodes)`,
+          )
+        }
+        if (op.tag === "insertRun") {
+          if (op.parent.replica === 0 && op.parent.counter === 0 && op.side === "left") {
+            throw new Error("Invalid PackedOp batch: root cannot have a left child")
+          }
+          for (let k = 0; k < op.values.length; k++) {
+            if (!isSingleCodePoint(op.values[k])) {
+              throw new Error(
+                "Invalid PackedOp batch: insertRun requires valid Unicode scalar values",
+              )
+            }
+          }
+        }
+      }
       const unpacked = unpackLog(arr)
       for (let i = 0; i < unpacked.length; i++) allOps.push(unpacked[i])
     }
     if (allOps.length > 0) {
-      room.doc.applyRemoteOps(allOps)
+      const checked = room.doc.applyBatchChecked(allOps)
+      if (!checked.ok) {
+        throw new Error(
+          "Invalid PackedOp history in SyncRoom.fromPackedBatches: non-causal or conflicting ops",
+        )
+      }
+      if (room.doc.nodeCount > room.maxNodes) {
+        throw new Error(
+          `PackedOp history exceeds room document size limit (${room.maxNodes} nodes)`,
+        )
+      }
     }
     return room
   }

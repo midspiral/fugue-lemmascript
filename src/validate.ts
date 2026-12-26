@@ -7,6 +7,14 @@
  */
 
 import type { CursorAnchor, FugueId, FugueOp, Side, VerifiedSyncState } from "./fugue.js"
+import {
+  idSpanLess,
+  isValidIdSpan,
+  isValidPackedOp,
+  packedOpLogicalLen,
+  type IdSpan,
+  type PackedOp,
+} from "./fugue_log.js"
 import type { SyncState } from "./doc.js"
 
 const MAX_SAFE_ID = Number.MAX_SAFE_INTEGER
@@ -58,6 +66,240 @@ export function isSingleCodePoint(value: string): boolean {
   // Length 2 must be a valid UTF-16 surrogate pair representing one astral code point
   const second = value.charCodeAt(1)
   return first >= 0xd800 && first <= 0xdbff && second >= 0xdc00 && second <= 0xdfff
+}
+
+/**
+ * Strictly split a string into valid Unicode scalar values (1 code point per element).
+ * Returns `null` if the string contains any lone UTF-16 surrogate (`0xD800..0xDFFF`).
+ */
+export function splitUnicodeScalarsStrict(text: string): string[] | null {
+  if (typeof text !== "string") return null
+  const out: string[] = []
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= text.length) return null
+      const low = text.charCodeAt(i + 1)
+      if (low < 0xdc00 || low > 0xdfff) return null
+      out.push(text.slice(i, i + 2))
+      i += 1
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return null
+    } else {
+      out.push(text[i])
+    }
+  }
+  return out
+}
+
+/** Compact JSON tuple encoding of an `IdSpan`: `[replica, start, len]`. */
+export type WireIdSpan = [replica: number, start: number, len: number]
+
+/** Compact pair of sorted, disjoint insert and delete `IdSpan` tuples. */
+export interface WireIdSpanPair {
+  i: WireIdSpan[]
+  d: WireIdSpan[]
+}
+
+/**
+ * Compact JSON tuple encoding of a `PackedOp` (`v3` / R1 format):
+ *   - Insert run: `["i", replica, counter, parentReplica, parentCounter, "l" | "r", text]`
+ *   - Delete run: `["d", replica, start, len, 1 | -1]`
+ *
+ * `text` is the concatenation of `values` as valid Unicode scalar values (lone surrogates
+ * are strictly rejected on both encode and decode).
+ */
+export type WirePackedOp =
+  | ["i", number, number, number, number, "l" | "r", string]
+  | ["d", number, number, number, 1 | -1]
+
+/** Encode a validated `IdSpan` as a compact `[replica, start, len]` tuple. */
+export function encodeIdSpan(span: IdSpan): WireIdSpan {
+  if (!isValidIdSpan(span)) {
+    throw new Error(`Invalid IdSpan: ${JSON.stringify(span)}`)
+  }
+  return [span.replica, span.start, span.len]
+}
+
+/** Encode a list of validated `IdSpan`s as compact JSON tuples. */
+export function encodeIdSpans(spans: readonly IdSpan[]): WireIdSpan[] {
+  const out: WireIdSpan[] = new Array(spans.length)
+  for (let i = 0; i < spans.length; i++) {
+    out[i] = encodeIdSpan(spans[i])
+  }
+  return out
+}
+
+/** Encode a validated `PackedOp` as a compact `WirePackedOp` tuple (strict Unicode scalar values). */
+export function encodePackedOp(op: PackedOp): WirePackedOp {
+  if (!isValidPackedOp(op)) {
+    throw new Error("Invalid PackedOp")
+  }
+  if (op.tag === "insertRun") {
+    if (op.parent.replica === 0 && op.parent.counter === 0 && op.side === "left") {
+      throw new Error("Invalid PackedOp: root cannot have a left child")
+    }
+    for (let i = 0; i < op.values.length; i++) {
+      if (!isSingleCodePoint(op.values[i])) {
+        throw new Error("Invalid PackedOp: insertRun requires valid Unicode scalar values")
+      }
+    }
+    return [
+      "i",
+      op.id.replica,
+      op.id.counter,
+      op.parent.replica,
+      op.parent.counter,
+      op.side === "left" ? "l" : "r",
+      op.values.join(""),
+    ]
+  }
+  return ["d", op.replica, op.start, op.len, op.step as 1 | -1]
+}
+
+/** Encode a `PackedOp[]` log as compact `WirePackedOp[]` JSON tuples. */
+export function encodePackedLog(log: readonly PackedOp[]): WirePackedOp[] {
+  const out: WirePackedOp[] = new Array(log.length)
+  for (let i = 0; i < log.length; i++) {
+    out[i] = encodePackedOp(log[i])
+  }
+  return out
+}
+
+/** Strict parser for a single `[replica, start, len]` `WireIdSpan` tuple. */
+export function parseIdSpan(raw: unknown): IdSpan | null {
+  if (!Array.isArray(raw) || raw.length !== 3) return null
+  const replica = raw[0]
+  const start = raw[1]
+  const len = raw[2]
+  if (!isSafePosInt(replica) || !isSafePosInt(start) || !isSafePosInt(len)) {
+    return null
+  }
+  const span: IdSpan = { replica, start, len }
+  return isValidIdSpan(span) ? span : null
+}
+
+/**
+ * Strict parser for a sorted, disjoint `WireIdSpan[]` array (`isValidSortedIdSpans`),
+ * enforcing both span count and overflow-safe logical ID count bounds.
+ */
+export function parseSortedIdSpans(
+  raw: unknown,
+  opts: { maxLogicalIds?: number; maxSpans?: number } = {},
+): { spans: IdSpan[]; totalLogicalIds: number } | null {
+  if (!Array.isArray(raw)) return null
+  const maxLogicalIds = opts.maxLogicalIds ?? 1_000_000
+  const maxSpans = opts.maxSpans ?? maxLogicalIds
+  if (raw.length > maxSpans) return null
+  const spans: IdSpan[] = new Array(raw.length)
+  let totalLogicalIds = 0
+  for (let i = 0; i < raw.length; i++) {
+    const sp = parseIdSpan(raw[i])
+    if (!sp) return null
+    if (sp.len > maxLogicalIds - totalLogicalIds) return null
+    if (i > 0 && !idSpanLess(spans[i - 1], sp)) return null
+    totalLogicalIds += sp.len
+    spans[i] = sp
+  }
+  return { spans, totalLogicalIds }
+}
+
+/** Strict parser for a `{ i: WireIdSpan[], d: WireIdSpan[] }` pair. */
+export function parseIdSpanPair(
+  raw: unknown,
+  opts: { maxLogicalIds?: number; maxSpans?: number } = {},
+): { inserts: IdSpan[]; deletes: IdSpan[]; totalLogicalIds: number } | null {
+  if (!isPlainRecord(raw)) return null
+  const maxLogicalIds = opts.maxLogicalIds ?? 1_000_000
+  const maxSpans = opts.maxSpans ?? maxLogicalIds
+  const ins = parseSortedIdSpans(raw.i, { maxLogicalIds, maxSpans })
+  if (!ins) return null
+  const del = parseSortedIdSpans(raw.d, {
+    maxLogicalIds: maxLogicalIds - ins.totalLogicalIds,
+    maxSpans,
+  })
+  if (!del) return null
+  return {
+    inserts: ins.spans,
+    deletes: del.spans,
+    totalLogicalIds: ins.totalLogicalIds + del.totalLogicalIds,
+  }
+}
+
+/** Strict parser for a single `WirePackedOp` tuple (validates scalar values, overflow bounds, and logical length). */
+export function parsePackedOp(
+  raw: unknown,
+  opts: { maxLogicalOps?: number } = {},
+): PackedOp | null {
+  if (!Array.isArray(raw)) return null
+  const maxLogicalOps = opts.maxLogicalOps ?? 1_000_000
+  if (raw[0] === "i") {
+    if (raw.length !== 7) return null
+    const replica = raw[1]
+    const counter = raw[2]
+    const parentReplica = raw[3]
+    const parentCounter = raw[4]
+    const sideCode = raw[5]
+    const text = raw[6]
+    if (!isSafePosInt(replica) || !isSafePosInt(counter)) return null
+    const parentIsRoot = parentReplica === 0 && parentCounter === 0
+    if (!parentIsRoot && (!isSafePosInt(parentReplica) || !isSafePosInt(parentCounter))) {
+      return null
+    }
+    if (sideCode !== "l" && sideCode !== "r") return null
+    const side: Side = sideCode === "l" ? "left" : "right"
+    if (parentIsRoot && side === "left") return null
+    if (typeof text !== "string" || text.length === 0) return null
+    // Reject oversized text before splitting into per-code-point strings
+    if (text.length > maxLogicalOps * 2) return null
+    const values = splitUnicodeScalarsStrict(text)
+    if (!values || values.length === 0 || values.length > maxLogicalOps) return null
+    const op: PackedOp = {
+      tag: "insertRun",
+      id: { replica, counter },
+      parent: { replica: parentReplica, counter: parentCounter },
+      side,
+      values,
+    }
+    return isValidPackedOp(op) ? op : null
+  }
+  if (raw[0] === "d") {
+    if (raw.length !== 5) return null
+    const replica = raw[1]
+    const start = raw[2]
+    const len = raw[3]
+    const step = raw[4]
+    if (!isSafePosInt(replica) || !isSafePosInt(start) || !isSafePosInt(len)) return null
+    if (step !== 1 && step !== -1) return null
+    if (len > maxLogicalOps) return null
+    const op: PackedOp = { tag: "deleteRun", replica, start, len, step }
+    return isValidPackedOp(op) ? op : null
+  }
+  return null
+}
+
+/**
+ * Strict parser for a `WirePackedOp[]` log enforcing the **logical** operation count limit
+ * (`sum(packedOpLogicalLen(op)) <= maxOps`, independent of compression).
+ */
+export function parsePackedLog(
+  raw: unknown,
+  opts: { maxOps?: number } = {},
+): PackedOp[] | null {
+  if (!Array.isArray(raw)) return null
+  const maxOps = opts.maxOps ?? 1_000_000
+  if (raw.length > maxOps) return null
+  const out: PackedOp[] = new Array(raw.length)
+  let totalLogicalOps = 0
+  for (let i = 0; i < raw.length; i++) {
+    const remaining = maxOps - totalLogicalOps
+    if (remaining <= 0) return null
+    const op = parsePackedOp(raw[i], { maxLogicalOps: remaining })
+    if (!op) return null
+    totalLogicalOps += packedOpLogicalLen(op)
+    out[i] = op
+  }
+  return out
 }
 
 /** Strict parser for a `FugueId` from untrusted JSON. */

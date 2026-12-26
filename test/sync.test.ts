@@ -19,11 +19,14 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import {
   FugueDoc,
+  SYNC_CLIENT_SNAPSHOT_VERSION,
   SyncClient,
   SyncRoom,
   coalesceNextWireBatch,
+  fugueOpKey,
   generateReplicaId,
   isValidTree,
+  packLog,
   parseClientMessage,
   parseServerMessage,
   type FugueOp,
@@ -773,8 +776,11 @@ test("Review Round 3 regressions: roomId/roomEpoch mismatch, post-rejection resy
     }
   }
 
-  // 4. Legacy v3/v4 SyncClient snapshots (which shared replica 999999999) are rejected
+  // 4. Legacy v3/v4/v5 SyncClient snapshots are rejected (v0.3 clean break to version 6)
   {
+    assert.throws(() =>
+      SyncClient.load(JSON.stringify({ version: 5, roomId: "r", committedOps: [], unsyncedOps: [] })),
+    )
     assert.throws(() =>
       SyncClient.load(JSON.stringify({ version: 4, committedOps: [], unsyncedOps: [] })),
     )
@@ -1308,21 +1314,23 @@ test("Review Round 5 regressions: onRemoteOps requires connected, SyncClient req
     assert.throws(() => new SyncClient({ roomId: "" }))
     assert.throws(() => new SyncClient({} as unknown as { roomId: string }))
     assert.throws(() =>
-      SyncClient.load(JSON.stringify({ version: 5, committedOps: [], unsyncedOps: [] })),
-    )
-    assert.throws(() =>
-      SyncClient.load(JSON.stringify({ version: 5, roomId: "", committedOps: [], unsyncedOps: [] })),
+      SyncClient.load(JSON.stringify({ version: 6, causalLog: [], unacked: { i: [], d: [] } })),
     )
     assert.throws(() =>
       SyncClient.load(
-        JSON.stringify({ version: 5, roomId: "note-1", committedOps: [], unsyncedOps: [] }),
+        JSON.stringify({ version: 6, roomId: "", causalLog: [], unacked: { i: [], d: [] } }),
+      ),
+    )
+    assert.throws(() =>
+      SyncClient.load(
+        JSON.stringify({ version: 6, roomId: "note-1", causalLog: [], unacked: { i: [], d: [] } }),
         { roomId: "" },
       ),
     )
 
     // Snapshot without roomId succeeds ONLY when options.roomId provides a non-empty roomId
     const loadedFromOpt = SyncClient.load(
-      JSON.stringify({ version: 5, committedOps: [], unsyncedOps: [] }),
+      JSON.stringify({ version: 6, causalLog: [], unacked: { i: [], d: [] } }),
       { roomId: "note-1" },
     )
     assert.equal(loadedFromOpt.getRoomId(), "note-1")
@@ -1431,11 +1439,11 @@ test("Review Round 5 regressions: onRemoteOps requires connected, SyncClient req
     assert.throws(() =>
       SyncClient.load(
         JSON.stringify({
-          version: 5,
+          version: 6,
           roomId: "persist-recovery",
           rejectedRecoveryText: 123,
-          committedOps: [],
-          unsyncedOps: [],
+          causalLog: [],
+          unacked: { i: [], d: [] },
         }),
       ),
     )
@@ -1483,9 +1491,9 @@ test("Review Round 5 regressions: onRemoteOps requires connected, SyncClient req
     assert.equal(filledEpoch.getRoomEpoch(), "ep-1")
 
     const noRoomOrEpochSnap = JSON.stringify({
-      version: 5,
-      committedOps: [],
-      unsyncedOps: [],
+      version: 6,
+      causalLog: [],
+      unacked: { i: [], d: [] },
     })
     const filledBoth = SyncClient.load(noRoomOrEpochSnap, {
       roomId: "note-1",
@@ -1687,10 +1695,18 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     assert.equal(peerRes.applied, 1)
     assert.equal(peerRes.opsToSend.length, 1)
     assert.equal(tabB.hasUnsyncedOps(), true)
-    // Snapshot MUST keep 'A' in unsyncedOps (NOT committedOps!) until acked
-    const parsedSnap = JSON.parse(tabB.save()) as { committedOps: FugueOp[]; unsyncedOps: FugueOp[] }
-    assert.equal(parsedSnap.committedOps.length, 0)
-    assert.equal(parsedSnap.unsyncedOps.length, 1)
+    // Snapshot MUST keep 'A' in unacked (NOT committed!) until acked
+    const parsedSnap = JSON.parse(tabB.save()) as {
+      version: number
+      causalLog: unknown[]
+      unacked: { i: unknown[]; d: unknown[] }
+    }
+    assert.equal(parsedSnap.version, 6)
+    assert.equal(parsedSnap.causalLog.length, 1)
+    assert.equal(parsedSnap.unacked.i.length, 1)
+    assert.equal(parsedSnap.unacked.d.length, 0)
+    assert.equal(tabB.getCommittedOpLog().length, 0)
+    assert.equal(tabB.getUnsyncedOps().length, 1)
 
     // Tab B forwards Tab A's op, then Tab A closes, then Tab B appends 'B'
     deliverChunks(room, "b", tabB, peerRes.chunks)
@@ -2319,5 +2335,398 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     assert.equal(pc.peekUndoInsertCount(), 1, "undoing replace(1 -> 2) re-inserts 1 node")
     pc.undo()
     assert.equal(pc.peekRedoInsertCount(), 2, "redoing replace(1 -> 2) re-inserts 2 nodes")
+  }
+})
+
+test("R1 acceptance: History A vs. History B replacement atomicity (in-memory & save/load), partial-group preservation, and non-causal committed-subset reload", () => {
+  // 1. Exact reviewer History A vs. History B repro (both in-memory AND across save()/load()!):
+  //    Start with "x", maxNodes = 5 (root + x = 2, room for 3 more), maxOpsPerMessage = 3.
+  //    History A: insert "pq", then replace "x" -> "AB"  => server MUST end with "pqx" (recovery "AB")
+  //    History B: insert "pqA", then replace "x" -> "B"  => server MUST end with "pqAx" (recovery "B")
+  const runHistory = (variant: "A" | "B", viaSaveLoad: boolean) => {
+    const room = new SyncRoom({ roomId: `hist-${variant}-${viaSaveLoad}`, maxNodes: 5, maxOpsPerMessage: 3 })
+    const seed = new SyncClient({ roomId: room.getRoomId(), replicaId: 10 })
+    connectClient(room, "seed", seed)
+    deliverChunks(room, "seed", seed, seed.insert(0, "x").chunks)
+    assert.equal(room.getText(), "x")
+
+    let client = new SyncClient({ roomId: room.getRoomId(), replicaId: 20 })
+    connectClient(room, "c1", client)
+    assert.equal(client.getText(), "x")
+    client.onDisconnect()
+    room.disconnect("c1")
+
+    if (variant === "A") {
+      client.insert(0, "pq")
+      client.replace(2, 1, "AB")
+    } else {
+      client.insert(0, "pqA")
+      client.replace(3, 1, "B")
+    }
+    assert.equal(client.getText(), "pqAB")
+    assert.equal(client.getAtomicGroupCount(), 1)
+
+    const saved = client.save()
+    if (viaSaveLoad) {
+      client = SyncClient.load(saved, { replicaId: 21 })
+      assert.equal(client.getText(), "pqAB")
+      assert.equal(client.getAtomicGroupCount(), 1)
+    }
+
+    const w = connectClient(room, "c2", client)
+    assert.deepEqual(
+      w.chunks.map((c) => c.length),
+      variant === "A" ? [2, 3] : [3, 2],
+      `History ${variant} (viaSaveLoad=${viaSaveLoad}) must preserve atomic replacement boundary!`,
+    )
+
+    for (const chunk of w.chunks) {
+      const res = room.handleOps("c2", chunk)
+      if (!res.ok) {
+        assert.ok(res.rejected)
+        client.onRejected(res.rejected!)
+        break
+      }
+      client.onAck(res.ack.keys)
+    }
+
+    return {
+      roomText: room.getText(),
+      recoveryText: client.getRejectedRecoveryText(),
+      saved: JSON.parse(saved) as {
+        version: number
+        causalLog: unknown[]
+        unacked: { i: unknown[]; d: unknown[] }
+        atomicGroups?: Array<{ i: unknown[]; d: unknown[] }>
+      },
+    }
+  }
+
+  const aMem = runHistory("A", false)
+  const aDisk = runHistory("A", true)
+  const bMem = runHistory("B", false)
+  const bDisk = runHistory("B", true)
+
+  assert.equal(aMem.roomText, "pqx")
+  assert.equal(aMem.recoveryText, "AB")
+  assert.equal(aDisk.roomText, "pqx")
+  assert.equal(aDisk.recoveryText, "AB")
+
+  assert.equal(bMem.roomText, "pqAx")
+  assert.equal(bMem.recoveryText, "B")
+  assert.equal(bDisk.roomText, "pqAx")
+  assert.equal(bDisk.recoveryText, "B")
+
+  // Both histories produce IDENTICAL causalLog and unacked, differing ONLY in atomicGroups!
+  assert.equal(aDisk.saved.version, SYNC_CLIENT_SNAPSHOT_VERSION)
+  assert.deepEqual(aDisk.saved.causalLog, bDisk.saved.causalLog)
+  assert.deepEqual(aDisk.saved.unacked, bDisk.saved.unacked)
+  assert.notDeepEqual(aDisk.saved.atomicGroups, bDisk.saved.atomicGroups)
+
+  // 2. Atomic group boundaries MUST be preserved through ack filtering, remote confirmation,
+  //    save/load, and reconnect even when ONLY inserts OR ONLY deletes remain in the group!
+  {
+    // 2a. Insert-only remaining group (peer deletes 'x' on server before client reconnects)
+    const room = new SyncRoom({ roomId: "group-insert-only", maxNodes: 5, maxOpsPerMessage: 3 })
+    const peer = new SyncClient({ roomId: "group-insert-only", replicaId: 10 })
+    connectClient(room, "peer", peer)
+    deliverChunks(room, "peer", peer, peer.insert(0, "x").chunks)
+
+    let client = new SyncClient({ roomId: "group-insert-only", replicaId: 20 })
+    connectClient(room, "c1", client)
+    client.onDisconnect()
+    room.disconnect("c1")
+
+    client.insert(0, "pq") // plain: 2 inserts
+    client.replace(2, 1, "AB") // atomic group: {I(A), I(B), D(x)}
+
+    // Meanwhile peer deletes 'x' on server -> server already knows D(x)!
+    deliverChunks(room, "peer", peer, peer.delete(0, 1).chunks)
+    assert.equal(room.getText(), "")
+    assert.equal(room.getNodeCount(), 2) // root + tombstoned x
+
+    // Client reloads and reconnects -> serverSyncState filters out D(x), leaving insert-only {I(A), I(B)}!
+    client = SyncClient.load(client.save(), { replicaId: 21 })
+    const w = connectClient(room, "c2", client)
+    assert.equal(client.getAtomicGroupCount(), 1, "insert-only remaining atomic group MUST survive welcome filtering!")
+    assert.deepEqual(
+      w.chunks.map((c) => c.length),
+      [2, 2],
+      "insert-only remaining group {I(A), I(B)} MUST NOT be split into [3, 1]!",
+    )
+
+    // Deliver against maxNodes = 5: [I(p), I(q)] commits (4 nodes), [I(A), I(B)] rejects atomically (6 > 5)!
+    for (const chunk of w.chunks) {
+      const res = room.handleOps("c2", chunk)
+      if (!res.ok) {
+        assert.ok(res.rejected)
+        client.onRejected(res.rejected!)
+        break
+      }
+      client.onAck(res.ack.keys)
+    }
+    assert.equal(room.getText(), "pq", "insert-only remaining group rejected atomically -> no half-committed 'pqA'!")
+    assert.equal(client.getRejectedRecoveryText(), "AB")
+
+    // 2b. Partial onAck removes D(x), leaving insert-only {I(A), I(B)} -> survives save/load & reconnect!
+    const cAck = new SyncClient({ roomId: "group-ack-ins", replicaId: 30 })
+    const roomAck = new SyncRoom({ roomId: "group-ack-ins", maxOpsPerMessage: 3 })
+    const seedAck = new SyncClient({ roomId: "group-ack-ins", replicaId: 31 })
+    connectClient(roomAck, "s", seedAck)
+    deliverChunks(roomAck, "s", seedAck, seedAck.insert(0, "x").chunks)
+    connectClient(roomAck, "c", cAck)
+    cAck.onDisconnect()
+    cAck.insert(0, "pq")
+    const repOps = cAck.replace(2, 1, "AB").ops
+    const delOp = repOps.find((op) => op.tag === "delete")!
+    cAck.onAck([fugueOpKey(delOp)])
+    assert.equal(cAck.getAtomicGroupCount(), 1, "onAck leaving insert-only group MUST preserve group!")
+    const snapInsOnly = JSON.parse(cAck.save()) as { atomicGroups?: Array<{ i: unknown[]; d: unknown[] }> }
+    assert.equal(snapInsOnly.atomicGroups?.length, 1)
+    assert.equal(snapInsOnly.atomicGroups![0].i.length, 1)
+    assert.equal(snapInsOnly.atomicGroups![0].d.length, 0)
+    const reloadedInsOnly = SyncClient.load(cAck.save(), { replicaId: 32 })
+    assert.equal(reloadedInsOnly.getAtomicGroupCount(), 1)
+    // Peer deletes 'x' on server so reconnect delta contains only [I(p), I(q), I(A), I(B)]
+    deliverChunks(roomAck, "s", seedAck, seedAck.delete(0, 1).chunks)
+    const wInsOnly = connectClient(roomAck, "c2", reloadedInsOnly)
+    assert.deepEqual(wInsOnly.chunks.map((c) => c.length), [2, 2])
+  }
+
+  {
+    // 2c. Delete-only remaining group: I(A) is confirmed via onAck / server, leaving {D(x), D(y)}!
+    const room = new SyncRoom({ roomId: "group-del-only", maxOpsPerMessage: 3 })
+    const seed = new SyncClient({ roomId: "group-del-only", replicaId: 40 })
+    connectClient(room, "s", seed)
+    deliverChunks(room, "s", seed, seed.insert(0, "pqxy").chunks)
+
+    const client = new SyncClient({ roomId: "group-del-only", replicaId: 41 })
+    connectClient(room, "c1", client)
+    client.onDisconnect()
+    room.disconnect("c1")
+
+    client.delete(0, 2) // plain: [D(p), D(q)]
+    const rep = client.replace(0, 2, "A") // atomic group: {I(A), D(x), D(y)}
+    const insA = rep.ops.find((op) => op.tag === "insert")!
+
+    // Suppose I(A) already reached server (e.g. via peer relay) and is acked locally!
+    const seedAckRes = room.handleOps("s", [insA])
+    assert.equal(seedAckRes.ok, true)
+    client.onAck([fugueOpKey(insA)])
+    assert.equal(client.getAtomicGroupCount(), 1, "onAck leaving delete-only group MUST preserve group!")
+
+    // Snapshot preserves delete-only atomic group { i: [], d: [...] } across save()/load()
+    const savedDelOnly = client.save()
+    const parsedDelOnly = JSON.parse(savedDelOnly) as { atomicGroups?: Array<{ i: unknown[]; d: unknown[] }> }
+    assert.equal(parsedDelOnly.atomicGroups?.length, 1)
+    assert.equal(parsedDelOnly.atomicGroups![0].i.length, 0)
+    assert.equal(parsedDelOnly.atomicGroups![0].d.length, 1)
+
+    const reloaded = SyncClient.load(savedDelOnly, { replicaId: 42 })
+    assert.equal(reloaded.getAtomicGroupCount(), 1)
+    const w = connectClient(room, "c2", reloaded)
+    assert.equal(reloaded.getAtomicGroupCount(), 1, "delete-only remaining group MUST survive onWelcome!")
+    assert.deepEqual(
+      w.chunks.map((c) => c.length),
+      [2, 2],
+      "delete-only remaining group {D(x), D(y)} MUST NOT be split into [3, 1]!",
+    )
+
+    // Once all ops of the group are acked, group is finally pruned to 0
+    deliverChunks(room, "c2", reloaded, w.chunks)
+    assert.equal(reloaded.getAtomicGroupCount(), 0)
+    assert.equal(room.getText(), "A")
+  }
+
+  {
+    // 2d. Deferred peer replacement drained on welcome when server already committed D(x):
+    //     remaining insert-only {I(A), I(B)} MUST still be tracked as an atomic group!
+    const room = new SyncRoom({ roomId: "defer-partial-group", maxNodes: 6, maxOpsPerMessage: 3 })
+    const peerP = new SyncClient({ roomId: "defer-partial-group", replicaId: 50 })
+    const tabA = new SyncClient({ roomId: "defer-partial-group", replicaId: 51 })
+    const tabB = new SyncClient({ roomId: "defer-partial-group", replicaId: 52 })
+    connectClient(room, "p", peerP)
+    connectClient(room, "a", tabA)
+    connectClient(room, "b", tabB)
+
+    // Seed "x" to all
+    deliverChunks(room, "p", peerP, peerP.insert(0, "x").chunks, [
+      { id: "a", client: tabA },
+      { id: "b", client: tabB },
+    ])
+    // peerP inserts "P" before "x" (delivered to tabA, withheld from tabB)
+    const insP = peerP.insert(0, "P")
+    const srvP = room.handleOps("p", insP.opsToSend)
+    assert.equal(srvP.ok, true)
+    if (!srvP.ok || !srvP.broadcast) throw new Error("expected P")
+    peerP.onAck(srvP.ack.keys)
+    tabA.onRemoteOps(srvP.broadcast.ops)
+
+    // tabB goes offline and makes a plain insert "pq"
+    tabB.onDisconnect()
+    room.disconnect("b")
+    tabB.insert(0, "pq")
+
+    // tabA replaces "x" -> "AB" (depends on P!) and sends over BC to tabB (deferred!)
+    const repAB = tabA.replace(1, 1, "AB")
+    assert.equal(tabB.applyLocalPeerOps("defer-partial-group", repAB.ops).deferred, true)
+
+    // Meanwhile peerP deletes "x" on server -> server already knows D(x)!
+    deliverChunks(room, "p", peerP, peerP.delete(1, 1).chunks)
+
+    // tabB reloads and reconnects -> welcome delivers P & D(x), drains repAB leaving insert-only {I(A), I(B)}!
+    const reloadedB = SyncClient.load(tabB.save(), { replicaId: 53 })
+    const w = connectClient(room, "b2", reloadedB)
+    assert.equal(reloadedB.getAtomicGroupCount(), 1)
+    assert.deepEqual(
+      w.chunks.map((c) => c.length),
+      [2, 2],
+      "Drained partial peer replacement MUST keep remaining insert-only {I(A), I(B)} isolated!",
+    )
+  }
+
+  // 3. Non-causal committed subset reload:
+  //    Full causal log is [X, Y], committed is [Y] (whose parent is X!), unacked is [X].
+  //    Single causalLog + unacked spans MUST reload cleanly in one pass with exact committed/unsynced split!
+  {
+    const opX: FugueOp = {
+      tag: "insert",
+      id: { replica: 100, counter: 1 },
+      parent: { replica: 0, counter: 0 },
+      side: "right",
+      value: "X",
+    }
+    const opY: FugueOp = {
+      tag: "insert",
+      id: { replica: 200, counter: 1 },
+      parent: { replica: 100, counter: 1 },
+      side: "right",
+      value: "Y",
+    }
+
+    // Construct live state where Alice has unacked [X] and receives Bob's committed [Y]
+    const room = new SyncRoom({ roomId: "non-causal-committed" })
+    const alice = new SyncClient({ roomId: "non-causal-committed", replicaId: 100 })
+    connectClient(room, "a", alice)
+    const xEdit = alice.insert(0, "X") // unacked locally (not yet sent/acked)
+    assert.deepEqual(xEdit.ops, [opX])
+    // Simulate Bob's dependent op Y arriving via broadcast before Alice's ack for X arrives
+    alice.onRemoteOps([opY])
+    assert.equal(alice.getText(), "XY")
+    assert.deepEqual(alice.getCommittedOpLog(), [opY])
+    assert.deepEqual(alice.getUnsyncedOps(), [opX])
+
+    // Save & load across v3 single causalLog snapshot
+    const saved = alice.save()
+    const reloaded = SyncClient.load(saved, { replicaId: 101 })
+    assert.equal(reloaded.getText(), "XY")
+    assert.deepEqual(reloaded.getCommittedOpLog(), [opY])
+    assert.deepEqual(reloaded.getUnsyncedOps(), [opX])
+    assert.equal(reloaded.getDoc().pendingCount, 0, "Single causalLog reload needs zero orphan buffering!")
+
+    // Reconnecting uploads X and Y cleanly
+    const w = connectClient(room, "a2", reloaded)
+    deliverChunks(room, "a2", reloaded, w.chunks)
+    assert.equal(room.getText(), "XY")
+  }
+
+  // 4. Strict v3 snapshot validation in SyncClient.load and FugueDoc.load
+  {
+    // Reject lone surrogate in causalLog
+    assert.throws(() =>
+      SyncClient.load(
+        JSON.stringify({
+          version: SYNC_CLIENT_SNAPSHOT_VERSION,
+          roomId: "strict",
+          causalLog: [["i", 1, 1, 0, 0, "r", "\uD83D"]],
+          unacked: { i: [], d: [] },
+        }),
+      ),
+    )
+    // Reject unacked ID not present in causalLog
+    assert.throws(() =>
+      SyncClient.load(
+        JSON.stringify({
+          version: SYNC_CLIENT_SNAPSHOT_VERSION,
+          roomId: "strict",
+          causalLog: [["i", 1, 1, 0, 0, "r", "a"]],
+          unacked: { i: [[1, 2, 1]], d: [] },
+        }),
+      ),
+    )
+    // Reject atomicGroups not a subset of unacked
+    assert.throws(() =>
+      SyncClient.load(
+        JSON.stringify({
+          version: SYNC_CLIENT_SNAPSHOT_VERSION,
+          roomId: "strict",
+          causalLog: [["i", 1, 1, 0, 0, "r", "ab"]],
+          unacked: { i: [[1, 1, 1]], d: [] },
+          atomicGroups: [{ i: [[1, 1, 2]], d: [] }],
+        }),
+      ),
+    )
+    // Reject non-causal causalLog (missing parent)
+    assert.throws(() =>
+      SyncClient.load(
+        JSON.stringify({
+          version: SYNC_CLIENT_SNAPSHOT_VERSION,
+          roomId: "strict",
+          causalLog: [["i", 1, 2, 1, 1, "r", "b"]],
+          unacked: { i: [], d: [] },
+        }),
+      ),
+    )
+    // Reject logical maxOps bypass via packed deleteRun
+    assert.throws(() =>
+      SyncClient.load(
+        JSON.stringify({
+          version: SYNC_CLIENT_SNAPSHOT_VERSION,
+          roomId: "strict",
+          causalLog: [["d", 1, 1, 500, 1]],
+          unacked: { i: [], d: [] },
+        }),
+        { maxOps: 100 },
+      ),
+    )
+    // Reject legacy version 1 FugueDoc snapshot and lone surrogate in version 2 FugueDoc snapshot
+    assert.throws(() =>
+      FugueDoc.load(JSON.stringify({ version: 1, replicaId: 1, counter: 0, ops: [] })),
+    )
+    assert.throws(() =>
+      FugueDoc.load(
+        JSON.stringify({
+          version: 2,
+          replicaId: 1,
+          counter: 1,
+          ops: [["i", 1, 1, 0, 0, "r", "\uD83D"]],
+        }),
+      ),
+    )
+  }
+
+  // 5. SyncRoom.fromPackedBatches & room.getPackedOpLog() round-trip and validation
+  {
+    const room = new SyncRoom({ roomId: "packed-room" })
+    const c = new SyncClient({ roomId: "packed-room", replicaId: 77 })
+    connectClient(room, "c", c)
+    deliverChunks(room, "c", c, c.insert(0, "hello 😀 world").chunks)
+    deliverChunks(room, "c", c, c.delete(6, 2).chunks)
+    const packed = room.getPackedOpLog()
+    assert.equal(packed.length, 2, "1 insertRun + 1 deleteRun")
+
+    const restored = SyncRoom.fromPackedBatches([packed], { roomId: "packed-room" })
+    assert.equal(restored.getText(), room.getText())
+    assert.deepEqual(restored.getOpLog(), room.getOpLog())
+
+    // Rejects invalid packed batch
+    assert.throws(() =>
+      SyncRoom.fromPackedBatches(
+        [[{ tag: "deleteRun", replica: 1, start: 1, len: 5, step: -1 }]],
+        { roomId: "packed-room" },
+      ),
+    )
+    // PackLog round-trip helper smoke check
+    assert.deepEqual(packLog(restored.getOpLog()), packed)
   }
 })

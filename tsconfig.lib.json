@@ -11,6 +11,7 @@
   "include": [
     "src/index.ts",
     "src/fugue.ts",
+    "src/fugue_log.ts",
     "src/doc.ts",
     "src/validate.ts",
     "src/sync.ts"

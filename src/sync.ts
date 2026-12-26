@@ -30,16 +30,43 @@ import {
   type FugueOp,
   type VerifiedSyncState,
 } from "./fugue.js"
+import {
+  DEFAULT_MAX_RUN_LEN,
+  fugueIdLess,
+  isIdInIdSpans,
+  isValidPackedLog,
+  isValidSortedIdSpans,
+  packLog,
+  packSortedIdsToSpans,
+  unpackLog,
+  type IdSpan,
+  type PackedOp,
+} from "./fugue_log.js"
 import { applyTextDiff, applyTextEdit, FugueDoc, type SyncState, type TextEditHint } from "./doc.js"
 import {
   chunkOps,
+  encodeIdSpans,
+  encodePackedLog,
   fromWireSyncState,
   parseFugueOps,
+  parseIdSpanPair,
+  parsePackedLog,
   parseSyncState,
+  type WireIdSpanPair,
+  type WirePackedOp,
 } from "./validate.js"
 
 /** Default chunk size for outbound op messages (prevents frame / batch-size rejections). */
 export const DEFAULT_OPS_CHUNK_SIZE = 1_000
+
+/** Current `SyncClient.save()` / `SyncClient.load()` snapshot format version (`v0.3` R1 clean break). */
+export const SYNC_CLIENT_SNAPSHOT_VERSION = 6
+
+/** Sorted, disjoint insert and delete ID spans (used for compact unacked & atomic-group metadata). */
+export interface IdSpanPair {
+  inserts: IdSpan[]
+  deletes: IdSpan[]
+}
 
 function hasMixedInsertAndDeleteOps(ops: readonly FugueOp[]): boolean {
   let hasInsert = false
@@ -50,6 +77,71 @@ function hasMixedInsertAndDeleteOps(ops: readonly FugueOp[]): boolean {
     if (hasInsert && hasDelete) return true
   }
   return false
+}
+
+function hasSelfCancellingDeleteOps(ops: readonly FugueOp[]): boolean {
+  let insertedIds: Set<string> | null = null
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i]
+    if (op.tag === "insert") {
+      if (!insertedIds) insertedIds = new Set<string>()
+      insertedIds.add(`${op.id.replica}:${op.id.counter}`)
+    }
+  }
+  if (!insertedIds) return false
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i]
+    if (op.tag === "delete" && insertedIds.has(`${op.target.replica}:${op.target.counter}`)) {
+      return true
+    }
+  }
+  return false
+}
+
+function parseOpKeyParts(key: string): { kind: "I" | "D"; id: FugueId } | null {
+  const first = key.indexOf(":")
+  if (first !== 1) return null
+  const kind = key[0]
+  if (kind !== "I" && kind !== "D") return null
+  const second = key.indexOf(":", 2)
+  if (second <= 2) return null
+  const replica = Number(key.slice(2, second))
+  const counter = Number(key.slice(second + 1))
+  if (!Number.isSafeInteger(replica) || replica <= 0 || !Number.isSafeInteger(counter) || counter <= 0) {
+    return null
+  }
+  return { kind, id: { replica, counter } }
+}
+
+function sortAndDedupIds(ids: FugueId[]): FugueId[] {
+  if (ids.length <= 1) return ids
+  ids.sort((a, b) => (fugueIdLess(a, b) ? -1 : a.replica === b.replica && a.counter === b.counter ? 0 : 1))
+  const out: FugueId[] = [ids[0]]
+  for (let i = 1; i < ids.length; i++) {
+    const prev = out[out.length - 1]
+    const cur = ids[i]
+    if (cur.replica !== prev.replica || cur.counter !== prev.counter) {
+      out.push(cur)
+    }
+  }
+  return out
+}
+
+function encodeOpKeysToSpanPair(keys: Iterable<string>): WireIdSpanPair {
+  const insertIds: FugueId[] = []
+  const deleteIds: FugueId[] = []
+  for (const key of keys) {
+    const parsed = parseOpKeyParts(key)
+    if (!parsed) continue
+    if (parsed.kind === "I") insertIds.push(parsed.id)
+    else deleteIds.push(parsed.id)
+  }
+  const iSpans = packSortedIdsToSpans(sortAndDedupIds(insertIds))
+  const dSpans = packSortedIdsToSpans(sortAndDedupIds(deleteIds))
+  return {
+    i: encodeIdSpans(iSpans),
+    d: encodeIdSpans(dSpans),
+  }
 }
 
 /**
@@ -227,9 +319,15 @@ export interface SyncClientOptions {
   roomId: string
   /** Optional server-persisted room generation/epoch (set from room creation for purge/restore protection). */
   roomEpoch?: string | null
-  /** Optional initial committed operations. */
+  /** Optional single causal op log (preferred v3 path; supersedes `committedOps` + `unsyncedOps`). */
+  causalOps?: FugueOp[]
+  /** Optional sorted, disjoint unacked ID spans within `causalOps`. */
+  unacked?: IdSpanPair
+  /** Optional explicit indivisible atomic replacement groups among unacked ops. */
+  atomicGroups?: IdSpanPair[]
+  /** Optional initial committed operations (convenience path when `causalOps` is omitted). */
   committedOps?: FugueOp[]
-  /** Optional initial unacked local operations. */
+  /** Optional initial unacked local operations (convenience path when `causalOps` is omitted). */
   unsyncedOps?: FugueOp[]
   /** Optional deferred same-room peer batches awaiting missing causal parents. */
   pendingPeerBatches?: FugueOp[][]
@@ -242,13 +340,14 @@ export interface SyncClientOptions {
 }
 
 interface SerializedSyncClient {
-  version: 5
+  version: typeof SYNC_CLIENT_SNAPSHOT_VERSION
   roomId: string
   roomEpoch?: string | null
   rejectedRecoveryText?: string
-  committedOps: FugueOp[]
-  unsyncedOps: FugueOp[]
-  pendingPeerBatches?: FugueOp[][]
+  causalLog: WirePackedOp[]
+  unacked: WireIdSpanPair
+  atomicGroups?: WireIdSpanPair[]
+  pendingPeerBatches?: WirePackedOp[][]
 }
 
 function idKey(id: FugueId): string {
@@ -408,6 +507,8 @@ export class SyncClient {
   private roomMismatch: RoomMismatchInfo | null = null
   private unackedOps: FugueOp[] = []
   private unackedKeys = new Set<string>()
+  private atomicGroups: Array<Set<string>> = []
+  private atomicGroupKeys = new Set<string>()
   private pendingPeerBatches: FugueOp[][] = []
   private lastServerSyncState: SyncState | null = null
   private serverMaxNodes: number | null = null
@@ -424,34 +525,101 @@ export class SyncClient {
     if (!options || typeof options.roomId !== "string" || options.roomId.length === 0) {
       throw new Error("SyncClient requires a non-empty roomId")
     }
-    const committedOps = options.committedOps ?? []
-    const unsyncedOps = options.unsyncedOps ?? []
     this.replicaId = options.replicaId ?? generateReplicaId()
     this.instanceId = options.instanceId ?? makeInstanceId()
     this.roomId = options.roomId
     this.roomEpoch = options.roomEpoch ?? null
     this.rejectedRecoveryText = options.rejectedRecoveryText ?? ""
     this.doc = new FugueDoc(this.replicaId)
-    if (committedOps.length > 0 && unsyncedOps.length > 0) {
-      const combined = new Array<FugueOp>(committedOps.length + unsyncedOps.length)
-      let k = 0
-      for (let i = 0; i < committedOps.length; i++) combined[k++] = committedOps[i]
-      for (let i = 0; i < unsyncedOps.length; i++) combined[k++] = unsyncedOps[i]
-      this.doc.applyRemoteOps(combined)
-    } else if (committedOps.length > 0) {
-      this.doc.applyRemoteOps(committedOps)
-    } else if (unsyncedOps.length > 0) {
-      this.doc.applyRemoteOps(unsyncedOps)
-    }
-    if (unsyncedOps.length > 0) {
-      for (const op of unsyncedOps) {
-        const k = fugueOpKey(op)
-        if (!this.unackedKeys.has(k)) {
-          this.unackedKeys.add(k)
-          this.unackedOps.push(op)
+
+    if (options.causalOps !== undefined) {
+      if (options.causalOps.length > 0) {
+        const checked = this.doc.applyBatchChecked(options.causalOps)
+        if (!checked.ok) {
+          throw new Error("Invalid non-causal or conflicting causalOps in SyncClient")
+        }
+        const unacked = options.unacked
+        if (unacked && (unacked.inserts.length > 0 || unacked.deletes.length > 0)) {
+          if (
+            !isValidSortedIdSpans(unacked.inserts) ||
+            !isValidSortedIdSpans(unacked.deletes)
+          ) {
+            throw new Error("Invalid unacked IdSpans in SyncClient")
+          }
+          for (const op of options.causalOps) {
+            const matched =
+              op.tag === "insert"
+                ? isIdInIdSpans(unacked.inserts, op.id)
+                : isIdInIdSpans(unacked.deletes, op.target)
+            if (matched) {
+              const k = fugueOpKey(op)
+              if (!this.unackedKeys.has(k)) {
+                this.unackedKeys.add(k)
+                this.unackedOps.push(op)
+              }
+            }
+          }
+        }
+      }
+    } else {
+      const committedOps = options.committedOps ?? []
+      const unsyncedOps = options.unsyncedOps ?? []
+      if (committedOps.length > 0 && unsyncedOps.length > 0) {
+        const combined = new Array<FugueOp>(committedOps.length + unsyncedOps.length)
+        let k = 0
+        for (let i = 0; i < committedOps.length; i++) combined[k++] = committedOps[i]
+        for (let i = 0; i < unsyncedOps.length; i++) combined[k++] = unsyncedOps[i]
+        this.doc.applyRemoteOps(combined)
+      } else if (committedOps.length > 0) {
+        this.doc.applyRemoteOps(committedOps)
+      } else if (unsyncedOps.length > 0) {
+        this.doc.applyRemoteOps(unsyncedOps)
+      }
+      if (unsyncedOps.length > 0) {
+        for (const op of unsyncedOps) {
+          const k = fugueOpKey(op)
+          if (!this.unackedKeys.has(k)) {
+            this.unackedKeys.add(k)
+            this.unackedOps.push(op)
+          }
         }
       }
     }
+
+    if (options.atomicGroups && options.atomicGroups.length > 0 && this.unackedKeys.size > 0) {
+      for (const groupSpec of options.atomicGroups) {
+        if (groupSpec.inserts.length === 0 && groupSpec.deletes.length === 0) continue
+        if (
+          !isValidSortedIdSpans(groupSpec.inserts) ||
+          !isValidSortedIdSpans(groupSpec.deletes)
+        ) {
+          throw new Error("Invalid atomicGroups IdSpans in SyncClient")
+        }
+        const groupKeys = new Set<string>()
+        for (const sp of groupSpec.inserts) {
+          for (let k = 0; k < sp.len; k++) {
+            const key = `I:${sp.replica}:${sp.start + k}`
+            if (this.unackedKeys.has(key) && !this.atomicGroupKeys.has(key)) {
+              this.atomicGroupKeys.add(key)
+              groupKeys.add(key)
+            }
+          }
+        }
+        for (const sp of groupSpec.deletes) {
+          for (let k = 0; k < sp.len; k++) {
+            const key = `D:${sp.replica}:${sp.start + k}`
+            if (this.unackedKeys.has(key) && !this.atomicGroupKeys.has(key)) {
+              this.atomicGroupKeys.add(key)
+              groupKeys.add(key)
+            }
+          }
+        }
+        if (groupKeys.size > 0) {
+          this.atomicGroups.push(groupKeys)
+        }
+      }
+    }
+
     if (options.pendingPeerBatches && options.pendingPeerBatches.length > 0) {
       for (const batch of options.pendingPeerBatches) {
         if (batch.length > 0) this.pendingPeerBatches.push(batch.slice())
@@ -538,6 +706,11 @@ export class SyncClient {
     return this.pendingPeerBatches.length
   }
 
+  /** Number of active unacknowledged atomic replacement groups tracked for reconnect/chunking. */
+  getAtomicGroupCount(): number {
+    return this.atomicGroups.length
+  }
+
   hasUnsyncedOps(): boolean {
     return this.unackedOps.length > 0 || this.pendingPeerBatches.length > 0
   }
@@ -617,15 +790,60 @@ export class SyncClient {
     }
   }
 
-  private static hasMixedInsertAndDelete(ops: FugueOp[]): boolean {
+  private static hasMixedInsertAndDelete(ops: readonly FugueOp[]): boolean {
     return hasMixedInsertAndDeleteOps(ops)
   }
 
+  private addAtomicGroupFromOps(ops: readonly FugueOp[]): void {
+    if (ops.length === 0 || this.unackedKeys.size === 0) return
+    const group = new Set<string>()
+    for (let i = 0; i < ops.length; i++) {
+      const k = fugueOpKey(ops[i])
+      if (this.unackedKeys.has(k) && !this.atomicGroupKeys.has(k)) {
+        this.atomicGroupKeys.add(k)
+        group.add(k)
+      }
+    }
+    if (group.size > 0) {
+      this.atomicGroups.push(group)
+    }
+  }
+
   /**
-   * Partition outbound ops into wire chunks while preserving single-message atomicity
-   * for mixed insert+delete replacements whenever they fit within `maxOpsPerMessage`.
+   * Filter tracked atomic groups to ops still unacknowledged.
+   * Deliberately preserves a group even when only inserts or only deletes remain,
+   * pruning a group ONLY once all of its ops have been confirmed.
    */
-  private chunkForWire(ops: FugueOp[], chunkSize?: number): FugueOp[][] {
+  private pruneAtomicGroups(): void {
+    if (this.atomicGroups.length === 0) return
+    if (this.unackedKeys.size === 0) {
+      this.atomicGroups = []
+      this.atomicGroupKeys.clear()
+      return
+    }
+    const surviving: Array<Set<string>> = []
+    const nextClaimed = new Set<string>()
+    for (const g of this.atomicGroups) {
+      const next = new Set<string>()
+      for (const k of g) {
+        if (this.unackedKeys.has(k)) {
+          next.add(k)
+          nextClaimed.add(k)
+        }
+      }
+      if (next.size > 0) surviving.push(next)
+    }
+    this.atomicGroups = surviving
+    this.atomicGroupKeys = nextClaimed
+  }
+
+  /**
+   * Partition causally ordered outbound ops into wire chunks while strictly preserving
+   * explicit `atomicGroups` boundaries (including groups where only inserts or only
+   * deletes remain after partial ack/welcome filtering) whenever the group fits within
+   * `maxOpsPerMessage`. Never reorders ops across causal dependencies.
+   */
+  private chunkOpsWithAtomicGroups(ops: FugueOp[], chunkSize?: number): FugueOp[][] {
     if (ops.length === 0) return []
     const maxPerMsg = this.serverMaxOpsPerMessage
     const effectiveChunk =
@@ -633,95 +851,94 @@ export class SyncClient {
       (maxPerMsg !== null
         ? Math.min(DEFAULT_OPS_CHUNK_SIZE, maxPerMsg)
         : DEFAULT_OPS_CHUNK_SIZE)
-    if (
-      chunkSize === undefined &&
-      maxPerMsg !== null &&
-      ops.length <= maxPerMsg &&
-      SyncClient.hasMixedInsertAndDelete(ops)
-    ) {
-      return [ops]
-    }
-    return chunkOps(ops, effectiveChunk)
-  }
+    const maxAtomic =
+      chunkSize ?? (maxPerMsg !== null ? maxPerMsg : DEFAULT_OPS_CHUNK_SIZE)
 
-  /**
-   * Pack multiple causally ordered batches into wire chunks while preserving batch
-   * boundaries for atomic replacements (`<= maxOpsPerMessage`) so combining two deferred
-   * edits can never exceed `maxOpsPerMessage` and split an otherwise atomic replacement.
-   * Small plain batches (e.g. hundreds of single-keystroke inserts) still coalesce up to
-   * `effectiveChunk` into a single wire chunk.
-   */
-  private chunkBatchesForWire(batches: FugueOp[][], chunkSize?: number): FugueOp[][] {
-    const nonEmpty: FugueOp[][] = []
-    for (const b of batches) {
-      if (b.length > 0) nonEmpty.push(b)
+    if (this.atomicGroups.length === 0) {
+      return chunkOps(ops, effectiveChunk)
     }
-    if (nonEmpty.length === 0) return []
-    if (nonEmpty.length === 1) return this.chunkForWire(nonEmpty[0], chunkSize)
 
-    const maxPerMsg = this.serverMaxOpsPerMessage
-    const effectiveChunk =
-      chunkSize ??
-      (maxPerMsg !== null
-        ? Math.min(DEFAULT_OPS_CHUNK_SIZE, maxPerMsg)
-        : DEFAULT_OPS_CHUNK_SIZE)
+    const opToGroup = new Map<string, number>()
+    for (let g = 0; g < this.atomicGroups.length; g++) {
+      for (const k of this.atomicGroups[g]) {
+        opToGroup.set(k, g)
+      }
+    }
+
+    const bounds = new Map<number, { start: number; end: number }>()
+    for (let i = 0; i < ops.length; i++) {
+      const g = opToGroup.get(fugueOpKey(ops[i]))
+      if (g === undefined) continue
+      const existing = bounds.get(g)
+      if (!existing) {
+        bounds.set(g, { start: i, end: i })
+      } else {
+        existing.end = i
+      }
+    }
+
+    if (bounds.size === 0) {
+      return chunkOps(ops, effectiveChunk)
+    }
+
+    const intervals = Array.from(bounds.values()).sort((a, b) => a.start - b.start)
+    const merged: Array<{ start: number; end: number }> = [intervals[0]]
+    for (let i = 1; i < intervals.length; i++) {
+      const prev = merged[merged.length - 1]
+      const cur = intervals[i]
+      if (cur.start <= prev.end) {
+        prev.end = Math.max(prev.end, cur.end)
+      } else {
+        merged.push(cur)
+      }
+    }
 
     const chunks: FugueOp[][] = []
-    let pendingPlain: FugueOp[] = []
-
-    const flushPlain = () => {
-      if (pendingPlain.length === 0) return
-      for (const c of chunkOps(pendingPlain, effectiveChunk)) {
-        chunks.push(c)
-      }
-      pendingPlain = []
-    }
-
-    for (const batch of nonEmpty) {
-      const isAtomicReplacement =
-        chunkSize === undefined &&
-        maxPerMsg !== null &&
-        batch.length <= maxPerMsg &&
-        SyncClient.hasMixedInsertAndDelete(batch)
-
-      if (isAtomicReplacement) {
-        flushPlain()
-        chunks.push(batch)
-      } else if (batch.length > effectiveChunk) {
-        flushPlain()
-        for (const c of this.chunkForWire(batch, chunkSize)) {
+    let pos = 0
+    for (const iv of merged) {
+      if (pos < iv.start) {
+        for (const c of chunkOps(ops.slice(pos, iv.start), effectiveChunk)) {
           chunks.push(c)
         }
+      }
+      const atomicSeg = ops.slice(iv.start, iv.end + 1)
+      if (atomicSeg.length <= maxAtomic) {
+        chunks.push(atomicSeg)
       } else {
-        if (pendingPlain.length + batch.length > effectiveChunk) {
-          flushPlain()
-        }
-        for (let i = 0; i < batch.length; i++) {
-          pendingPlain.push(batch[i])
+        for (const c of chunkOps(atomicSeg, effectiveChunk)) {
+          chunks.push(c)
         }
       }
+      pos = iv.end + 1
     }
-    flushPlain()
+    if (pos < ops.length) {
+      for (const c of chunkOps(ops.slice(pos), effectiveChunk)) {
+        chunks.push(c)
+      }
+    }
     return chunks
   }
 
   private recordLocalOps(
     ops: FugueOp[],
     chunkSize?: number,
+    isAtomicReplacement?: boolean,
   ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
-    return this.recordLocalBatches(ops.length > 0 ? [ops] : [], chunkSize)
+    if (ops.length === 0) return { ops: [], opsToSend: [], chunks: [] }
+    return this.recordLocalBatches(
+      [{ ops, atomic: isAtomicReplacement ?? SyncClient.hasMixedInsertAndDelete(ops) }],
+      chunkSize,
+    )
   }
 
   private recordLocalBatches(
-    batches: FugueOp[][],
+    batches: Array<{ ops: FugueOp[]; atomic: boolean }>,
     chunkSize?: number,
   ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
-    const nonEmpty: FugueOp[][] = []
     const ops: FugueOp[] = []
-    for (const batch of batches) {
-      if (batch.length === 0) continue
-      nonEmpty.push(batch)
-      for (const op of batch) {
+    for (const entry of batches) {
+      if (entry.ops.length === 0) continue
+      for (const op of entry.ops) {
         ops.push(op)
         const k = fugueOpKey(op)
         if (!this.unackedKeys.has(k)) {
@@ -729,11 +946,14 @@ export class SyncClient {
           this.unackedOps.push(op)
         }
       }
+      if (entry.atomic) {
+        this.addAtomicGroupFromOps(entry.ops)
+      }
     }
     if (ops.length === 0) return { ops: [], opsToSend: [], chunks: [] }
     if (this.connected) {
       this.rejected = false
-      return { ops, opsToSend: ops, chunks: this.chunkBatchesForWire(nonEmpty, chunkSize) }
+      return { ops, opsToSend: ops, chunks: this.chunkOpsWithAtomicGroups(ops, chunkSize) }
     }
     return { ops, opsToSend: [], chunks: [] }
   }
@@ -918,36 +1138,29 @@ export class SyncClient {
       this.doc.applyDelta(msg.delta)
     }
     // Retry any deferred same-room peer batches whose dependencies just arrived in `msg.delta`
-    // while preserving each drained batch boundary so an atomic replacement cannot be split
-    // by combining it with neighboring edits over `maxOpsPerMessage`.
-    const preDrainDelta = this.doc.exportDelta(msg.serverSyncState)
+    // while recording any mixed replacement batches into `atomicGroups` so group boundaries
+    // survive reconnect chunking (including when only inserts or only deletes remain).
     const drained = this.drainPendingPeerBatches(false)
-    let opsToSend: FugueOp[]
-    let chunks: FugueOp[][]
-    if (drained.appliedBatches.length === 0) {
-      opsToSend = preDrainDelta
-      chunks = this.chunkForWire(opsToSend, chunkSize)
-    } else {
-      const knownByServer = buildSyncStateKnownChecker(msg.serverSyncState)
-      const outboundBatches: FugueOp[][] = []
-      if (preDrainDelta.length > 0) outboundBatches.push(preDrainDelta)
-      for (const batch of drained.appliedBatches) {
-        const missing = batch.filter((op) => !knownByServer(op))
-        if (missing.length > 0) outboundBatches.push(missing)
-      }
-      opsToSend = []
-      for (const batch of outboundBatches) {
-        for (const op of batch) opsToSend.push(op)
-      }
-      // A replacement and its offline undo can both become ready on welcome.
-      // Keep a fitting mixed delta together. For larger deltas respect edit boundaries.
-      chunks =
-        this.serverMaxOpsPerMessage !== null && opsToSend.length <= this.serverMaxOpsPerMessage
-          ? this.chunkForWire(opsToSend, chunkSize)
-          : this.chunkBatchesForWire(outboundBatches, chunkSize)
-    }
+    const opsToSend = this.doc.exportDelta(msg.serverSyncState)
     this.unackedOps = opsToSend.slice()
     this.unackedKeys = new Set(opsToSend.map(fugueOpKey))
+    this.pruneAtomicGroups()
+    for (const entry of drained.appliedBatches) {
+      if (entry.atomic) {
+        this.addAtomicGroupFromOps(entry.ops)
+      }
+    }
+    // If a fitting delta contains an offline undo/delete cancelling an unacked insert in the
+    // same delta, send it in one message so the undone character can never publish on its own.
+    // Otherwise preserve explicit `atomicGroups` boundaries in exact causal order.
+    const chunks =
+      chunkSize === undefined &&
+      this.serverMaxOpsPerMessage !== null &&
+      opsToSend.length > 0 &&
+      opsToSend.length <= this.serverMaxOpsPerMessage &&
+      hasSelfCancellingDeleteOps(opsToSend)
+        ? [opsToSend]
+        : this.chunkOpsWithAtomicGroups(opsToSend, chunkSize)
     this.lastServerSyncState = msg.serverSyncState
     this.committedRevision += 1
     this.connected = true
@@ -965,15 +1178,15 @@ export class SyncClient {
 
   /**
    * Drain any deferred local-peer batches whose causal parents have now arrived.
-   * Each ready batch is integrated atomically via `applyBatchChecked` and kept on its
-   * own batch boundary so an atomic replacement is never split when coalescing peers.
+   * Each ready batch is integrated atomically via `applyBatchChecked` and retains its
+   * original replacement atomicity flag even if some ops were already present in `this.doc`.
    */
   private drainPendingPeerBatches(
     recordAsUnacked: boolean,
     chunkSize?: number,
   ): {
     applied: FugueOp[]
-    appliedBatches: FugueOp[][]
+    appliedBatches: Array<{ ops: FugueOp[]; atomic: boolean }>
     opsToSend: FugueOp[]
     chunks: FugueOp[][]
   } {
@@ -981,7 +1194,7 @@ export class SyncClient {
       return { applied: [], appliedBatches: [], opsToSend: [], chunks: [] }
     }
     const allApplied: FugueOp[] = []
-    const appliedBatches: FugueOp[][] = []
+    const appliedBatches: Array<{ ops: FugueOp[]; atomic: boolean }> = []
 
     let progressed = true
     while (progressed && this.pendingPeerBatches.length > 0) {
@@ -992,7 +1205,10 @@ export class SyncClient {
         if (checked.ok) {
           progressed = true
           if (checked.applied.length > 0) {
-            appliedBatches.push(checked.applied)
+            appliedBatches.push({
+              ops: checked.applied,
+              atomic: SyncClient.hasMixedInsertAndDelete(batch),
+            })
             for (const op of checked.applied) allApplied.push(op)
           }
         } else {
@@ -1048,6 +1264,7 @@ export class SyncClient {
       if (removedUnacked) {
         this.unackedOps = next
         this.unackedKeys = nextKeys
+        this.pruneAtomicGroups()
       }
     }
     const drained = this.drainPendingPeerBatches(true, chunkSize)
@@ -1101,7 +1318,10 @@ export class SyncClient {
     const drained = this.drainPendingPeerBatches(false)
     const combinedBatches =
       checked.applied.length > 0
-        ? [checked.applied, ...drained.appliedBatches]
+        ? [
+            { ops: checked.applied, atomic: SyncClient.hasMixedInsertAndDelete(ops) },
+            ...drained.appliedBatches,
+          ]
         : drained.appliedBatches
     const out = this.recordLocalBatches(combinedBatches, chunkSize)
     const totalApplied = checked.applied.length + drained.applied.length
@@ -1169,7 +1389,10 @@ export class SyncClient {
     if (changed || needsResync) {
       this.unackedOps = remaining
       this.unackedKeys = remainingKeys
-      if (changed) this.committedRevision += 1
+      if (changed) {
+        this.pruneAtomicGroups()
+        this.committedRevision += 1
+      }
       this.notify()
     }
     return { needsResync }
@@ -1245,6 +1468,8 @@ export class SyncClient {
     }
     this.unackedOps = []
     this.unackedKeys = new Set()
+    this.atomicGroups = []
+    this.atomicGroupKeys.clear()
     this.pendingPeerBatches = []
     this.lastServerSyncState = this.doc.getSyncState()
     this.committedRevision += 1
@@ -1292,6 +1517,8 @@ export class SyncClient {
     }
     this.unackedOps = []
     this.unackedKeys = new Set()
+    this.atomicGroups = []
+    this.atomicGroupKeys.clear()
     this.pendingPeerBatches = []
     this.lastServerSyncState = null
     this.committedRevision += 1
@@ -1309,21 +1536,41 @@ export class SyncClient {
   }
 
   /**
-   * Serialize committed + unacked ops, room identity/epoch, and accumulated rejection
-   * recovery text (NEVER `replicaId`, so reloading or cloning storage always mints a
-   * fresh 52-bit `replicaId` for any future edits while keeping existing ops' immutable IDs intact).
+   * Serialize client state into the compact `v0.3` R1 snapshot (`version: 6`):
+   *   - ONE compressed causal operation log (`causalLog: WirePackedOp[]`)
+   *   - Compact sorted `IdSpan` membership for unacknowledged ops (`unacked`)
+   *   - Explicit indivisible `atomicGroups` among unacked ops (omitted when empty)
+   *   - Separately packed `pendingPeerBatches` preserving deferred batch boundaries
+   *   - `roomId`, optional `roomEpoch`, optional `rejectedRecoveryText`
+   *
+   * NEVER serializes `replicaId`, so reloading or cloning storage always mints a
+   * fresh 52-bit `replicaId` for future edits while keeping existing ops' IDs intact.
    */
   save(): string {
+    const packedCausal = packLog(this.doc.getOpLog(), DEFAULT_MAX_RUN_LEN)
+    const causalLog = encodePackedLog(packedCausal)
+    const unacked = encodeOpKeysToSpanPair(this.unackedKeys)
+    const atomicGroups =
+      this.atomicGroups.length > 0
+        ? this.atomicGroups.map((g) => encodeOpKeysToSpanPair(g))
+        : undefined
+    const pendingPeerBatches =
+      this.pendingPeerBatches.length > 0
+        ? this.pendingPeerBatches.map((b) =>
+            encodePackedLog(packLog(b, DEFAULT_MAX_RUN_LEN)),
+          )
+        : undefined
     const payload: SerializedSyncClient = {
-      version: 5,
+      version: SYNC_CLIENT_SNAPSHOT_VERSION,
       roomId: this.roomId,
-      roomEpoch: this.roomEpoch,
-      rejectedRecoveryText: this.rejectedRecoveryText,
-      committedOps: this.getCommittedOpLog(),
-      unsyncedOps: this.unackedOps,
-      ...(this.pendingPeerBatches.length > 0
-        ? { pendingPeerBatches: this.pendingPeerBatches }
+      ...(this.roomEpoch !== null ? { roomEpoch: this.roomEpoch } : {}),
+      ...(this.rejectedRecoveryText.length > 0
+        ? { rejectedRecoveryText: this.rejectedRecoveryText }
         : {}),
+      causalLog,
+      unacked,
+      ...(atomicGroups ? { atomicGroups } : {}),
+      ...(pendingPeerBatches ? { pendingPeerBatches } : {}),
     }
     return JSON.stringify(payload)
   }
@@ -1333,12 +1580,10 @@ export class SyncClient {
     options: { replicaId?: number; roomId?: string; roomEpoch?: string | null; maxOps?: number } = {},
   ): SyncClient {
     const parsed = JSON.parse(raw) as Partial<SerializedSyncClient>
-    if (
-      parsed.version !== 5 ||
-      !Array.isArray(parsed.committedOps) ||
-      !Array.isArray(parsed.unsyncedOps)
-    ) {
-      throw new Error("Invalid serialized SyncClient snapshot (expected version 5)")
+    if (!isPlainRecord(parsed) || parsed.version !== SYNC_CLIENT_SNAPSHOT_VERSION) {
+      throw new Error(
+        `Invalid serialized SyncClient snapshot (expected version ${SYNC_CLIENT_SNAPSHOT_VERSION})`,
+      )
     }
     if (
       parsed.rejectedRecoveryText !== undefined &&
@@ -1346,21 +1591,61 @@ export class SyncClient {
     ) {
       throw new Error("Invalid serialized SyncClient snapshot")
     }
-    const maxOps = options.maxOps ?? 1_000_000
-    const committed = parseFugueOps(parsed.committedOps, {
-      maxOps,
-      allowLegacySurrogate: true,
-    })
-    const unsynced = parseFugueOps(parsed.unsyncedOps, {
-      maxOps,
-      allowLegacySurrogate: true,
-    })
-    if (!committed || !unsynced) {
+    if (
+      parsed.roomEpoch !== undefined &&
+      parsed.roomEpoch !== null &&
+      (typeof parsed.roomEpoch !== "string" || parsed.roomEpoch.length === 0)
+    ) {
       throw new Error("Invalid serialized SyncClient snapshot")
     }
+
+    const maxOps = options.maxOps ?? 1_000_000
+    const packedCausal = parsePackedLog(parsed.causalLog, { maxOps })
+    if (!packedCausal) {
+      throw new Error("Invalid serialized SyncClient snapshot")
+    }
+    const causalOps = unpackLog(packedCausal)
+
+    const parsedUnacked = parseIdSpanPair(parsed.unacked, {
+      maxLogicalIds: causalOps.length,
+    })
+    if (!parsedUnacked) {
+      throw new Error("Invalid serialized SyncClient snapshot")
+    }
+
+    let atomicGroups: IdSpanPair[] | undefined
+    let expectedAtomicCounts: number[] | undefined
+    if (parsed.atomicGroups !== undefined) {
+      if (
+        !Array.isArray(parsed.atomicGroups) ||
+        parsed.atomicGroups.length > parsedUnacked.totalLogicalIds
+      ) {
+        throw new Error("Invalid serialized SyncClient snapshot")
+      }
+      atomicGroups = []
+      expectedAtomicCounts = []
+      let totalGroupIds = 0
+      for (const rawGroup of parsed.atomicGroups) {
+        const remaining = parsedUnacked.totalLogicalIds - totalGroupIds
+        if (remaining <= 0) {
+          throw new Error("Invalid serialized SyncClient snapshot")
+        }
+        const g = parseIdSpanPair(rawGroup, { maxLogicalIds: remaining })
+        if (!g || g.totalLogicalIds === 0) {
+          throw new Error("Invalid serialized SyncClient snapshot")
+        }
+        totalGroupIds += g.totalLogicalIds
+        atomicGroups.push({ inserts: g.inserts, deletes: g.deletes })
+        expectedAtomicCounts.push(g.totalLogicalIds)
+      }
+    }
+
     let pendingPeerBatches: FugueOp[][] | undefined
     if (parsed.pendingPeerBatches !== undefined) {
-      if (!Array.isArray(parsed.pendingPeerBatches)) {
+      if (
+        !Array.isArray(parsed.pendingPeerBatches) ||
+        parsed.pendingPeerBatches.length > maxOps
+      ) {
         throw new Error("Invalid serialized SyncClient snapshot")
       }
       pendingPeerBatches = []
@@ -1370,17 +1655,16 @@ export class SyncClient {
         if (remaining < 0) {
           throw new Error("Invalid serialized SyncClient snapshot")
         }
-        const batch = parseFugueOps(rawBatch, {
-          maxOps: remaining,
-          allowLegacySurrogate: true,
-        })
-        if (!batch) {
+        const packedBatch = parsePackedLog(rawBatch, { maxOps: remaining })
+        if (!packedBatch) {
           throw new Error("Invalid serialized SyncClient snapshot")
         }
+        const batch = unpackLog(packedBatch)
         totalDeferredOps += batch.length
         if (batch.length > 0) pendingPeerBatches.push(batch)
       }
     }
+
     const snapshotRoomId =
       typeof parsed.roomId === "string" && parsed.roomId.length > 0 ? parsed.roomId : null
     if (snapshotRoomId !== null && options.roomId !== undefined && options.roomId !== snapshotRoomId) {
@@ -1412,15 +1696,39 @@ export class SyncClient {
         ? options.roomEpoch
         : null)
 
-    return new SyncClient({
+    const client = new SyncClient({
       roomId,
       roomEpoch,
-      committedOps: committed,
-      unsyncedOps: unsynced,
-      pendingPeerBatches,
+      causalOps,
+      unacked: { inserts: parsedUnacked.inserts, deletes: parsedUnacked.deletes },
+      atomicGroups,
       rejectedRecoveryText: parsed.rejectedRecoveryText ?? "",
       replicaId: options.replicaId,
     })
+
+    // Verify every serialized unacked & atomic-group ID matched a unique op in `causalLog`
+    if (client.unackedKeys.size !== parsedUnacked.totalLogicalIds) {
+      throw new Error("Invalid serialized SyncClient snapshot: unacked IDs not found in causalLog")
+    }
+    if (expectedAtomicCounts) {
+      if (client.atomicGroups.length !== expectedAtomicCounts.length) {
+        throw new Error("Invalid serialized SyncClient snapshot: invalid atomicGroups")
+      }
+      for (let i = 0; i < expectedAtomicCounts.length; i++) {
+        if (client.atomicGroups[i].size !== expectedAtomicCounts[i]) {
+          throw new Error("Invalid serialized SyncClient snapshot: atomicGroups not subset of unacked")
+        }
+      }
+    }
+
+    if (pendingPeerBatches && pendingPeerBatches.length > 0) {
+      for (const batch of pendingPeerBatches) {
+        client.pendingPeerBatches.push(batch)
+      }
+      client.drainPendingPeerBatches(true)
+    }
+
+    return client
   }
 }
 
@@ -1552,6 +1860,27 @@ export class SyncRoom<TMeta = unknown> {
     return room
   }
 
+  /** Rehydrate a `SyncRoom` from persisted compressed `PackedOp[]` batches (`v0.3` R1). */
+  static fromPackedBatches<TMeta = unknown>(
+    batches: Iterable<readonly PackedOp[]>,
+    options: SyncRoomOptions<TMeta>,
+  ): SyncRoom<TMeta> {
+    const room = new SyncRoom<TMeta>(options)
+    const allOps: FugueOp[] = []
+    for (const batch of batches) {
+      const arr = Array.isArray(batch) ? (batch as PackedOp[]) : Array.from(batch)
+      if (!isValidPackedLog(arr)) {
+        throw new Error("Invalid PackedOp batch in SyncRoom.fromPackedBatches")
+      }
+      const unpacked = unpackLog(arr)
+      for (let i = 0; i < unpacked.length; i++) allOps.push(unpacked[i])
+    }
+    if (allOps.length > 0) {
+      room.doc.applyRemoteOps(allOps)
+    }
+    return room
+  }
+
   getDoc(): FugueDoc {
     return this.doc
   }
@@ -1570,6 +1899,11 @@ export class SyncRoom<TMeta = unknown> {
 
   getOpLog(): FugueOp[] {
     return this.doc.getOpLog()
+  }
+
+  /** Return the room's causal operation log compressed via Dafny-verified `packLog`. */
+  getPackedOpLog(maxRunLen = DEFAULT_MAX_RUN_LEN): PackedOp[] {
+    return packLog(this.doc.getOpLog(), maxRunLen)
   }
 
   getNodeCount(): number {

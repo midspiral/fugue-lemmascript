@@ -154,7 +154,14 @@ A second subtlety arises when local and remote ops interleave: if Alice's local 
 2. **`unacked: { inserts: IdSpan[]; deletes: IdSpan[] }`** — compact interval membership identifying which operations in `causalLog` are still awaiting server acknowledgment.
 3. **`atomicGroups: Array<{ inserts: IdSpan[]; deletes: IdSpan[] }>`** — explicit metadata recording each indivisible unacked replacement unit (History A records `{ inserts: [(r, 3, 2)], deletes: [(srv, 1, 1)] }`; History B records `{ inserts: [(r, 4, 1)], deletes: [(srv, 1, 1)] }`). Used **both** in memory during `onWelcome` delta chunking (keeping every remaining op of a group in one outbound message whenever the group fits within `maxOpsPerMessage`) and persisted verbatim in `save()`/`load()`. Groups are pruned as their ops are acknowledged or rolled back; oversized replacements (`> maxOpsPerMessage`) keep the existing explicit insert-first fallback outside single-message atomicity.
 4. **`pendingPeerBatches: PackedOp[][]`** — kept strictly separate from `causalLog` (not yet causally integrated), with each deferred peer batch packed independently to preserve exact peer batch boundaries across save/load.
-5. **`roomId`, `roomEpoch`, `counterFloor`, `rejectedRecoveryText`** — preserved unchanged; `SyncClient.load()` and `SyncRoom.fromOpBatches()` validate logical node/op bounds and strict Unicode scalar values before accepting any snapshot.
+5. **`roomId`, `roomEpoch`, `counterFloor`, `rejectedRecoveryText`** — preserved unchanged; `SyncClient.load()` and `SyncRoom.fromPackedBatches()` validate logical node/op bounds and strict Unicode scalar values before accepting any snapshot.
+
+**Exact R1 compact JSON encoding (`version: 6`, implemented in [`src/validate.ts`](src/validate.ts), benchmarked in [`scripts/bench-r1.ts`](scripts/bench-r1.ts)):**
+- `WirePackedOp` insert run: `["i", replica, counter, parentReplica, parentCounter, "l" | "r", text]` where `text` is the UTF-16 concatenation of valid Unicode scalar values (lone surrogates rejected on both encode and decode).
+- `WirePackedOp` delete run: `["d", replica, start, len, 1 | -1]`.
+- `WireIdSpan`: `[replica, start, len]` (strictly sorted & disjoint within `{ i: WireIdSpan[], d: WireIdSpan[] }`).
+- Snapshot payload: `{ version: 6, roomId, roomEpoch?, rejectedRecoveryText?, causalLog: WirePackedOp[], unacked: { i, d }, atomicGroups?: [{ i, d }, ...], pendingPeerBatches?: WirePackedOp[][] }`.
+- Atomic groups are preserved through `onAck`, `onRemoteOps`, `onWelcome` filtering, and `save()`/`load()` as long as at least one unacked op remains in the group—including when only inserts or only deletes remain.
 
 ---
 

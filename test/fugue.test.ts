@@ -577,34 +577,33 @@ test("Legacy main-saved emoji documents (2-node surrogates) edit, delete, and re
     { tag: "insert", id: { replica: 1, counter: 4 }, parent: { replica: 1, counter: 3 }, side: "right", value: "b" },
     { tag: "insert", id: { replica: 1, counter: 5 }, parent: { replica: 1, counter: 4 }, side: "right", value: "c" },
   ]
-  const legacySnapshot = JSON.stringify({
-    version: 1,
-    replicaId: 1,
-    counter: 5,
-    ops: legacyOps,
-    pending: [],
-  })
+  const mkLegacyDoc = () => {
+    const d = new FugueDoc(1)
+    d.applyRemoteOps(legacyOps)
+    d.setMinCounter(5)
+    return d
+  }
 
   // Case 1: typing "X" before "c" produces "😀abXc" (not "😀aXbc"!)
-  const d1 = FugueDoc.load(legacySnapshot)
+  const d1 = mkLegacyDoc()
   assert.equal(d1.toString(), "😀abc")
   applyTextDiff(d1, "😀abXc")
   assert.equal(d1.toString(), "😀abXc")
 
   // Case 2: deleting the legacy emoji deletes BOTH surrogate nodes (no lone surrogate left!)
-  const d2 = FugueDoc.load(legacySnapshot)
+  const d2 = mkLegacyDoc()
   applyTextDiff(d2, "abc")
   assert.equal(d2.toString(), "abc")
   assert.equal(d2.length, 3)
 
   // Case 3: replacing legacy "😀" with "😁" deletes both legacy nodes and inserts 1 code-point node
-  const d3 = FugueDoc.load(legacySnapshot)
+  const d3 = mkLegacyDoc()
   applyTextDiff(d3, "😁abc")
   assert.equal(d3.toString(), "😁abc")
   assert.equal(d3.length, 4)
 
   // Case 4: doc.utf16ToOffset / doc.offsetToUtf16 work on BOTH legacy and new docs
-  const dLegacy = FugueDoc.load(legacySnapshot)
+  const dLegacy = mkLegacyDoc()
   assert.equal(dLegacy.utf16ToOffset(2), 2) // after 2-node emoji
   assert.equal(dLegacy.offsetToUtf16(2), 2)
   assert.equal(d3.utf16ToOffset(2), 1) // after 1-node emoji

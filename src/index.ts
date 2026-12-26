@@ -13,6 +13,7 @@
  */
 
 export * from "./fugue.js"
+export * from "./fugue_log.js"
 export * from "./doc.js"
 export * from "./validate.js"
 export * from "./sync.js"

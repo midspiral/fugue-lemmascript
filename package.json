@@ -18,6 +18,7 @@
   "files": [
     "src/index.ts",
     "src/fugue.ts",
+    "src/fugue_log.ts",
     "src/doc.ts",
     "src/validate.ts",
     "src/sync.ts",
@@ -36,7 +37,8 @@
     "verify:core": "node scripts/verify.mjs dafny",
     "quint:check": "node scripts/verify.mjs quint-run",
     "quint:verify": "node scripts/verify.mjs quint-verify",
-    "test": "tsx --test test/fugue.test.ts test/sync.test.ts",
+    "test": "tsx --test test/fugue.test.ts test/fugue_log.test.ts test/sync.test.ts",
+    "bench:r1": "tsx scripts/bench-r1.ts",
     "test:mbt": "node test/mbt.mjs",
     "test:sync-mbt": "node test/sync_mbt.mjs",
     "test:mutate": "node scripts/mutate-protocol.mjs",

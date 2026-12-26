@@ -63,7 +63,7 @@ jobs:
         run: npm run verify:core
 
       - name: Ensure committed proof files are clean
-        run: git diff --exit-code -- src/fugue.dfy proofs/fugue_laws.dfy
+        run: git diff --exit-code -- src/fugue.dfy proofs/fugue_laws.dfy src/fugue_log.dfy proofs/fugue_log_laws.dfy
 
   protocol-and-tests:
     name: TLC, Mutants, MBT, Tests & Examples

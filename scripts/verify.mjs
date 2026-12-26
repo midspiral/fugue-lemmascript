@@ -51,13 +51,15 @@ if (mode === "quint-run") {
     rmSync("_apalache-out", { recursive: true, force: true })
   }
 } else {
-  const args = [resolveLscCli(), "check", "--backend=" + mode]
-  if (mode === "dafny" && process.env.DAFNY_SOLVER_PATH) {
-    args.push(`--extra-flags=--solver-path:${process.env.DAFNY_SOLVER_PATH}`)
+  for (const target of ["src/fugue.ts", "src/fugue_log.ts"]) {
+    const args = [resolveLscCli(), "check", "--backend=" + mode]
+    if (mode === "dafny" && process.env.DAFNY_SOLVER_PATH) {
+      args.push(`--extra-flags=--solver-path:${process.env.DAFNY_SOLVER_PATH}`)
+    }
+    args.push(target)
+    execFileSync(process.execPath, args, {
+      stdio: "inherit",
+      env,
+    })
   }
-  args.push("src/fugue.ts")
-  execFileSync(process.execPath, args, {
-    stdio: "inherit",
-    env,
-  })
 }

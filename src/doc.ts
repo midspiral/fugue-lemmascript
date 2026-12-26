@@ -50,7 +50,8 @@ import {
   type UndoEntry,
   type VerifiedSyncState,
 } from "./fugue.js"
-import { toWireSyncState } from "./validate.js"
+import { DEFAULT_MAX_RUN_LEN, packLog, unpackLog } from "./fugue_log.js"
+import { encodePackedLog, parsePackedLog, toWireSyncState } from "./validate.js"
 
 export type { ChildIndex, CursorAnchor, UndoEntry }
 
@@ -1259,29 +1260,60 @@ export class FugueDoc {
     return allOps
   }
 
-  /** Serialize document state cleanly to JSON for localStorage / IndexedDB / disk. */
+  /** Serialize document state cleanly to compressed RLE JSON (`version: 2`) for storage/disk. */
   save(): string {
     return JSON.stringify({
-      version: 1,
+      version: 2,
       replicaId: this.replicaId,
       counter: this.counter,
-      ops: this.opHistory,
-      pending: this.pending,
+      ops: encodePackedLog(packLog(this.opHistory, DEFAULT_MAX_RUN_LEN)),
+      ...(this.pending.length > 0
+        ? { pending: encodePackedLog(packLog(this.pending, DEFAULT_MAX_RUN_LEN)) }
+        : {}),
     })
   }
 
-  /** Restore a `FugueDoc` from a saved JSON snapshot (optionally assigning a new replicaId). */
-  static load(json: string, overrideReplicaId?: number): FugueDoc {
+  /** Restore a `FugueDoc` from a saved compressed JSON snapshot (`version: 2`). */
+  static load(json: string, overrideReplicaId?: number, maxOps = 1_000_000): FugueDoc {
     const parsed = JSON.parse(json) as {
-      replicaId: number
-      counter: number
-      ops: FugueOp[]
-      pending?: FugueOp[]
+      version?: unknown
+      replicaId?: unknown
+      counter?: unknown
+      ops?: unknown
+      pending?: unknown
+    }
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed) ||
+      parsed.version !== 2 ||
+      typeof parsed.replicaId !== "number" ||
+      !Number.isSafeInteger(parsed.replicaId) ||
+      parsed.replicaId <= 0 ||
+      typeof parsed.counter !== "number" ||
+      !Number.isSafeInteger(parsed.counter) ||
+      parsed.counter < 0
+    ) {
+      throw new Error("Invalid serialized FugueDoc snapshot (expected version 2)")
+    }
+    const packedOps = parsePackedLog(parsed.ops, { maxOps })
+    if (!packedOps) {
+      throw new Error("Invalid serialized FugueDoc snapshot")
+    }
+    const packedPending =
+      parsed.pending === undefined
+        ? []
+        : parsePackedLog(parsed.pending, { maxOps })
+    if (!packedPending) {
+      throw new Error("Invalid serialized FugueDoc snapshot")
     }
     const doc = new FugueDoc(overrideReplicaId ?? parsed.replicaId)
-    doc.applyRemoteOps(parsed.ops)
-    if (parsed.pending && parsed.pending.length > 0) {
-      doc.applyRemoteOps(parsed.pending)
+    const ops = unpackLog(packedOps)
+    if (ops.length > 0) {
+      doc.applyRemoteOps(ops)
+    }
+    if (packedPending.length > 0) {
+      doc.applyRemoteOps(unpackLog(packedPending))
     }
     if (overrideReplicaId === undefined || overrideReplicaId === parsed.replicaId) {
       doc.counter = Math.max(doc.counter, parsed.counter)

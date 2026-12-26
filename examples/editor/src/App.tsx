@@ -185,10 +185,17 @@ export default function App() {
   const tabIdRef = useRef<number>(generateReplicaId())
   const liveDocRef = useRef<FugueDoc | null>(null)
   if (!liveDocRef.current) {
-    const saved = typeof localStorage !== "undefined" ? localStorage.getItem("fugue-ls-live") : null
-    liveDocRef.current = saved
-      ? FugueDoc.load(saved, tabIdRef.current)
-      : new FugueDoc(tabIdRef.current)
+    const saved =
+      typeof localStorage !== "undefined" ? localStorage.getItem("fugue-ls-live-v3") : null
+    if (saved) {
+      try {
+        liveDocRef.current = FugueDoc.load(saved, tabIdRef.current)
+      } catch {
+        liveDocRef.current = new FugueDoc(tabIdRef.current)
+      }
+    } else {
+      liveDocRef.current = new FugueDoc(tabIdRef.current)
+    }
   }
   const [liveOnline, setLiveOnline] = useState(true)
   const [livePeersSeen, setLivePeersSeen] = useState<number[]>([])
@@ -196,7 +203,7 @@ export default function App() {
   const [, setLiveTick] = useState(0)
   const refreshLive = () => {
     try {
-      localStorage.setItem("fugue-ls-live", liveDocRef.current!.save())
+      localStorage.setItem("fugue-ls-live-v3", liveDocRef.current!.save())
     } catch {
       // ignore storage quota errors
     }

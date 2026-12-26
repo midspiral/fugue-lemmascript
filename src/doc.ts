@@ -87,15 +87,19 @@ export interface IdSpanPair {
   deletes: IdSpan[]
 }
 
-/** Opaque transactional staging handle returned by `FugueDoc.stagePackedBatchChecked`. */
+/** Single-use handle. Each read of appliedPacked returns an independent copy. */
 export interface StagedPackedBatch {
-  ok: boolean
+  readonly ok: boolean
+  readonly appliedPacked: PackedOp[]
+  readonly appliedLogicalCount: number
+  readonly newNodeCount: number
+  readonly maxLocalCounter: number
+}
+
+interface PreparedBatch extends StagedPackedBatch {
   baseSpans: SpanNode[]
   nextSpans: SpanNode[]
-  appliedPacked: PackedOp[]
-  appliedLogicalCount: number
-  newNodeCount: number
-  maxLocalCounter: number
+  baseOpCount: number
 }
 
 interface SpanLayout {
@@ -376,7 +380,7 @@ export function intersectIdSpans(a: readonly IdSpan[], b: readonly IdSpan[]): Id
 }
 
 /** Check if any ID in `[start .. start + len - 1]` on `replica` overlaps sorted, disjoint `spans`. */
-function findFirstOverlappingIdSpan(
+export function findFirstOverlappingIdSpan(
   spans: readonly IdSpan[],
   replica: number,
   lo: number,
@@ -1148,6 +1152,7 @@ export class FugueDoc {
   private invalidPendingKeys = new Set<string>()
   private packedOpLog: PackedOp[] = []
   private logicalOpCount = 0
+  private readonly stages = new WeakMap<StagedPackedBatch, PreparedBatch>()
   private undoStack: CompactUndoEntry[][] = []
   private redoStack: CompactUndoEntry[][] = []
   private listeners = new Set<(doc: FugueDoc) => void>()
@@ -1995,6 +2000,7 @@ export class FugueDoc {
     text: string,
     recordUndo = true,
   ): { ops: FugueOp[]; packedOps: PackedOp[] } {
+    if (!Number.isInteger(index)) throw new RangeError("Expected an integer insert index")
     const units = splitUnicodeScalarsStrict(text)
     if (!units) {
       throw new Error("Invalid Unicode string: lone UTF-16 surrogates are not allowed")
@@ -2016,6 +2022,9 @@ export class FugueDoc {
     count = 1,
     recordUndo = true,
   ): { ops: FugueOp[]; packedOps: PackedOp[] } {
+    if (!Number.isInteger(index) || !Number.isInteger(count)) {
+      throw new RangeError("Expected an integer delete index and count")
+    }
     const res = this.deleteInternal(index, count)
     if (res.packedOps.length === 0) return { ops: [], packedOps: [] }
     if (recordUndo && res.entry) {
@@ -2323,6 +2332,9 @@ export class FugueDoc {
     text: string,
     recordUndo = true,
   ): { ops: FugueOp[]; packedOps: PackedOp[] } {
+    if (!Number.isInteger(index) || !Number.isInteger(deleteCount)) {
+      throw new RangeError("Expected an integer replacement index and count")
+    }
     const units = splitUnicodeScalarsStrict(text)
     if (!units) {
       throw new Error("Invalid Unicode string: lone UTF-16 surrogates are not allowed")
@@ -2715,8 +2727,25 @@ export class FugueDoc {
    * to validate and compute `persistedOps` before async persistence, with zero `getTree()` expansion).
    */
   stagePackedBatchChecked(batch: readonly PackedOp[]): StagedPackedBatch {
-    const emptyFail: StagedPackedBatch = {
+    const prepared = this.preparePackedBatch(batch)
+    const { ok, appliedPacked, appliedLogicalCount, newNodeCount, maxLocalCounter } = prepared
+    const handle = {
+      ok,
+      appliedLogicalCount,
+      newNodeCount,
+      maxLocalCounter,
+      get appliedPacked() {
+        return clonePackedLog(appliedPacked)
+      },
+    }
+    if (ok) this.stages.set(handle, prepared)
+    return handle
+  }
+
+  private preparePackedBatch(batch: readonly PackedOp[]): PreparedBatch {
+    const emptyFail: PreparedBatch = {
       ok: false,
+      baseOpCount: this.logicalOpCount,
       baseSpans: this.spans,
       nextSpans: this.spans,
       appliedPacked: [],
@@ -2908,6 +2937,7 @@ export class FugueDoc {
 
     return {
       ok: true,
+      baseOpCount: this.logicalOpCount,
       baseSpans: this.spans,
       nextSpans: mutated ? curSpans : this.spans,
       appliedPacked,
@@ -2917,9 +2947,19 @@ export class FugueDoc {
     }
   }
 
-  /** Commit a previously staged batch from `stagePackedBatchChecked` in O(1). */
-  commitStagedPackedBatch(staged: StagedPackedBatch): boolean {
-    if (!staged.ok || staged.baseSpans !== this.spans) return false
+  /** Reject stale, foreign and already consumed handles without touching the document. */
+  commitStagedPackedBatch(handle: StagedPackedBatch): boolean {
+    const staged = this.stages.get(handle)
+    if (!staged) return false
+    this.stages.delete(handle)
+    return this.commitPreparedBatch(staged)
+  }
+
+  private commitPreparedBatch(staged: PreparedBatch): boolean {
+    // Local edits can change spans in place. The causal log only grows.
+    if (!staged.ok || staged.baseSpans !== this.spans || staged.baseOpCount !== this.logicalOpCount) {
+      return false
+    }
     if (staged.maxLocalCounter > this.counter) {
       this.counter = staged.maxLocalCounter
     }
@@ -2999,11 +3039,10 @@ export class FugueDoc {
     appliedPacked: PackedOp[]
     appliedLogicalCount: number
   } {
-    const staged = this.stagePackedBatchChecked(batch)
-    if (!staged.ok) {
+    const staged = this.preparePackedBatch(batch)
+    if (!this.commitPreparedBatch(staged)) {
       return { ok: false, appliedPacked: [], appliedLogicalCount: 0 }
     }
-    this.commitStagedPackedBatch(staged)
     return {
       ok: true,
       appliedPacked: staged.appliedPacked,
@@ -3227,7 +3266,6 @@ export class FugueDoc {
 
     let applied = 0
     let appliedDeletes = 0
-    let anyProgressed = false
 
     // Pass 1: apply incoming `delta` directly (fast path for causal deltas!)
     for (let i = 0; i < delta.length; i++) {
@@ -3254,14 +3292,14 @@ export class FugueDoc {
       const step = this.tryApplySinglePackedOp(op, work)
       applied += step.appliedCount
       if (step.appliedCount > step.newNodes) appliedDeletes += 1
-      if (step.progressed) anyProgressed = true
       for (let k = 0; k < step.stillPending.length; k++) {
         this.enqueuePendingPackedOp(step.stillPending[k])
       }
     }
 
     // Pass 2: drain `this.pending` (alternating forward/backward so reversed causal logs finish in 2 passes!)
-    if (this.pending.length > 0 && (anyProgressed || delta.length > 0)) {
+    // A checked batch or local edit may have supplied a parent since the last delivery.
+    if (this.pending.length > 0) {
       let progressed = true
       let reversePass = false
       while (progressed && this.pending.length > 0) {
@@ -3313,7 +3351,7 @@ export class FugueDoc {
    * whose causal parents have not yet arrived).
    */
   applyRemoteOps(ops: FugueOp[]): { applied: number; pending: number } {
-    if (ops.length === 0) return { applied: 0, pending: this.pendingCount }
+    if (ops.length === 0) return this.applyPackedDelta([])
     const packed: PackedOp[] = []
     let curSafe: FugueOp[] = []
     const flushSafe = () => {
@@ -3557,16 +3595,18 @@ export class FugueDoc {
       }
 
       if (delPackedOps.length > 0) {
-        let nextSpans = this.spans
-        for (let i = 0; i < delPackedOps.length; i++) {
-          const step = applySpanDeleteChecked(nextSpans, delPackedOps[i])
+        if (delPackedOps.length === 1) {
+          const step = applySpanDeleteChecked(this.spans, delPackedOps[0])
           if (!step.ok) {
             throw new Error("Internal undo/redo span delete failed invariant validation")
           }
-          nextSpans = step.spans
-          this.recordPackedOp(delPackedOps[i])
+          this.spans = step.spans
+        } else {
+          // Pass 1 collected only live ranges. Sort for the tree pass, retain causal log order.
+          const ranges = packedLogToIdSpanPair(delPackedOps).deletes
+          this.spans = FugueDoc.applyDisjointDeletesLinear(this.spans, ranges)
         }
-        this.spans = nextSpans
+        for (const op of delPackedOps) this.recordPackedOp(op)
         this.invalidateCache()
         this.pendingDeletesSinceCompact += delPackedOps.length
         this.maybeCompact()

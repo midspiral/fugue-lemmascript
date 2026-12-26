@@ -42,6 +42,7 @@ import {
   countIdSpans,
   filterPackedLogKeep,
   filterPackedLogSubtract,
+  findFirstOverlappingIdSpan,
   FugueDoc,
   intersectIdSpans,
   intersectOneIdSpan,
@@ -593,7 +594,7 @@ export class SyncClient {
           ) {
             throw new Error("Invalid unacked IdSpans in SyncClient")
           }
-          this.unackedLog = filterPackedLogKeep(options.causalPackedOps, unacked)
+          this.unackedLog = filterPackedLogKeep(checked.appliedPacked, unacked)
           this.unackedSpans = packedLogToIdSpanPair(this.unackedLog)
         }
       }
@@ -630,8 +631,19 @@ export class SyncClient {
         this.doc.applyRemoteOps(unsyncedOps)
       }
       if (unsyncedOps.length > 0) {
-        const packedUnsynced = packLog(unsyncedOps, DEFAULT_MAX_RUN_LEN)
-        this.appendUniqueUnackedPacked(packedUnsynced)
+        let packed = packLog(unsyncedOps, DEFAULT_MAX_RUN_LEN)
+        if (countIdSpanPair(packedLogToIdSpanPair(packed)) !== unsyncedOps.length) {
+          // Only the legacy, unpacked input can require per-op deduplication.
+          const seen = new Set<string>()
+          const unique = unsyncedOps.filter((op) => {
+            const key = fugueOpKey(op)
+            if (seen.has(key)) return false
+            seen.add(key)
+            return true
+          })
+          packed = packLog(unique, DEFAULT_MAX_RUN_LEN)
+        }
+        this.appendUniqueUnackedPacked(packed)
       }
     }
 
@@ -782,7 +794,7 @@ export class SyncClient {
   }
 
   getUnsyncedOps(): FugueOp[] {
-    return unpackLog(this.unackedLog)
+    return unpackLog(this.getUnsyncedPackedOps())
   }
 
   /** Span-native copy of currently unacknowledged compressed runs. */
@@ -955,6 +967,21 @@ export class SyncClient {
       return chunkPlainPackedLog(log, effectiveChunk)
     }
 
+    // Reconnect can have thousands of outstanding groups. Their ranges are disjoint
+    // within each op kind. Keep the direct scan for short live edits.
+    type GroupSpan = IdSpan & { group: number }
+    const indexGroups = (key: keyof IdSpanPair): GroupSpan[] => {
+      const sorted: GroupSpan[] = []
+      for (let group = 0; group < this.atomicGroups.length; group++) {
+        for (const span of this.atomicGroups[group][key]) sorted.push({ ...span, group })
+      }
+      return sorted.sort((a, b) => a.replica - b.replica || a.start - b.start)
+    }
+    const index =
+      log.length >= 8 && this.atomicGroups.length >= 8
+        ? { I: indexGroups("inserts"), D: indexGroups("deletes") }
+        : null
+
     // Split `PackedOp`s ONLY at boundaries where atomic group membership changes
     const segments: Array<{ op: PackedOp; group: number }> = []
     for (let i = 0; i < log.length; i++) {
@@ -963,12 +990,26 @@ export class SyncClient {
       const lo = span.start
       const hi = lo + (span.len - 1)
       const matches: Array<{ lo: number; hi: number; group: number }> = []
-      for (let g = 0; g < this.atomicGroups.length; g++) {
-        const gSpans = kind === "I" ? this.atomicGroups[g].inserts : this.atomicGroups[g].deletes
-        if (gSpans.length === 0) continue
-        const ov = intersectOneIdSpan(span, gSpans)
-        for (let k = 0; k < ov.length; k++) {
-          matches.push({ lo: ov[k].start, hi: ov[k].start + (ov[k].len - 1), group: g })
+      if (index) {
+        const ranges = index[kind]
+        let k = findFirstOverlappingIdSpan(ranges, span.replica, lo, hi)
+        while (k >= 0 && k < ranges.length) {
+          const r = ranges[k++]
+          if (r.replica !== span.replica || r.start > hi) break
+          matches.push({
+            lo: Math.max(lo, r.start),
+            hi: Math.min(hi, r.start + (r.len - 1)),
+            group: r.group,
+          })
+        }
+      } else {
+        for (let g = 0; g < this.atomicGroups.length; g++) {
+          const gSpans = kind === "I" ? this.atomicGroups[g].inserts : this.atomicGroups[g].deletes
+          if (gSpans.length === 0) continue
+          const ov = intersectOneIdSpan(span, gSpans)
+          for (let k = 0; k < ov.length; k++) {
+            matches.push({ lo: ov[k].start, hi: ov[k].start + (ov[k].len - 1), group: g })
+          }
         }
       }
       if (matches.length === 0) {
@@ -979,7 +1020,7 @@ export class SyncClient {
         segments.push({ op, group: matches[0].group })
         continue
       }
-      matches.sort((a, b) => a.lo - b.lo)
+      if (!index) matches.sort((a, b) => a.lo - b.lo)
       const parts: Array<{ lo: number; hi: number; group: number }> = []
       let cur = lo
       for (let m = 0; m < matches.length; m++) {
@@ -2364,7 +2405,7 @@ export class SyncRoom<TMeta = unknown> {
   /**
    * Transactional async version of `handleOps`: serializes concurrent writes in FIFO order,
    * validates and stages causally directly on `SpanNode[]` without mutating `this.doc` or
-   * calling `getTree()` before `persistBatch` succeeds, and commits atomically in O(1) after.
+   * calling `getTree()` before `persistBatch` succeeds, then commits atomically.
    */
   handleOpsAsync(
     sessionId: string,
@@ -2390,12 +2431,16 @@ export class SyncRoom<TMeta = unknown> {
             ? Array.from(validated.newReplicas, (rep) => [rep, validated.ownerId!] as [number, string])
             : []
         try {
-          await persistBatch(persistedOps, { newReplicaOwners })
+          // Give the callback its own copy, isolated from both the stage and the broadcast.
+          await persistBatch(staged.appliedPacked, { newReplicaOwners })
         } catch (saveError) {
           return { ok: false, saveError, shouldCloseSocket: true }
         }
         if (!this.doc.commitStagedPackedBatch(staged)) {
-          this.doc.applyPackedBatchCheckedNative(validated.packedOps)
+          const replay = this.doc.applyPackedBatchCheckedNative(validated.packedOps)
+          if (!replay.ok) {
+            return { ok: false, rejected: this.rejectSession(sessionId, "conflicting concurrent edit") }
+          }
         }
         this.recordReplicaOwners(validated.ownerId, validated.newReplicas)
       }

@@ -3358,6 +3358,41 @@ test("R2.1 review regressions: defensive cloning on getPackedOpLog/exportPackedD
   }
 })
 
+test("Fragmented undo preserves delete order and does not resurrect peer deletions", () => {
+  const n = 512
+  const a = new FugueDoc(1)
+  a.insert(0, "ab".repeat(n))
+  a.applyRemoteOps(
+    Array.from({ length: n }, (_, i) => ({
+      tag: "delete" as const,
+      target: { replica: 1, counter: 2 * i + 1 },
+    })),
+  )
+  const before = FugueDoc.load(a.save(), 2)
+  const deletes = a.undo()
+  assert.equal(deletes.length, n)
+  assert.equal(a.toString(), "")
+  before.applyRemoteOps(deletes)
+  assert.ok(FugueDoc.treesEqual(a, before))
+  a.redo()
+  assert.equal(a.toString(), "b".repeat(n))
+})
+
+test("Reconnecting with many offline replacements preserves each atomic group", () => {
+  const opts = { roomId: "offline", maxOpsPerMessage: 100 }
+  const client = new SyncClient({ ...opts, replicaId: 2 })
+  const room = new SyncRoom(opts)
+  client.insert(0, "a")
+  for (let i = 0; i < 256; i++) client.replace(0, 1, i % 2 ? "a" : "b")
+  const { chunks } = connectClient(room, "c", client)
+  assert.equal(chunks.length, 257)
+  assert.equal(wirePackedLogLogicalLen(chunks[0]), 1)
+  for (const chunk of chunks.slice(1)) assert.equal(wirePackedLogLogicalLen(chunk), 2)
+  deliverChunks(room, "c", client, chunks)
+  assert.equal(client.getUnackedLogicalCount(), 0)
+  assert.ok(FugueDoc.treesEqual(client.getDoc(), room.getDoc()))
+})
+
 test("R4 SyncClient & SyncRoom: span-native 250k lifecycle, save/load, transactional handleOpsAsync failure, and span-native recovery", async () => {
   const N = 250_000
   const room = new SyncRoom({
@@ -3428,5 +3463,94 @@ test("R4 SyncClient & SyncRoom: span-native 250k lifecycle, save/load, transacti
     const rb = c2.onRejected(rej.rejected)
     assert.equal(rb.rejectedText, "XZ", "span-native recovery must exclude locally deleted unacked chars")
     assert.equal(rb.restoredText, "ab")
+  }
+})
+
+test("A staged batch cannot overwrite a local edit or expose the live tree", () => {
+  const a = new FugueDoc(1)
+  const b = new FugueDoc(2)
+  b.insert(0, "B")
+  const stage = a.stagePackedBatchChecked(b.getPackedOpLog())
+  a.insert(0, "A")
+  assert.equal(a.commitStagedPackedBatch(stage), false)
+  assert.equal(a.toString(), "A")
+  assert.equal(a.nodeCount, a.getTree().length)
+  assert.ok(FugueDoc.treesEqual(a, FugueDoc.load(a.save())))
+
+  const next = a.stagePackedBatchChecked(b.getPackedOpLog())
+  assert.ok(!("baseSpans" in next) && !("nextSpans" in next))
+  next.appliedPacked.pop()
+  assert.equal(a.commitStagedPackedBatch(next), true)
+  assert.equal(a.toString(), "AB")
+  assert.ok(FugueDoc.treesEqual(a, FugueDoc.load(a.save())))
+})
+
+test("Async room writes preserve intervening edits and isolate the persistence callback", async () => {
+  for (const action of ["consume", "edit", "mutate"]) {
+    const opts = { roomId: "stage" }
+    const room = new SyncRoom(opts)
+    room.connect("w")
+    const ops: WirePackedOp[] = [["i", 2, 1, 0, 0, "r", "abc"]]
+    const result = await room.handleOpsAsync("w", ops, async (batch) => {
+      const first = batch[0]
+      assert.equal(first.tag, "insertRun")
+      if (action === "consume") batch.shift()
+      if (action === "mutate") first.values[1] = "X"
+      if (action === "edit") room.getDoc().insert(0, "A")
+    })
+    assert.ok(result.ok)
+    assert.deepEqual(result.broadcast?.ops, ops)
+    const reader = new SyncClient(opts)
+    connectClient(room, "r", reader)
+    assert.equal(room.getText(), action === "edit" ? "Aabc" : "abc")
+    assert.ok(FugueDoc.treesEqual(room.getDoc(), reader.getDoc()))
+    assert.equal(room.getNodeCount(), room.getDoc().getTree().length)
+  }
+})
+
+test("An empty delivery retries children after checked parent integration", () => {
+  const peer = new FugueDoc(1)
+  peer.insert(0, "AB")
+  const [a, b] = peer.getPackedOpLog(1)
+  for (const packed of [true, false]) {
+    const doc = new FugueDoc(2)
+    assert.equal(doc.applyPackedDelta([b]).pending, 1)
+    assert.ok(doc.applyPackedBatchChecked([a]).ok)
+    const flush = packed ? doc.applyPackedDelta([]) : doc.applyRemoteOps([])
+    assert.deepEqual(flush, { applied: 1, pending: 0 })
+    assert.equal(doc.toString(), "AB")
+  }
+})
+
+test("Fractional local edits fail before changing the span tree, history or undo stack", () => {
+  for (const edit of [
+    (doc: FugueDoc) => doc.insert(1.5, "X"),
+    (doc: FugueDoc) => doc.delete(0.5, 1),
+    (doc: FugueDoc) => doc.delete(0, 1.5),
+    (doc: FugueDoc) => doc.replace(1, 1.5, "X"),
+  ]) {
+    const doc = new FugueDoc(1)
+    doc.insert(0, "abc", false)
+    const snapshot = doc.save()
+    assert.throws(() => edit(doc))
+    assert.equal(doc.save(), snapshot)
+    assert.equal(doc.toString(), "abc")
+    assert.equal(doc.canUndo(), false)
+  }
+})
+
+test("Client restores each unacked ID once and isolates inspection results", () => {
+  const { ops } = new SyncClient({ roomId: "r", replicaId: 1 }).insert(0, "abc")
+  const a = new SyncClient({ roomId: "r", replicaId: 2, unsyncedOps: [...ops, ...ops] })
+  const saved = JSON.parse(a.save())
+  saved.causalLog.push(...saved.causalLog)
+  const b = SyncClient.load(JSON.stringify(saved))
+  for (const c of [a, b]) {
+    assert.equal(c.getUnackedLogicalCount(), 3)
+    assert.deepEqual(c.getUnsyncedOps(), ops)
+    const [first] = c.getUnsyncedOps()
+    assert.equal(first.tag, "insert")
+    first.id.counter = 11
+    assert.deepEqual(c.resetForRoom("s").discardedOps, ops)
   }
 })

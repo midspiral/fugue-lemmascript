@@ -1,10 +1,10 @@
 /**
- * Negative-Control Mutation Suite for `specs/sync_protocol.qnt`.
+ * Individual Per-Invariant Negative-Control Mutation Suite for `specs/sync_protocol.qnt`.
  *
- * Proves that NONE of our exhaustive TLC invariants in `ProtocolSafetyInv` are
- * vacuous: injects 9 real protocol bugs into temporary copies of
- * `specs/sync_protocol.qnt` and verifies that TLC finds a genuine counterexample
- * for EVERY SINGLE MUTANT!
+ * Unlike a conjunction-only check, every mutant here is verified against its SPECIFIC
+ * individual invariant (`--invariant=<targetInvariant>`), proving that EVERY SINGLE
+ * invariant in `ProtocolSafetyInv` (all 10, including R2's `LogicalCapacityInv`,
+ * partial-overlap delta subtraction, and ack-span matching) is individually non-vacuous!
  */
 
 import { execFileSync } from "node:child_process"
@@ -16,10 +16,23 @@ import { envWithLocalBins, resolveLsqCli } from "./tooling.mjs"
 const SPEC_PATH = resolve("specs/sync_protocol.qnt")
 const baseSource = readFileSync(SPEC_PATH, "utf8")
 
+const REQUIRED_INVARIANTS = [
+  "UniqueClientReplicasInv",
+  "PairwiseCompatibleInv",
+  "NoLostCommittedOpsInv",
+  "NoDoubledIntentsOnServerInv",
+  "NoDoubledIntentsOnClientInv",
+  "NoLostLiveEditsInv",
+  "NoUnauthorizedCommitInv",
+  "NoLostRejectionRecoveryInv",
+  "SyncedClientMatchesServerInv",
+  "LogicalCapacityInv",
+]
+
 const MUTANTS = [
   {
     name: "M1: Clone/second editor restores original instance's replicaId instead of minting fresh ID",
-    expectedInvariant: "UniqueClientReplicasInv / PairwiseCompatibleInv",
+    targetInvariant: "UniqueClientReplicasInv",
     target:
       '      // Fresh client instance ALWAYS mints a brand-new immutable replicaId (never restores "b"\'s)!\n      clientReplica\' = clientReplica.set("c", 4),',
     replacement:
@@ -27,46 +40,46 @@ const MUTANTS = [
   },
   {
     name: "M2: Reconnect remaps unacked ops to new IDs (breaks idempotence on persistBatch / half-open reload)",
-    expectedInvariant: "NoDoubledIntentsOnServerInv",
+    targetInvariant: "NoDoubledIntentsOnServerInv",
     target:
       '    // Dafny Theorem 18 (`ExportDeltaConverges`): export exact ops missing from serverSyncState\n    val toSend = merged.exclude(serverOps)',
     replacement:
-      '    // MUTANT M2: remap unacked ops to new counter IDs on welcome!\n    val toSend = merged.exclude(serverOps).map(op => { id: { replica: clientReplica.get(c), counter: op.id.counter + 10 }, deps: op.deps, intent: op.intent, ch: op.ch })',
+      '    // MUTANT M2: remap unacked ops to new counter IDs on welcome!\n    val toSend = merged.exclude(serverOps).map(op => { id: { replica: clientReplica.get(c), counter: op.id.counter + 10 }, deps: op.deps, intent: op.intent, ch: op.ch, logicalLen: op.logicalLen })',
   },
   {
     name: "M3: Rejected client resets clientCounter to 0 on same replicaId (ID reuse!)",
-    expectedInvariant: "PairwiseCompatibleInv",
+    targetInvariant: "PairwiseCompatibleInv",
     target: '      // NEVER reset clientCounter on rejection!\n      clientCounter\' = clientCounter,',
     replacement:
       '      // MUTANT M3: reset counter to 0 after rejection!\n      clientCounter\' = clientCounter.set(c, 0),',
   },
   {
-    name: "M4: Failed persistBatch mutates serverOps anyway before 1011 close",
-    expectedInvariant: "SyncedClientMatchesServerInv / NoDoubledIntentsOnServerInv",
-    target:
-      '      // Save failed: room doc NOT mutated, transport closes socket (1011) -> client resends on reconnect!\n      serverOps\' = serverOps,',
-    replacement:
-      '      // MUTANT M4: mutate serverOps even when persistBatch throws (and drop ack)!\n      serverOps\' = serverOps.union(persistingOps),',
-  },
-  {
-    name: "M5: connectAndWelcome skips DVV exportDelta -> offline/unpersisted edits stranded",
-    expectedInvariant: "SyncedClientMatchesServerInv",
+    name: "M4: Reconnect remaps unacked ops to new IDs -> peer receives duplicate intent into clientOps",
+    targetInvariant: "NoDoubledIntentsOnClientInv",
     target:
       '    // Dafny Theorem 18 (`ExportDeltaConverges`): export exact ops missing from serverSyncState\n    val toSend = merged.exclude(serverOps)',
     replacement:
-      '    // MUTANT M5: skip DVV exportDelta on welcome (marks local offline ops as synced without sending!)\n    val toSend = Set()',
+      '    // MUTANT M4: remap unacked ops to new counter IDs on welcome!\n    val toSend = merged.exclude(serverOps).map(op => { id: { replica: clientReplica.get(c), counter: op.id.counter + 10 }, deps: op.deps, intent: op.intent, ch: op.ch, logicalLen: op.logicalLen })',
+  },
+  {
+    name: "M5: Room restart drops persisted serverOps (loses committed writes)",
+    targetInvariant: "NoLostCommittedOpsInv",
+    target:
+      '      pendingRejectOps\' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),\n      serverOps\' = serverOps,',
+    replacement:
+      '      pendingRejectOps\' = Map("a" -> Set(), "b" -> Set(), "c" -> Set()),\n      // MUTANT M5: lose committed ops on room restart!\n      serverOps\' = Set(),',
   },
   {
     name: "M6: Server skips RBAC canWrite check -> read-only viewer commits unauthorized op",
-    expectedInvariant: "NoUnauthorizedCommitInv",
+    targetInvariant: "NoUnauthorizedCommitInv",
     target:
-      '    // RBAC `canWrite` check + post-rejection session fence + Dafny-verified causal/conflict check\n    val causalOk = batch.forall(o => o.deps.subseteq(serverOps.union(batch).map(x => x.id)))\n    val allowed = pendingRejectCount.get(c) == 0 and serverWriteAllowed.get(c) and causalOk and noConflictingIds(batch, serverOps)',
+      '    val allowed = pendingRejectCount.get(c) == 0 and serverWriteAllowed.get(c) and capOk and causalOk and noConflictingIds(batch, serverOps)',
     replacement:
-      '    // MUTANT M6: omit serverWriteAllowed RBAC check!\n    val causalOk = batch.forall(o => o.deps.subseteq(serverOps.union(batch).map(x => x.id)))\n    val allowed = pendingRejectCount.get(c) == 0 and causalOk and noConflictingIds(batch, serverOps)',
+      '    // MUTANT M6: omit serverWriteAllowed RBAC check!\n    val allowed = pendingRejectCount.get(c) == 0 and capOk and causalOk and noConflictingIds(batch, serverOps)',
   },
   {
     name: "M7: Client stays connected after stale rejection without sending fresh hello (silent divergence!)",
-    expectedInvariant: "SyncedClientMatchesServerInv",
+    targetInvariant: "SyncedClientMatchesServerInv",
     target:
       '      // Trigger post-rejection resync (`hello` -> `welcome`) before client is considered synced!\n      clientConnected\' = clientConnected.set(c, false),\n      clientAwaitingResync\' = clientAwaitingResync.set(c, true),',
     replacement:
@@ -74,21 +87,53 @@ const MUTANTS = [
   },
   {
     name: "M8: Rejection overwrites recovery text instead of ignoring redundant rejections & accumulating",
-    expectedInvariant: "NoLostRejectionRecoveryInv",
+    targetInvariant: "NoLostRejectionRecoveryInv",
     target:
       '      // Accumulate (NEVER overwrite!) recovery intents across rejections\n      clientRecoveryIntents\' = clientRecoveryIntents.set(c, clientRecoveryIntents.get(c).union(rolledBack)),',
     replacement:
       '      // MUTANT M8: overwrite recovery text on each rejection instead of accumulating!\n      clientRecoveryIntents\' = clientRecoveryIntents.set(c, rolledBack),',
   },
   {
-    name: "M9: Tab reload drops persisted recovery text instead of carrying it across save/load",
-    expectedInvariant: "NoLostRejectionRecoveryInv",
+    name: "M9: Tab reload drops unacked edits from saved snapshot instead of persisting causalLog + unacked",
+    targetInvariant: "NoLostLiveEditsInv",
     target:
-      '      clientRecoveryIntents\' = clientRecoveryIntents.set("b", Set()).set("c", clientRecoveryIntents.get("b")),',
+      '      // Fresh reloaded tab ALWAYS mints a brand-new immutable replicaId (4) for new edits!\n      clientReplica\' = clientReplica.set("c", 4),\n      clientCounter\' = clientCounter.set("c", 0),\n      clientOps\' = clientOps.set("c", clientOps.get("b")),',
     replacement:
-      '      // MUTANT M9: drop rejectedRecoveryText on reload instead of persisting in save/load!\n      clientRecoveryIntents\' = clientRecoveryIntents.set("b", Set()).set("c", Set()),',
+      '      // MUTANT M9: drop unacked ops during reload!\n      clientReplica\' = clientReplica.set("c", 4),\n      clientCounter\' = clientCounter.set("c", 0),\n      clientOps\' = clientOps.set("c", clientOps.get("b").exclude(clientUnacked.get("b"))),',
+  },
+  {
+    name: "M10 (R2): Logical-cap bypass — server counts packed runs instead of logical op length",
+    targetInvariant: "LogicalCapacityInv",
+    target:
+      '    val newLogical = totalLogicalNodes(batch.exclude(serverOps))\n    val capOk = totalLogicalNodes(serverOps) + newLogical <= MAX_SERVER_LOGICAL_NODES',
+    replacement:
+      '    // MUTANT M10: check packed run count instead of logical character count!\n    val capOk = serverOps.size() + batch.exclude(serverOps).size() <= MAX_SERVER_LOGICAL_NODES',
+  },
+  {
+    name: "M11 (R2): Ack-span mismatch — deliverAck clears all unacked ops from same replica outside acked span",
+    targetInvariant: "SyncedClientMatchesServerInv",
+    target:
+      '      clientUnacked\' = clientUnacked.set(c, clientUnacked.get(c).filter(op => not(acks.contains(op.id)))),',
+    replacement:
+      '      // MUTANT M11: over-broad ack-span match clears unacked ops on same replica outside acked counter span!\n      clientUnacked\' = clientUnacked.set(c, clientUnacked.get(c).filter(op => not(acks.exists(a => a.replica == op.id.replica)))),',
+  },
+  {
+    name: "M12 (R2): Partial-overlap reconnect loss — connectAndWelcome drops missing suffix on replica already seen by server",
+    targetInvariant: "SyncedClientMatchesServerInv",
+    target:
+      '    // Dafny Theorem 18 (`ExportDeltaConverges`): export exact ops missing from serverSyncState\n    val toSend = merged.exclude(serverOps)',
+    replacement:
+      '    // MUTANT M12: faulty interval DVV subtraction drops missing suffix whenever server already has any op from same replica!\n    val toSend = merged.exclude(serverOps).filter(op => not(serverOps.exists(s => s.id.replica == op.id.replica)))',
   },
 ]
+
+// Verify every single invariant in `ProtocolSafetyInv` is individually targeted by at least one mutant!
+const covered = new Set(MUTANTS.map((m) => m.targetInvariant))
+for (const inv of REQUIRED_INVARIANTS) {
+  if (!covered.has(inv)) {
+    throw new Error(`Protocol invariant ${inv} is NOT covered by any individual mutant!`)
+  }
+}
 
 const lsqCli = resolveLsqCli()
 const env = envWithLocalBins()
@@ -113,7 +158,7 @@ try {
           lsqCli,
           "verify",
           mutantFile,
-          "--invariant=ProtocolSafetyInv",
+          `--invariant=${mutant.targetInvariant}`,
           "--main=sync_protocol",
           "--verifier=tlc",
         ],
@@ -128,20 +173,22 @@ try {
         failedAsExpected = true
       } else {
         throw new Error(
-          `Mutant "${mutant.name}" exited non-zero WITHOUT an invariant violation:\n${output}`,
+          `Mutant "${mutant.name}" exited non-zero WITHOUT violating ${mutant.targetInvariant}:\n${output}`,
         )
       }
     }
 
     if (!failedAsExpected) {
       throw new Error(
-        `VACUOUS INVARIANT DETECTED! Mutant "${mutant.name}" PASSED TLC without violating ${mutant.expectedInvariant}!`,
+        `VACUOUS INVARIANT DETECTED! Mutant "${mutant.name}" PASSED TLC against individual invariant ${mutant.targetInvariant}!`,
       )
     }
     caught += 1
-    console.log(`ok   [CAUGHT by TLC] ${mutant.name} -> violated ${mutant.expectedInvariant}`)
+    console.log(`ok   [CAUGHT by TLC --invariant=${mutant.targetInvariant}] ${mutant.name}`)
   }
-  console.log(`\nok   mutation suite: ${caught}/${MUTANTS.length} real protocol bugs caught by exhaustive TLC!`)
+  console.log(
+    `\nok   individual per-invariant mutation suite: ${caught}/${MUTANTS.length} mutants caught across ${REQUIRED_INVARIANTS.length}/${REQUIRED_INVARIANTS.length} individual invariants!`,
+  )
 } finally {
   rmSync(workDir, { recursive: true, force: true })
 }

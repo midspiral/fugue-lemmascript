@@ -25,13 +25,17 @@ import {
   applyTextDiff,
   applyTextEdit,
   coalesceNextWireBatch,
-  fugueOpKey,
+  encodePackedLog,
   generateReplicaId,
   isValidTree,
   packLog,
   parseClientMessage,
   parseServerMessage,
+  wirePackedLogLogicalLen,
   type FugueOp,
+  type PackedOp,
+  type SyncRejectedMessage,
+  type WirePackedOp,
 } from "../src/index"
 
 function connectClient(room: SyncRoom, sessionId: string, client: SyncClient) {
@@ -48,13 +52,13 @@ function deliverChunks(
   room: SyncRoom,
   senderId: string,
   sender: SyncClient,
-  chunks: FugueOp[][],
+  chunks: WirePackedOp[][],
   others: Array<{ id: string; client: SyncClient }> = [],
 ) {
   for (const chunk of chunks) {
     const res = room.handleOps(senderId, chunk)
     if (res.ok) {
-      sender.onAck(res.ack.keys)
+      sender.onAck(res.ack)
       if (res.broadcast) {
         for (const o of others) {
           if (o.client.isConnected()) {
@@ -174,7 +178,7 @@ test("Reload-before-ack AND reload with a half-open old socket never lose or dou
       // Idempotent no-op! Server did not duplicate or rebroadcast!
       assert.equal(rFresh.persistedOps.length, 0)
       assert.equal(rFresh.broadcast, null)
-      tab2.onAck(rFresh.ack.keys)
+      tab2.onAck(rFresh.ack)
     }
 
     // Tab2 types more after reload under its fresh replicaId -> merges cleanly!
@@ -235,7 +239,7 @@ test("Silent drop with in-flight ops never loses edits & offline delete never de
 
   // Case 1: Silent network drop while Alice thinks she is connected
   const inFlight = alice.insert(5, " world")
-  assert.equal(inFlight.opsToSend.length, 6)
+  assert.equal(wirePackedLogLogicalLen(inFlight.opsToSend), 6)
   alice.onDisconnect()
   room.disconnect("a")
   const wAlice = connectClient(room, "a2", alice)
@@ -258,7 +262,7 @@ test("Silent drop with in-flight ops never loses edits & offline delete never de
 })
 
 test("Transactional handleOpsAsync save failure preserves room integrity and recovers cleanly on reconnect", async () => {
-  const persistedBatches: FugueOp[][] = []
+  const persistedBatches: PackedOp[][] = []
   let failNextWrite = true
 
   const room = new SyncRoom({ roomId: "async-save" })
@@ -295,7 +299,7 @@ test("Transactional handleOpsAsync save failure preserves room integrity and rec
   })
   assert.equal(okRes.ok, true)
   if (okRes.ok) {
-    alice.onAck(okRes.ack.keys)
+    alice.onAck(okRes.ack)
     if (okRes.broadcast) bob.onRemoteOps(okRes.broadcast.ops)
   }
 
@@ -303,8 +307,8 @@ test("Transactional handleOpsAsync save failure preserves room integrity and rec
   assert.equal(room.getText(), "first second")
   assert.equal(bob.getText(), "first second")
 
-  // Rehydrate brand-new SyncRoom from persisted batch rows (zero server replica counter needed!)
-  const restarted = SyncRoom.fromOpBatches(persistedBatches, { roomId: "async-save" })
+  // Rehydrate brand-new SyncRoom from persisted packed batch rows (zero server replica counter needed!)
+  const restarted = SyncRoom.fromPackedBatches(persistedBatches, { roomId: "async-save" })
   assert.equal(restarted.getText(), "first second")
 })
 
@@ -363,13 +367,7 @@ test("maxNodes cap, RBAC viewer non-interference, getOwnerId cross-user spoofing
   assert.equal(hv.ok, true)
   // Viewer cannot write
   const vWrite = rbacRoom.handleOps("v1", [
-    {
-      tag: "insert",
-      id: { replica: viewer.getReplicaId(), counter: 1 },
-      parent: { replica: 0, counter: 0 },
-      side: "right",
-      value: "X",
-    },
+    ["i", viewer.getReplicaId(), 1, 0, 0, "r", "X"],
   ])
   assert.equal(vWrite.ok, false)
   // Editor's next edit succeeds immediately (NOT fenced or rolled back!)
@@ -382,38 +380,20 @@ test("maxNodes cap, RBAC viewer non-interference, getOwnerId cross-user spoofing
   //    while Alice's own second tab ("e2", userId="alice") CAN finish syncing Alice's replicaId!
   rbacRoom.connect("eve", { userId: "eve", role: "editor" })
   const spoofRes = rbacRoom.handleOps("eve", [
-    {
-      tag: "insert",
-      id: { replica: editor.getReplicaId(), counter: 99 },
-      parent: { replica: 0, counter: 0 },
-      side: "right",
-      value: "Z",
-    },
+    ["i", editor.getReplicaId(), 99, 0, 0, "r", "Z"],
   ])
   assert.equal(spoofRes.ok, false)
   if (!spoofRes.ok) assert.equal(spoofRes.rejected?.reason, "replica ownership mismatch")
 
   rbacRoom.connect("e2", { userId: "alice", role: "editor" })
   const sameUserRes = rbacRoom.handleOps("e2", [
-    {
-      tag: "insert",
-      id: { replica: editor.getReplicaId(), counter: 99 },
-      parent: { replica: 0, counter: 0 },
-      side: "right",
-      value: "?",
-    },
+    ["i", editor.getReplicaId(), 99, 0, 0, "r", "?"],
   ])
   assert.equal(sameUserRes.ok, true)
 
   // Non-causal orphan batch rejected atomically
   const orphanRes = rbacRoom.handleOps("e1", [
-    {
-      tag: "insert",
-      id: { replica: editor.getReplicaId(), counter: 100 },
-      parent: { replica: 77, counter: 1 },
-      side: "right",
-      value: "a",
-    },
+    ["i", editor.getReplicaId(), 100, 77, 1, "r", "a"],
   ])
   assert.equal(orphanRes.ok, false)
 
@@ -464,7 +444,7 @@ test("400-run multi-step SyncClient undo/redo fuzzing across random disconnects 
         continue
       }
 
-      let chunks: FugueOp[][] = []
+      let chunks: WirePackedOp[][] = []
       const text = client.getText()
       if (r < 0.4 || (text.length === 0 && !client.canUndo() && !client.canRedo())) {
         const idx = Math.floor(rand() * (text.length + 1))
@@ -546,7 +526,7 @@ test("PR review regressions: sync & async handleHello during persistBatch, half-
       throw new Error("should not persist idempotent duplicate!")
     })
     assert.equal(r2.ok, true)
-    if (r2.ok) a.onAck(r2.ack.keys)
+    if (r2.ok) a.onAck(r2.ack)
     assert.equal(room.getText(), "hi")
     assert.equal(a.getText(), "hi")
   }
@@ -570,7 +550,7 @@ test("PR review regressions: sync & async handleHello during persistBatch, half-
 
   // 2. Room restart with zero persisted ops -> NO server replica counter needed, zero lost text!
   {
-    const db: FugueOp[][] = []
+    const db: PackedOp[][] = []
     let room = new SyncRoom({ roomId: "restart-empty" })
     const a = new SyncClient({ roomId: "restart-empty" })
     const b = new SyncClient({ roomId: "restart-empty" })
@@ -584,12 +564,12 @@ test("PR review regressions: sync & async handleHello during persistBatch, half-
     a.onDisconnect()
 
     // Restart from empty db
-    room = SyncRoom.fromOpBatches(db, { roomId: "restart-empty" })
+    room = SyncRoom.fromPackedBatches(db, { roomId: "restart-empty" })
     connectClient(room, "b", b)
     const sb = b.insert(0, "bob!!").chunks[0]
     const rr = room.handleOps("b", sb)
     assert.equal(rr.ok, true)
-    if (rr.ok) b.onAck(rr.ack.keys)
+    if (rr.ok) b.onAck(rr.ack)
 
     const w = connectClient(room, "a2", a)
     deliverChunks(room, "a2", a, w.chunks, [{ id: "b", client: b }])
@@ -733,7 +713,7 @@ test("Review Round 3 regressions: roomId/roomEpoch mismatch, post-rejection resy
     assert.equal(client.onRejected(res2.rejected).ignored, true)
 
     // While already awaiting resync, stale ack is ignored (no duplicate hello spam)
-    assert.equal(client.onAck(["D:999999:1"]).needsResync, false)
+    assert.equal(client.onAck({ inserts: [], deletes: [[999999, 1, 1]] }).needsResync, false)
     assert.equal(client.isAwaitingResync(), true)
 
     // Sending `resyncHello` clears the server fence and converges client to server's "bc" bit-for-bit!
@@ -751,7 +731,7 @@ test("Review Round 3 regressions: roomId/roomEpoch mismatch, post-rejection resy
 
     // Separate check: if `onAck` arrives for an op missing from local doc while NOT awaiting resync,
     // `onAck` detects the gap and transitions the client into `awaitingResync = true`!
-    const missingAck = client.onAck(["I:999999:1"])
+    const missingAck = client.onAck({ inserts: [[999999, 1, 1]], deletes: [] })
     assert.equal(missingAck.needsResync, true)
     assert.equal(client.isConnected(), false)
     assert.equal(client.isAwaitingResync(), true)
@@ -761,7 +741,7 @@ test("Review Round 3 regressions: roomId/roomEpoch mismatch, post-rejection resy
   {
     const room = new SyncRoom({ roomId: "wake-note" })
     const c = new SyncClient({ roomId: "wake-note" })
-    const ops = c.insert(0, "keep me").ops
+    const ops = encodePackedLog(packLog(c.insert(0, "keep me").ops))
     const syncRes = room.handleOps("unregistered", ops)
     assert.equal(syncRes.ok, false)
     if (!syncRes.ok) {
@@ -976,10 +956,10 @@ test("Adversarial randomized stateful fuzzer: 200 runs x 40 steps across chunked
 
   for (let run = 0; run < 200; run++) {
     let epochNum = 1
-    let persistedBatches: FugueOp[][] = []
+    let persistedBatches: PackedOp[][] = []
     let writeAllowed = [true, true, true]
-    const makeRoomA = (batches: FugueOp[][]) =>
-      SyncRoom.fromOpBatches<{ idx: number }>(batches, {
+    const makeRoomA = (batches: PackedOp[][]) =>
+      SyncRoom.fromPackedBatches<{ idx: number }>(batches, {
         roomId: "room-A",
         roomEpoch: `ep-${epochNum}`,
         maxNodes: 26,
@@ -996,12 +976,8 @@ test("Adversarial randomized stateful fuzzer: 200 runs x 40 steps across chunked
       new SyncClient({ roomId: "room-A" }),
     ]
     const sids: Array<string | null> = [null, null, null]
-    const wireChunks: FugueOp[][][] = [[], [], []]
-    const wireRejects: Array<Array<{ type: "rejected"; reason: string; fullOps: FugueOp[] }>> = [
-      [],
-      [],
-      [],
-    ]
+    const wireChunks: WirePackedOp[][][] = [[], [], []]
+    const wireRejects: SyncRejectedMessage[][] = [[], [], []]
     const expectedRecovery: string[] = ["", "", ""]
     const mintedById = new Map<string, string>()
     let sidSeq = 0
@@ -1092,7 +1068,7 @@ test("Adversarial randomized stateful fuzzer: 200 runs x 40 steps across chunked
         })
         if (srv.ok) {
           if (c.isConnected()) {
-            const ackRes = c.onAck(srv.ack.keys)
+            const ackRes = c.onAck(srv.ack)
             if (ackRes.needsResync) wireChunks[i] = []
           }
           if (srv.broadcast) {
@@ -1211,7 +1187,7 @@ test("Adversarial randomized stateful fuzzer: 200 runs x 40 steps across chunked
           const chunk = wireChunks[j].shift()!
           const srv = roomA.handleOps(sids[j]!, chunk)
           if (srv.ok) {
-            clients[j].onAck(srv.ack.keys)
+            clients[j].onAck(srv.ack)
             if (srv.broadcast) {
               for (let k = 0; k < 3; k++) {
                 if (k !== j && clients[k].isConnected()) {
@@ -1268,9 +1244,10 @@ test("Review Round 5 regressions: onRemoteOps requires connected, SyncClient req
     const peerInEmptyRoom2 = new SyncClient({ roomId: "note-2" })
     connectClient(room2, "p2", peerInEmptyRoom2)
     const rootAttachedOps = peerInEmptyRoom2.insert(0, "SECRET2").opsToSend
-    assert.equal(rootAttachedOps[0].tag, "insert")
-    if (rootAttachedOps[0].tag === "insert") {
-      assert.deepEqual(rootAttachedOps[0].parent, { replica: 0, counter: 0 })
+    assert.equal(rootAttachedOps[0][0], "i")
+    if (rootAttachedOps[0][0] === "i") {
+      assert.equal(rootAttachedOps[0][3], 0)
+      assert.equal(rootAttachedOps[0][4], 0)
     }
     assert.equal(room2.handleOps("p2", rootAttachedOps).ok, true)
 
@@ -1559,16 +1536,16 @@ test("Integration hardening: generateReplicaId requires CSPRNG, applyLocalPeerOp
     const room = new SyncRoom({ roomId: "note-1" })
     const w = connectClient(room, "s1", tabA)
     assert.equal(w.mismatch, null)
-    assert.equal(w.opsToSend.length, 2)
+    assert.equal(wirePackedLogLogicalLen(w.opsToSend), 2)
     deliverChunks(room, "s1", tabA, w.chunks)
     assert.equal(room.getText(), tabA.getText())
     assert.equal(tabA.hasUnsyncedOps(), false)
   }
 
-  // 3. Cloudflare Durable Object hibernation wakeup: SyncRoom.fromOpBatches + idempotent connect(sid)
+  // 3. Cloudflare Durable Object hibernation wakeup: SyncRoom.fromPackedBatches + idempotent connect(sid)
   //    accepts incoming ops immediately on a woken socket without requiring a fresh hello!
   {
-    const batches: FugueOp[][] = []
+    const batches: PackedOp[][] = []
     const client = new SyncClient({ roomId: "hibernated-note" })
     let room = new SyncRoom({ roomId: "hibernated-note" })
     room.connect("ws-1", { role: "editor" })
@@ -1581,10 +1558,10 @@ test("Integration hardening: generateReplicaId requires CSPRNG, applyLocalPeerOp
       batches.push(b)
     })
     assert.equal(r1.ok, true)
-    if (r1.ok) client.onAck(r1.ack.keys)
+    if (r1.ok) client.onAck(r1.ack)
 
     // Simulate DO hibernation eviction & wakeup: rehydrate SyncRoom, re-register ws-1 idempotently
-    room = SyncRoom.fromOpBatches(batches, { roomId: "hibernated-note" })
+    room = SyncRoom.fromPackedBatches(batches, { roomId: "hibernated-note" })
     room.connect("ws-1", { role: "editor" })
     room.connect("ws-1", { role: "editor" }) // idempotent!
 
@@ -1594,7 +1571,7 @@ test("Integration hardening: generateReplicaId requires CSPRNG, applyLocalPeerOp
       batches.push(b)
     })
     assert.equal(r2.ok, true)
-    if (r2.ok) client.onAck(r2.ack.keys)
+    if (r2.ok) client.onAck(r2.ack)
     assert.equal(room.getText(), "before after")
     assert.equal(client.getText(), "before after")
   }
@@ -1602,7 +1579,7 @@ test("Integration hardening: generateReplicaId requires CSPRNG, applyLocalPeerOp
   // 4. handleOpsAsync passes brand-new `(replicaId, ownerId)` bindings in `meta.newReplicaOwners`
   //    to `persistBatch` so callers persist ops + ownership atomically in one transaction!
   {
-    const savedOps: FugueOp[][] = []
+    const savedOps: PackedOp[][] = []
     const savedOwners: Array<[number, string]> = []
     let failFirst = true
 
@@ -1646,32 +1623,22 @@ test("Integration hardening: generateReplicaId requires CSPRNG, applyLocalPeerOp
     assert.deepEqual(seenSecondMeta, [])
 
     // Rehydrated room with persisted savedOwners blocks spoofing by eve immediately!
-    const restarted = SyncRoom.fromOpBatches<{ email: string }>(savedOps, {
+    const restarted = SyncRoom.fromPackedBatches<{ email: string }>(savedOps, {
       roomId: "owner-tx",
       getOwnerId: (_sid, meta) => meta?.email,
       replicaOwners: savedOwners,
     })
     restarted.connect("eve", { email: "eve@example.com" })
     const spoof = restarted.handleOps("eve", [
-      {
-        tag: "insert",
-        id: { replica: alice.getReplicaId(), counter: 99 },
-        parent: { replica: 0, counter: 0 },
-        side: "right",
-        value: "X",
-      },
+      ["i", alice.getReplicaId(), 99, 0, 0, "r", "X"],
     ])
     assert.equal(spoof.ok, false)
     if (!spoof.ok) assert.equal(spoof.rejected?.reason, "replica ownership mismatch")
 
-    // Oversized ops batch returns a clear batch size limit reason instead of generic invalid payload
+    // Oversized ops batch returns a clear batch size limit reason (enforced on LOGICAL ops even when packed!)
     const cappedRoom = new SyncRoom({ roomId: "cap-ops", maxOpsPerMessage: 2 })
     cappedRoom.connect("s1")
-    const overBatch = cappedRoom.handleOps("s1", [
-      { tag: "delete", target: { replica: 1, counter: 1 } },
-      { tag: "delete", target: { replica: 1, counter: 2 } },
-      { tag: "delete", target: { replica: 1, counter: 3 } },
-    ])
+    const overBatch = cappedRoom.handleOps("s1", [["d", 1, 1, 3, 1]])
     assert.equal(overBatch.ok, false)
     if (!overBatch.ok) {
       assert.equal(overBatch.rejected?.reason, "batch size limit (2 ops) exceeded")
@@ -1757,7 +1724,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     // 2a. Live 1,001-op replacement stays in ONE atomic chunk (1,001 <= 4,000) -> rejects cleanly!
     const rep = client.replace(0, 1_000, "B")
     assert.equal(rep.chunks.length, 1, "1,001-op replacement must stay in ONE atomic message under maxOpsPerMessage=4000!")
-    assert.equal(rep.chunks[0][0].tag, "insert", "replace emits insert BEFORE deletes!")
+    assert.equal(rep.chunks[0][0][0], "i", "replace emits insert BEFORE deletes!")
 
     const r1 = room.handleOps("c1", rep.chunks[0])
     assert.equal(r1.ok, false)
@@ -1793,7 +1760,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     //     splits into chunks with insert FIRST so Chunk 1 rejects atomically before any delete commits!
     const bigRep = client.replace(0, 4_500, "D")
     assert.ok(bigRep.chunks.length > 1)
-    assert.equal(bigRep.chunks[0][0].tag, "insert")
+    assert.equal(bigRep.chunks[0][0][0], "i")
     const rBig = room.handleOps("c1", bigRep.chunks[0])
     assert.equal(rBig.ok, false)
     assert.equal(room.getText().length, 11_999)
@@ -1802,7 +1769,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
   // 3. P1 #4: 50,001 inserted & deleted chars in a 250,000-node SyncRoom ->
   //    BOTH returning client hello AND fresh client welcome parse and succeed!
   {
-    const persisted: FugueOp[][] = []
+    const persisted: PackedOp[][] = []
     const room = new SyncRoom({ roomId: "big-tombstones", maxNodes: 250_000, maxOpsPerMessage: 4_000 })
     const writer = new SyncClient({ roomId: "big-tombstones" })
     connectClient(room, "w", writer)
@@ -1813,7 +1780,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
         persisted.push(b)
       })
       assert.equal(r.ok, true)
-      if (r.ok) writer.onAck(r.ack.keys)
+      if (r.ok) writer.onAck(r.ack)
     }
     const del = writer.delete(0, 50_001, 2_000)
     for (const chunk of del.chunks) {
@@ -1821,10 +1788,11 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
         persisted.push(b)
       })
       assert.equal(r.ok, true)
-      if (r.ok) writer.onAck(r.ack.keys)
+      if (r.ok) writer.onAck(r.ack)
     }
     assert.equal(room.getText(), "")
-    assert.equal(room.getDoc().getSyncState().deleted.length, 50_001)
+    // R2 interval DVV collapses all 50,001 contiguous tombstones into ONE single span!
+    assert.deepEqual(room.getDoc().getSyncState().deleted, [[writer.getReplicaId(), 1, 50_001]])
 
     // Returning client reconnects with 50,001 deleted IDs in hello.syncState
     const parsedHello = parseClientMessage(writer.createHelloMessage(), {
@@ -1878,7 +1846,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     const srvP = room.handleOps("c", insP.opsToSend)
     assert.equal(srvP.ok, true)
     if (!srvP.ok || !srvP.broadcast) throw new Error("expected broadcast for P")
-    writerC.onAck(srvP.ack.keys)
+    writerC.onAck(srvP.ack)
     tabA.onRemoteOps(srvP.broadcast.ops)
     assert.equal(tabA.getText(), "PX")
     assert.equal(tabB.getText(), "X")
@@ -1895,7 +1863,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     // Now P arrives at Tab B via WebSocket -> drains deferred [insert A, delete X] atomically & returns peerChunks!
     const remoteRes = tabB.onRemoteOps(srvP.broadcast.ops)
     assert.equal(tabB.getText(), "PA")
-    assert.equal(remoteRes.peerOpsToSend.length, 2)
+    assert.equal(wirePackedLogLogicalLen(remoteRes.peerOpsToSend), 2)
     assert.equal(remoteRes.peerChunks.length, 1, "Drained peer replacement stays in ONE atomic chunk!")
     assert.equal(tabB.hasUnsyncedOps(), true, "Drained peer ops stay unconfirmed until server confirms them!")
 
@@ -1917,11 +1885,11 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     assert.equal(deferred2.deferred, true)
     const room2 = new SyncRoom({ roomId: "late-parent" })
     room2.connect("s")
-    room2.handleOps("s", seedX.ops)
-    room2.handleOps("s", insP.ops)
+    room2.handleOps("s", encodePackedLog(packLog(seedX.ops)))
+    room2.handleOps("s", encodePackedLog(packLog(insP.ops)))
     const w2 = connectClient(room2, "b2", tabB2)
     assert.equal(tabB2.getText(), "PA")
-    assert.equal(w2.opsToSend.length, 2)
+    assert.equal(wirePackedLogLogicalLen(w2.opsToSend), 2)
     deliverChunks(room2, "b2", tabB2, w2.chunks)
     assert.equal(room2.getText(), "PA")
   }
@@ -1934,7 +1902,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     assert.equal(c.getServerMaxOpsPerMessage(), 2)
     const ins3 = c.insert(0, "abc")
     assert.deepEqual(
-      ins3.chunks.map((ch) => ch.length),
+      ins3.chunks.map((ch) => wirePackedLogLogicalLen(ch)),
       [2, 1],
     )
     deliverChunks(tinyRoom, "c", c, ins3.chunks)
@@ -1956,7 +1924,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     const srvP = room.handleOps("c", insP.opsToSend)
     assert.equal(srvP.ok, true)
     if (!srvP.ok || !srvP.broadcast) throw new Error("expected broadcast for P")
-    writerC.onAck(srvP.ack.keys)
+    writerC.onAck(srvP.ack)
     tabA.onRemoteOps(srvP.broadcast.ops)
 
     // Tab A types 260 dependent single-char keystrokes after P and sends each over BC to Tab B
@@ -1981,7 +1949,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     const drained = tabB.onRemoteOps(srvP.broadcast.ops)
     assert.equal(tabB.getPendingPeerBatchCount(), 0)
     assert.equal(tabB.getText(), expected)
-    assert.equal(drained.peerOpsToSend.length, 260)
+    assert.equal(wirePackedLogLogicalLen(drained.peerOpsToSend), 260)
     assert.equal(drained.peerChunks.length, 1, "260 drained keystrokes coalesce into 1 wire chunk")
     deliverChunks(room, "b", tabB, drained.peerChunks)
     assert.equal(room.getText(), expected)
@@ -2007,7 +1975,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     const srvP = room.handleOps("c", insP.opsToSend)
     assert.equal(srvP.ok, true)
     if (!srvP.ok || !srvP.broadcast) throw new Error("expected broadcast for P")
-    writerC.onAck(srvP.ack.keys)
+    writerC.onAck(srvP.ack)
     tabA.onRemoteOps(srvP.broadcast.ops)
 
     // Tab A replaces X -> A and broadcasts to Tab B before P reaches Tab B, then closes
@@ -2031,7 +1999,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     const w = connectClient(room, "b-reloaded", reloaded)
     assert.equal(reloaded.getPendingPeerBatchCount(), 0)
     assert.equal(reloaded.getText(), "PA")
-    assert.equal(w.opsToSend.length, 2)
+    assert.equal(wirePackedLogLogicalLen(w.opsToSend), 2)
     deliverChunks(room, "b-reloaded", reloaded, w.chunks)
     assert.equal(room.getText(), "PA")
   }
@@ -2061,7 +2029,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     const srvP = room.handleOps("c", insP.opsToSend)
     assert.equal(srvP.ok, true)
     if (!srvP.ok || !srvP.broadcast) throw new Error("expected broadcast for P")
-    writerC.onAck(srvP.ack.keys)
+    writerC.onAck(srvP.ack)
     tabA.onRemoteOps(srvP.broadcast.ops)
     assert.equal(tabA.getText(), "PX")
 
@@ -2080,7 +2048,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     // Case A: P arrives via onRemoteOps -> Batch 1 MUST remain a single 3,501-op chunk (NOT split into 1,000s!)
     const remoteRes = tabB.onRemoteOps(srvP.broadcast.ops)
     assert.deepEqual(
-      remoteRes.peerChunks.map((c) => c.length),
+      remoteRes.peerChunks.map((c) => wirePackedLogLogicalLen(c)),
       [3_501, 1_000],
       "Atomic replacement batch MUST NOT be split when a second deferred edit pushes combined ops over maxOpsPerMessage!",
     )
@@ -2093,7 +2061,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     const reloaded = SyncClient.load(savedBeforeP, { roomId: "defer-boundary" })
     const w = connectClient(room, "b-reloaded", reloaded)
     assert.deepEqual(
-      w.chunks.map((c) => c.length),
+      w.chunks.map((c) => wirePackedLogLogicalLen(c)),
       [3_501, 1_000],
       "onWelcome must also preserve deferred atomic replacement boundaries!",
     )
@@ -2124,7 +2092,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     const [a] = join("1")
     const [b] = join("2")
     room.connect("3")
-    const srvP = room.handleOps("3", writer.insert(0, "P"))
+    const srvP = room.handleOps("3", encodePackedLog(packLog(writer.insert(0, "P"))))
     assert.equal(srvP.ok, true)
     if (!srvP.ok || !srvP.broadcast) throw new Error("expected broadcast for P")
     assert.equal(maxNodes - room.getNodeCount(), 1)
@@ -2141,7 +2109,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     const [reloaded, { chunks }] = join("4", SyncClient.load(b.save(), { roomId }))
     assert.equal(reloaded.getText(), "PX")
     assert.deepEqual(
-      chunks.map((c) => c.length),
+      chunks.map((c) => wirePackedLogLogicalLen(c)),
       size === 1 ? [4] : [4_000, 4_000],
     )
     for (const chunk of chunks) {
@@ -2150,37 +2118,44 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
         if (res.rejected) reloaded.onRejected(res.rejected)
         break
       }
-      reloaded.onAck(res.ack.keys)
+      reloaded.onAck(res.ack)
     }
     assert.equal(room.getText(), "PX", "undone offline edit must not become visible on reconnect")
   }
 
-  // 10. Wave 3: Delete legacy 2-node emoji -> ack -> SyncClient.undo() -> SyncRoom accepts strict live op!
+  // 10. Clean-break v0.3 strict Unicode scalar enforcement: lone surrogates are rejected across
+  //     SyncRoom.fromOpBatches, SyncRoom.fromPackedBatches, and live handleOps, while valid
+  //     astral emoji code points ("A😀B") delete/undo/redo cleanly over compressed v3 wire ops!
   {
-    const legacyOps: FugueOp[] = [
+    const legacySurrogateOps: FugueOp[] = [
       { tag: "insert", id: { replica: 10, counter: 1 }, parent: { replica: 0, counter: 0 }, side: "right", value: "A" },
       { tag: "insert", id: { replica: 10, counter: 2 }, parent: { replica: 10, counter: 1 }, side: "right", value: "\uD83D" },
       { tag: "insert", id: { replica: 10, counter: 3 }, parent: { replica: 10, counter: 2 }, side: "right", value: "\uDE00" },
       { tag: "insert", id: { replica: 10, counter: 4 }, parent: { replica: 10, counter: 3 }, side: "right", value: "B" },
     ]
-    const room = SyncRoom.fromOpBatches([legacyOps], {
-      roomId: "legacy-emoji-live-undo",
-      allowLegacySurrogate: false,
-    })
-    const alice = new SyncClient({ roomId: "legacy-emoji-live-undo" })
-    const bob = new SyncClient({ roomId: "legacy-emoji-live-undo" })
+    assert.throws(() =>
+      SyncRoom.fromOpBatches([legacySurrogateOps], { roomId: "reject-surrogate" }),
+    )
+    const room = new SyncRoom({ roomId: "strict-emoji-v3" })
+    const alice = new SyncClient({ roomId: "strict-emoji-v3" })
+    const bob = new SyncClient({ roomId: "strict-emoji-v3" })
     connectClient(room, "a", alice)
     connectClient(room, "b", bob)
+    // Wire lone surrogate rejected atomically on an untrusted session
+    room.connect("bad")
+    const badWire = room.handleOps("bad", [["i", 999, 1, 0, 0, "r", "A\uD83DB"]])
+    assert.equal(badWire.ok, false)
+
+    // Valid single-code-point emoji round-trips cleanly across insert -> delete -> undo -> redo
+    deliverChunks(room, "a", alice, alice.insert(0, "A😀B").chunks, [{ id: "b", client: bob }])
     assert.equal(alice.getText(), "A😀B")
     assert.equal(bob.getText(), "A😀B")
 
-    // Alice deletes legacy 2-node emoji and server acknowledges
-    const del = alice.delete(1, 2)
+    const del = alice.delete(1, 1)
     deliverChunks(room, "a", alice, del.chunks, [{ id: "b", client: bob }])
     assert.equal(room.getText(), "AB")
     assert.equal(bob.getText(), "AB")
 
-    // Alice undoes -> SyncRoom with strict live parsing MUST accept the normalized 1-node emoji!
     const undo = alice.undo()
     assert.equal(undo.ops.length, 1)
     assert.equal(alice.getText(), "A😀B")
@@ -2189,7 +2164,6 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     assert.equal(bob.getText(), "A😀B")
     assert.equal(FugueDoc.treesEqual(alice.getDoc(), bob.getDoc()), true)
 
-    // Redo -> Undo round-trip also syncs cleanly under strict live parsing
     const redo = alice.redo()
     deliverChunks(room, "a", alice, redo.chunks, [{ id: "b", client: bob }])
     assert.equal(room.getText(), "AB")
@@ -2291,16 +2265,18 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     const cRoom = new SyncRoom({ roomId: "coalesce-test" })
     const c = new SyncClient({ roomId: "coalesce-test" })
     connectClient(cRoom, "c", c)
-    const queue: FugueOp[][] = []
+    const queue: WirePackedOp[][] = []
     for (let i = 0; i < 80; i++) {
       queue.push(...c.insert(i, "a").chunks)
     }
     assert.equal(queue.length, 80)
     const firstBatch = coalesceNextWireBatch(queue, 50)
-    assert.equal(firstBatch?.length, 50)
+    assert.equal(firstBatch ? wirePackedLogLogicalLen(firstBatch) : -1, 50)
+    assert.equal(firstBatch?.length, 1, "50 sequential single-char inserts re-pack into ONE insertRun tuple!")
     assert.equal(queue.length, 30)
     const secondBatch = coalesceNextWireBatch(queue, 50)
-    assert.equal(secondBatch?.length, 30)
+    assert.equal(secondBatch ? wirePackedLogLogicalLen(secondBatch) : -1, 30)
+    assert.equal(secondBatch?.length, 1, "30 sequential single-char inserts re-pack into ONE insertRun tuple!")
     assert.equal(coalesceNextWireBatch(queue, 50), null)
 
     // Mixed replacement MUST stay intact and NOT merge with adjacent plain inserts or deletes
@@ -2309,7 +2285,7 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     connectClient(mixedRoom, "m", mc)
     deliverChunks(mixedRoom, "m", mc, mc.insert(0, "hello").chunks)
 
-    const q2: FugueOp[][] = []
+    const q2: WirePackedOp[][] = []
     q2.push(...mc.insert(5, "!").chunks) // plain insert (1 op)
     q2.push(...mc.insert(6, "?").chunks) // plain insert (1 op)
     q2.push(...mc.replace(0, 5, "WORLD").chunks) // mixed replacement (10 ops)
@@ -2317,11 +2293,11 @@ test("External review P1 regressions: online applyLocalPeerOps forwarding, inser
     q2.push(...mc.delete(0, 1).chunks) // plain delete (1 op)
 
     const b1 = coalesceNextWireBatch(q2, 1_000)
-    assert.equal(b1?.length, 2, "two plain inserts coalesce into one wire batch")
+    assert.equal(b1 ? wirePackedLogLogicalLen(b1) : -1, 2, "two plain inserts coalesce into one wire batch")
     const b2 = coalesceNextWireBatch(q2, 1_000)
-    assert.equal(b2?.length, 10, "mixed replacement stays whole and isolated")
+    assert.equal(b2 ? wirePackedLogLogicalLen(b2) : -1, 10, "mixed replacement stays whole and isolated")
     const b3 = coalesceNextWireBatch(q2, 1_000)
-    assert.equal(b3?.length, 2, "two plain deletes coalesce into one wire batch")
+    assert.equal(b3 ? wirePackedLogLogicalLen(b3) : -1, 2, "two plain deletes coalesce into one wire batch")
     assert.equal(coalesceNextWireBatch(q2, 1_000), null)
 
     // peekUndoInsertCount / peekRedoInsertCount accurately predict node insertions (incl. delete undo & replace!)
@@ -2377,7 +2353,7 @@ test("R1 acceptance: History A vs. History B replacement atomicity (in-memory & 
 
     const w = connectClient(room, "c2", client)
     assert.deepEqual(
-      w.chunks.map((c) => c.length),
+      w.chunks.map((c) => wirePackedLogLogicalLen(c)),
       variant === "A" ? [2, 3] : [3, 2],
       `History ${variant} (viaSaveLoad=${viaSaveLoad}) must preserve atomic replacement boundary!`,
     )
@@ -2389,7 +2365,7 @@ test("R1 acceptance: History A vs. History B replacement atomicity (in-memory & 
         client.onRejected(res.rejected!)
         break
       }
-      client.onAck(res.ack.keys)
+      client.onAck(res.ack)
     }
 
     return {
@@ -2452,7 +2428,7 @@ test("R1 acceptance: History A vs. History B replacement atomicity (in-memory & 
     const w = connectClient(room, "c2", client)
     assert.equal(client.getAtomicGroupCount(), 1, "insert-only remaining atomic group MUST survive welcome filtering!")
     assert.deepEqual(
-      w.chunks.map((c) => c.length),
+      w.chunks.map((c) => wirePackedLogLogicalLen(c)),
       [2, 2],
       "insert-only remaining group {I(A), I(B)} MUST NOT be split into [3, 1]!",
     )
@@ -2465,7 +2441,7 @@ test("R1 acceptance: History A vs. History B replacement atomicity (in-memory & 
         client.onRejected(res.rejected!)
         break
       }
-      client.onAck(res.ack.keys)
+      client.onAck(res.ack)
     }
     assert.equal(room.getText(), "pq", "insert-only remaining group rejected atomically -> no half-committed 'pqA'!")
     assert.equal(client.getRejectedRecoveryText(), "AB")
@@ -2481,7 +2457,7 @@ test("R1 acceptance: History A vs. History B replacement atomicity (in-memory & 
     cAck.insert(0, "pq")
     const repOps = cAck.replace(2, 1, "AB").ops
     const delOp = repOps.find((op) => op.tag === "delete")!
-    cAck.onAck([fugueOpKey(delOp)])
+    cAck.onAck({ inserts: [], deletes: [[delOp.target.replica, delOp.target.counter, 1]] })
     assert.equal(cAck.getAtomicGroupCount(), 1, "onAck leaving insert-only group MUST preserve group!")
     const snapInsOnly = JSON.parse(cAck.save()) as { atomicGroups?: Array<{ i: unknown[]; d: unknown[] }> }
     assert.equal(snapInsOnly.atomicGroups?.length, 1)
@@ -2492,7 +2468,7 @@ test("R1 acceptance: History A vs. History B replacement atomicity (in-memory & 
     // Peer deletes 'x' on server so reconnect delta contains only [I(p), I(q), I(A), I(B)]
     deliverChunks(roomAck, "s", seedAck, seedAck.delete(0, 1).chunks)
     const wInsOnly = connectClient(roomAck, "c2", reloadedInsOnly)
-    assert.deepEqual(wInsOnly.chunks.map((c) => c.length), [2, 2])
+    assert.deepEqual(wInsOnly.chunks.map((c) => wirePackedLogLogicalLen(c)), [2, 2])
   }
 
   {
@@ -2512,9 +2488,9 @@ test("R1 acceptance: History A vs. History B replacement atomicity (in-memory & 
     const insA = rep.ops.find((op) => op.tag === "insert")!
 
     // Suppose I(A) already reached server (e.g. via peer relay) and is acked locally!
-    const seedAckRes = room.handleOps("s", [insA])
+    const seedAckRes = room.handleOps("s", encodePackedLog(packLog([insA])))
     assert.equal(seedAckRes.ok, true)
-    client.onAck([fugueOpKey(insA)])
+    client.onAck({ inserts: [[insA.id.replica, insA.id.counter, 1]], deletes: [] })
     assert.equal(client.getAtomicGroupCount(), 1, "onAck leaving delete-only group MUST preserve group!")
 
     // Snapshot preserves delete-only atomic group { i: [], d: [...] } across save()/load()
@@ -2529,7 +2505,7 @@ test("R1 acceptance: History A vs. History B replacement atomicity (in-memory & 
     const w = connectClient(room, "c2", reloaded)
     assert.equal(reloaded.getAtomicGroupCount(), 1, "delete-only remaining group MUST survive onWelcome!")
     assert.deepEqual(
-      w.chunks.map((c) => c.length),
+      w.chunks.map((c) => wirePackedLogLogicalLen(c)),
       [2, 2],
       "delete-only remaining group {D(x), D(y)} MUST NOT be split into [3, 1]!",
     )
@@ -2561,7 +2537,7 @@ test("R1 acceptance: History A vs. History B replacement atomicity (in-memory & 
     const srvP = room.handleOps("p", insP.opsToSend)
     assert.equal(srvP.ok, true)
     if (!srvP.ok || !srvP.broadcast) throw new Error("expected P")
-    peerP.onAck(srvP.ack.keys)
+    peerP.onAck(srvP.ack)
     tabA.onRemoteOps(srvP.broadcast.ops)
 
     // tabB goes offline and makes a plain insert "pq"
@@ -2581,7 +2557,7 @@ test("R1 acceptance: History A vs. History B replacement atomicity (in-memory & 
     const w = connectClient(room, "b2", reloadedB)
     assert.equal(reloadedB.getAtomicGroupCount(), 1)
     assert.deepEqual(
-      w.chunks.map((c) => c.length),
+      w.chunks.map((c) => wirePackedLogLogicalLen(c)),
       [2, 2],
       "Drained partial peer replacement MUST keep remaining insert-only {I(A), I(B)} isolated!",
     )
@@ -2613,7 +2589,7 @@ test("R1 acceptance: History A vs. History B replacement atomicity (in-memory & 
     const xEdit = alice.insert(0, "X") // unacked locally (not yet sent/acked)
     assert.deepEqual(xEdit.ops, [opX])
     // Simulate Bob's dependent op Y arriving via broadcast before Alice's ack for X arrives
-    alice.onRemoteOps([opY])
+    alice.onRemoteOps(encodePackedLog(packLog([opY])))
     assert.equal(alice.getText(), "XY")
     assert.deepEqual(alice.getCommittedOpLog(), [opY])
     assert.deepEqual(alice.getUnsyncedOps(), [opX])
@@ -2996,5 +2972,217 @@ test("R1.1 review regressions: 40k/20k alternating-delete stack safety, strict S
     assert.equal(client.getText(), "safe")
     const reloaded = SyncClient.load(client.save())
     assert.equal(reloaded.getText(), "safe")
+  }
+})
+
+test("R2 acceptance: v3 compressed wire payloads at 250k scale, logical cap enforcement, partial-overlap reconnect, and stale-rollback ack-span detection", () => {
+  // 1. 250,000-char paste + delete: every v3 wire message stays tiny & parses cleanly!
+  {
+    const replica = 1_234_567_890_123_456
+    const n = 250_000
+    const ops: FugueOp[] = new Array(n * 2)
+    for (let i = 0; i < n; i++) {
+      ops[i] = {
+        tag: "insert",
+        id: { replica, counter: i + 1 },
+        parent: i === 0 ? { replica: 0, counter: 0 } : { replica, counter: i },
+        side: "right",
+        value: "a",
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      ops[n + i] = { tag: "delete", target: { replica, counter: i + 1 } }
+    }
+    const packed = packLog(ops)
+    const room = SyncRoom.fromPackedBatches([packed], {
+      roomId: "r2-250k",
+      maxNodes: 260_001, // ROOT + 250k tombstones + 10k live chars
+      maxOpsPerMessage: 10_000,
+    })
+
+    // Fresh client handshake over real JSON round-trip
+    const fresh = new SyncClient({ roomId: "r2-250k", replicaId: 2_000_000_000_000_001 })
+    room.connect("fresh")
+    const helloFresh = fresh.createHelloMessage()
+    const hFresh = room.handleHello("fresh", JSON.parse(JSON.stringify(helloFresh)))
+    assert.equal(hFresh.ok, true)
+    if (!hFresh.ok) throw new Error("expected welcome")
+    const welcomeJson = JSON.stringify(hFresh.welcome)
+    assert.ok(
+      Buffer.byteLength(welcomeJson, "utf8") < 270 * 1024,
+      `250k fresh welcome should be < 270 KiB (was ${Buffer.byteLength(welcomeJson, "utf8")} B)`,
+    )
+    const parsedW = parseServerMessage(JSON.parse(welcomeJson), { maxOps: 600_000 })
+    assert.notEqual(parsedW, null)
+    assert.equal(fresh.onWelcome(parsedW as Extract<typeof parsedW, { type: "welcome" }>).mismatch, null)
+    assert.equal(fresh.getText(), "")
+    assert.equal(FugueDoc.treesEqual(fresh.getDoc(), room.getDoc()), true)
+
+    // Returning client hello at 250k tombstones is < 200 bytes (down from 6.09 MiB in v0.2!)
+    const helloRet = fresh.createHelloMessage()
+    const helloRetJson = JSON.stringify(helloRet)
+    assert.ok(
+      Buffer.byteLength(helloRetJson, "utf8") < 200,
+      `250k returning hello should be < 200 B (was ${Buffer.byteLength(helloRetJson, "utf8")} B)`,
+    )
+    assert.notEqual(parseClientMessage(JSON.parse(helloRetJson), { maxSyncStateEntries: 260_000 }), null)
+
+    // 10,000-char live insert produces ONE tiny ack span (< 100 bytes!)
+    const paste10k = fresh.insert(0, "b".repeat(10_000), 10_000)
+    assert.equal(paste10k.chunks.length, 1)
+    assert.equal(paste10k.chunks[0].length, 1)
+    const ackRes = room.handleOps("fresh", JSON.parse(JSON.stringify(paste10k.chunks[0])))
+    assert.equal(ackRes.ok, true)
+    if (!ackRes.ok) throw new Error("expected ok")
+    const ackJson = JSON.stringify(ackRes.ack)
+    assert.ok(
+      Buffer.byteLength(ackJson, "utf8") < 100,
+      `10k paste ack should be < 100 B (was ${Buffer.byteLength(ackJson, "utf8")} B)`,
+    )
+    assert.notEqual(parseServerMessage(JSON.parse(ackJson)), null)
+    fresh.onAck(ackRes.ack)
+    assert.equal(fresh.hasUnsyncedOps(), false)
+
+    // Rejected message at 260k cap compresses fullOps < 280 KiB (down from > 52 MiB!)
+    const overCap = fresh.insert(0, "c".repeat(100), 10_000)
+    const rejRes = room.handleOps("fresh", JSON.parse(JSON.stringify(overCap.chunks[0])))
+    assert.equal(rejRes.ok, false)
+    if (rejRes.ok || !rejRes.rejected) throw new Error("expected rejected")
+    const rejJson = JSON.stringify(rejRes.rejected)
+    assert.ok(
+      Buffer.byteLength(rejJson, "utf8") < 280 * 1024,
+      `250k rejected message should be < 280 KiB (was ${Buffer.byteLength(rejJson, "utf8")} B)`,
+    )
+    assert.notEqual(parseServerMessage(JSON.parse(rejJson), { maxOps: 600_000 }), null)
+  }
+
+  // 2. Logical capacity enforcement on compressed single-tuple wire ops
+  {
+    const room = new SyncRoom({ roomId: "r2-logical-cap", maxNodes: 5, maxOpsPerMessage: 5 })
+    room.connect("c1")
+    room.connect("c2")
+    room.connect("c3")
+    room.connect("c4")
+    // 1 packed deleteRun of logical len 6 > maxOpsPerMessage=5 -> rejected!
+    const overDel = room.handleOps("c1", [["d", 1, 1, 6, 1]])
+    assert.equal(overDel.ok, false)
+    if (!overDel.ok) assert.equal(overDel.rejected?.reason, "batch size limit (5 ops) exceeded")
+
+    // 1 packed insertRun of logical len 6 > maxOpsPerMessage=5 -> rejected!
+    const overIns = room.handleOps("c2", [["i", 1, 1, 0, 0, "r", "abcdef"]])
+    assert.equal(overIns.ok, false)
+    if (!overIns.ok) assert.equal(overIns.rejected?.reason, "batch size limit (5 ops) exceeded")
+
+    // 1 packed insertRun of logical len 5 <= maxOpsPerMessage=5, but 1 (ROOT) + 5 = 6 > maxNodes=5 -> rejected!
+    const overNodes = room.handleOps("c3", [["i", 1, 1, 0, 0, "r", "abcde"]])
+    assert.equal(overNodes.ok, false)
+    if (!overNodes.ok) assert.ok(overNodes.rejected?.reason.includes("document size limit"))
+    assert.equal(room.getText(), "")
+
+    // 1 packed insertRun of logical len 4 -> 1 + 4 = 5 <= maxNodes=5 -> accepted!
+    const ok4 = room.handleOps("c4", [["i", 2, 1, 0, 0, "r", "abcd"]])
+    assert.equal(ok4.ok, true)
+    assert.equal(room.getText(), "abcd")
+  }
+
+  // 3. Partial-overlap reconnect: client pastes "ABCDE" offline while server already received "AB"
+  //    (e.g., relayed from a sibling tab) -> reconnect delta exports ONLY "CDE" as ONE 3-char insertRun!
+  {
+    const room = new SyncRoom({ roomId: "r2-partial-overlap" })
+    const alice = new SyncClient({ roomId: "r2-partial-overlap", replicaId: 77 })
+    const edit = alice.insert(0, "ABCDE") // 5 ops: (77,1)..(77,5)
+
+    // Server already received prefix "AB" (ops[0..1]) via another path
+    room.connect("relay")
+    const relayRes = room.handleOps("relay", encodePackedLog(packLog(edit.ops.slice(0, 2))))
+    assert.equal(relayRes.ok, true)
+    assert.equal(room.getText(), "AB")
+
+    // Alice connects -> serverSyncState has { vv: { 77: 2 } } -> exportSpanDelta subtracts "AB"
+    // and sends ONLY the missing suffix "CDE" as ONE single 3-char insertRun tuple!
+    const w = connectClient(room, "a", alice)
+    assert.equal(w.opsToSend.length, 1, "missing suffix 'CDE' should pack into 1 insertRun tuple")
+    assert.equal(w.opsToSend[0][0], "i")
+    assert.equal(w.opsToSend[0][2], 3, "suffix starts at counter 3")
+    assert.equal(w.opsToSend[0][4], 2, "suffix attaches to parent counter 2")
+    assert.equal(w.opsToSend[0][6], "CDE")
+
+    deliverChunks(room, "a", alice, w.chunks)
+    assert.equal(room.getText(), "ABCDE")
+    assert.equal(alice.getText(), "ABCDE")
+    assert.equal(FugueDoc.treesEqual(alice.getDoc(), room.getDoc()), true)
+  }
+
+  // 4. Stale-rollback O(log N) onAck span detection: catches a missing middle ID in BOTH
+  //    insert spans and delete spans!
+  {
+    const room = new SyncRoom({ roomId: "r2-ack-span-gap" })
+    const c = new SyncClient({ roomId: "r2-ack-span-gap", replicaId: 10 })
+    connectClient(room, "c", c)
+    // Seed 5 nodes on replica 50: counters 1, 2, 4, 5 (counter 3 is MISSING!)
+    const peer = new FugueDoc(50)
+    const pOps = peer.insert(0, "abcde")
+    c.onRemoteOps(encodePackedLog(packLog([pOps[0], pOps[1]]))) // counters 1, 2
+    // Inject 4, 5 attached to 2 directly via another replica? Easier: attach 1,2,4,5 directly to ROOT
+    const c2 = new SyncClient({ roomId: "r2-ack-span-gap", replicaId: 11 })
+    connectClient(room, "c2", c2)
+    const rootChildren: FugueOp[] = [1, 2, 4, 5].map((counter) => ({
+      tag: "insert",
+      id: { replica: 60, counter },
+      parent: { replica: 0, counter: 0 },
+      side: "right",
+      value: "x",
+    }))
+    c2.onRemoteOps(encodePackedLog(packLog(rootChildren)))
+
+    // Ack claims insert span [60, 1, 5] (counters 1..5), but counter 3 is missing -> needsResync!
+    const insGap = c2.onAck({ inserts: [[60, 1, 5]], deletes: [] })
+    assert.equal(insGap.needsResync, true)
+    assert.equal(c2.isAwaitingResync(), true)
+
+    // Delete span gap: all 5 nodes exist, counters 1, 2, 4, 5 deleted, counter 3 STILL LIVE -> needsResync!
+    const c3 = new SyncClient({ roomId: "r2-ack-span-gap", replicaId: 12 })
+    connectClient(room, "c3", c3)
+    const all5: FugueOp[] = [1, 2, 3, 4, 5].map((counter) => ({
+      tag: "insert",
+      id: { replica: 70, counter },
+      parent: { replica: 0, counter: 0 },
+      side: "right",
+      value: "y",
+    }))
+    const del4: FugueOp[] = [1, 2, 4, 5].map((counter) => ({
+      tag: "delete",
+      target: { replica: 70, counter },
+    }))
+    c3.onRemoteOps(encodePackedLog(packLog([...all5, ...del4])))
+
+    const delGap = c3.onAck({ inserts: [], deletes: [[70, 1, 5]] })
+    assert.equal(delGap.needsResync, true)
+    assert.equal(c3.isAwaitingResync(), true)
+
+    // Exact match returns needsResync = false
+    const c4 = new SyncClient({ roomId: "r2-ack-span-gap", replicaId: 13 })
+    connectClient(room, "c4", c4)
+    c4.onRemoteOps(encodePackedLog(packLog([...all5, ...del4, { tag: "delete", target: { replica: 70, counter: 3 } }])))
+    assert.equal(c4.onAck({ inserts: [[70, 1, 5]], deletes: [[70, 1, 5]] }).needsResync, false)
+    assert.equal(c4.isAwaitingResync(), false)
+  }
+
+  // 5. FugueDoc.getPackedOpLog() lazy cache stays exact across insert, delete, undo, redo, applyRemoteOps
+  {
+    const doc = new FugueDoc(99)
+    assert.deepEqual(doc.getPackedOpLog(), [])
+    doc.insert(0, "hello")
+    assert.deepEqual(doc.getPackedOpLog(), packLog(doc.getOpLog()))
+    doc.delete(2, 2)
+    assert.deepEqual(doc.getPackedOpLog(), packLog(doc.getOpLog()))
+    doc.undo()
+    assert.deepEqual(doc.getPackedOpLog(), packLog(doc.getOpLog()))
+    doc.redo()
+    assert.deepEqual(doc.getPackedOpLog(), packLog(doc.getOpLog()))
+    const peer = new FugueDoc(100)
+    doc.applyPackedDelta(peer.exportPackedDelta(doc.getSyncState()))
+    doc.applyRemoteOps(peer.insert(0, "world"))
+    assert.deepEqual(doc.getPackedOpLog(), packLog(doc.getOpLog()))
   }
 })

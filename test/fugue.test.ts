@@ -27,14 +27,17 @@ import {
   canApplyOpFast,
   chunkOps,
   codePointToUtf16Offset,
+  computeSpanSyncState,
   computeVerifiedSyncState,
   createAnchor as coreCreateAnchor,
   exportDeltaVerified,
   findIdIndex,
   findInsertPos,
   findNodeIndex,
+  fromWireSpanSyncState,
   fromWireSyncState,
   isOpKnownInDvvFast,
+  isOpKnownInSpanDvv,
   isSingleCodePoint,
   isValidTree,
   parseCursorAnchor,
@@ -694,7 +697,7 @@ test("Dafny-verified Part 8: applyOpBatchChecked and exact DVV delta sync", () =
   assert.equal(server.applyBatchChecked(conflictBatch).ok, false)
   assert.equal(server.toString(), "hello")
 
-  // 2. computeVerifiedSyncState & exportDeltaVerified match wire getSyncState/exportDelta with out-of-order dots
+  // 2. computeVerifiedSyncState & exportDeltaVerified match wire span getSyncState/exportDelta with out-of-order dots
   const a = new FugueDoc(1)
   const b = new FugueDoc(2)
   const aOps = a.insert(0, "abcdef")
@@ -702,16 +705,21 @@ test("Dafny-verified Part 8: applyOpBatchChecked and exact DVV delta sync", () =
   // Deliver only ops 0, 3, 4 (creating an out-of-order gap/dot on replica 1!)
   b.applyRemoteOps([aOps[0], aOps[3], aOps[4]])
   const bVerified = computeVerifiedSyncState(b.getTree())
+  const bSpan = computeSpanSyncState(b.getTree())
   const bWire = b.getSyncState()
-  assert.deepEqual(toWireSyncState(bVerified), bWire)
-  assert.deepEqual(fromWireSyncState(bWire), bVerified)
+  assert.deepEqual(toWireSyncState(bSpan), bWire)
+  assert.deepEqual(fromWireSyncState(bWire), bSpan)
+  assert.deepEqual(fromWireSpanSyncState(bWire), bSpan)
 
   const verifiedDelta = exportDeltaVerified(a.getOpLog(), bVerified)
   const wireDelta = a.exportDelta(bWire)
   assert.deepEqual(verifiedDelta, wireDelta)
   assert.equal(isOpKnownInDvvFast(bVerified, aOps[0]), true)
+  assert.equal(isOpKnownInSpanDvv(bSpan, aOps[0]), true)
   assert.equal(isOpKnownInDvvFast(bVerified, aOps[1]), false)
+  assert.equal(isOpKnownInSpanDvv(bSpan, aOps[1]), false)
   assert.equal(isOpKnownInDvvFast(bVerified, aDel[0]), false)
+  assert.equal(isOpKnownInSpanDvv(bSpan, aDel[0]), false)
 
   b.applyRemoteOps(verifiedDelta)
   assert.equal(b.toString(), a.toString())
@@ -781,19 +789,29 @@ test("Strict untrusted JSON validators (parseFugueOp, parseSyncState, isSingleCo
   assert.equal(parseFugueOps([validOp, validOp], { maxOps: 1 }), null)
   assert.equal(parseFugueOps([validOp, validOp], { maxOps: 2 })?.length, 2)
 
-  // parseSyncState rejects prototype pollution & malformed keys
+  // parseSyncState (v3 interval DVV) rejects prototype pollution, legacy "r:c" strings, & malformed spans
   assert.equal(parseSyncState(JSON.parse('{"vv":{"__proto__":1},"dots":[],"deleted":[]}')), null)
   assert.equal(parseSyncState({ vv: { "0": 1 }, dots: [], deleted: [] }), null)
-  assert.equal(parseSyncState({ vv: { "1": 3 }, dots: ["1:bad"], deleted: [] }), null)
-  const parsedState = parseSyncState({ vv: { "1": 3 }, dots: ["1:5"], deleted: ["1:2"] })
-  assert.deepEqual(parsedState, { vv: { 1: 3 }, dots: ["1:5"], deleted: ["1:2"] })
+  assert.equal(parseSyncState({ vv: { "1": 3 }, dots: ["1:5"], deleted: [] }), null)
+  assert.equal(parseSyncState({ vv: { "1": 3 }, dots: [[1, 3, 1]], deleted: [] }), null)
+  const parsedState = parseSyncState({ vv: { "1": 3 }, dots: [[1, 5, 2]], deleted: [[1, 2, 1]] })
+  assert.deepEqual(parsedState, { vv: { 1: 3 }, dots: [[1, 5, 2]], deleted: [[1, 2, 1]] })
+  assert.deepEqual(fromWireSyncState(parsedState!), {
+    entries: [{ replica: 1, prefix: 3 }],
+    dots: [{ replica: 1, start: 5, len: 2 }],
+    deleted: [{ replica: 1, start: 2, len: 1 }],
+  })
   assert.deepEqual(
     parseVerifiedSyncState({
       entries: [{ replica: 1, prefix: 3 }],
       dots: [{ replica: 1, counter: 5 }],
       deleted: [{ replica: 1, counter: 2 }],
     }),
-    fromWireSyncState(parsedState!),
+    {
+      entries: [{ replica: 1, prefix: 3 }],
+      dots: [{ replica: 1, counter: 5 }],
+      deleted: [{ replica: 1, counter: 2 }],
+    },
   )
 
   // chunkOps partitions without losing or duplicating ops

@@ -7,6 +7,9 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import {
   applyOpBatchChecked,
+  computeVerifiedSyncState,
+  exportDeltaVerified,
+  isOpKnownInDvvFast,
   makeInitialTree,
   type FugueId,
   type FugueOp,
@@ -16,20 +19,28 @@ import {
   appendPackedOp,
   applyPackedBatchChecked,
   compactPackedLog,
+  compressSyncState,
+  computeSpanSyncState,
   DEFAULT_MAX_COALESCE_LEN,
   DEFAULT_MAX_RUN_LEN,
+  exportSpanDelta,
   fugueIdLess,
   idInSpansLinearFrom,
   isIdInIdSpans,
+  isOpKnownInSpanDvv,
+  isValidDvvEntries,
   isValidIdSpan,
   isValidPackedLog,
   isValidPackedOp,
   isValidSortedIds,
   isValidSortedIdSpans,
+  isValidSpanSyncState,
+  lookupDvvPrefixBinary,
   MAX_SAFE_INT,
   packedLogLogicalLen,
   packLog,
   packSortedIdsToSpans,
+  rangeStatusInIdSpans,
   unpackLog,
   unpackOp,
   type IdSpan,
@@ -39,12 +50,15 @@ import {
   encodeIdSpans,
   encodePackedLog,
   encodePackedOp,
+  fromWireSpanSyncState,
   parseIdSpan,
   parseIdSpanPair,
   parsePackedLog,
   parsePackedOp,
   parseSortedIdSpans,
+  parseSpanSyncState,
   splitUnicodeScalarsStrict,
+  toWireSpanSyncState,
 } from "../src/validate.js"
 
 function mulberry32(seed: number): () => number {
@@ -467,4 +481,216 @@ test("R1.1 fugue_log: iterative validators handle 40,000+ entries without stack 
   const badPacked = packed.slice()
   badPacked[count - 1] = { tag: "deleteRun", replica: 1, start: 1, len: 2, step: -1 }
   assert.equal(isValidPackedLog(badPacked), false)
+})
+
+test("R2 fugue_log: 500-seed differential fuzzing of computeSpanSyncState, compressSyncState, isOpKnownInSpanDvv, and exportSpanDelta against untouched v0.2 verified reference", () => {
+  for (let seed = 1; seed <= 500; seed++) {
+    const rand = mulberry32(seed * 0x9e3779b1)
+    const replicaCount = 1 + Math.floor(rand() * 4)
+    const counters = new Map<number, number>()
+    const allOps: FugueOp[] = []
+    const insertedIds: FugueId[] = []
+    const alphabet = ["a", "b", "c", "😀", "z"]
+
+    // Build a valid causal op log with multi-char chains, out-of-order candidates,
+    // ascending deletes, and descending backspace deletes
+    const totalSteps = 10 + Math.floor(rand() * 70)
+    for (let s = 0; s < totalSteps; s++) {
+      const r = 1 + Math.floor(rand() * replicaCount)
+      if (insertedIds.length === 0 || rand() < 0.62) {
+        const runLen = 1 + Math.floor(rand() * 5)
+        let parent: FugueId =
+          insertedIds.length === 0 || rand() < 0.25
+            ? { replica: 0, counter: 0 }
+            : insertedIds[Math.floor(rand() * insertedIds.length)]
+        let side: "left" | "right" =
+          parent.replica === 0 && parent.counter === 0 ? "right" : rand() < 0.75 ? "right" : "left"
+        for (let k = 0; k < runLen; k++) {
+          const nextC = (counters.get(r) ?? 0) + 1
+          counters.set(r, nextC)
+          const id = { replica: r, counter: nextC }
+          const val = alphabet[Math.floor(rand() * alphabet.length)]
+          allOps.push({ tag: "insert", id, parent, side, value: val })
+          insertedIds.push(id)
+          parent = id
+          side = "right"
+        }
+      } else {
+        // Delete a contiguous ascending OR descending slice of existing IDs from one replica
+        const base = insertedIds[Math.floor(rand() * insertedIds.length)]
+        const dir: 1 | -1 = rand() < 0.5 ? 1 : -1
+        const runLen = 1 + Math.floor(rand() * 5)
+        for (let k = 0; k < runLen; k++) {
+          const c = base.counter + dir * k
+          if (c < 1) break
+          if (c > (counters.get(base.replica) ?? 0)) break
+          allOps.push({ tag: "delete", target: { replica: base.replica, counter: c } })
+        }
+      }
+    }
+
+    // Build peer A (full causal tree) and peer B (random causally-closed OR out-of-order partial subset
+    // so dots, prefixes, partial insertRun overlaps, and partial deleteRun overlaps are all exercised!)
+    const treeARes = applyOpBatchChecked(makeInitialTree(), allOps)
+    assert.equal(treeARes.ok, true)
+    const treeA = treeARes.nodes
+
+    // Construct peer B by keeping a random subset of ops whose parents exist (creating both
+    // partial prefixes AND out-of-order counter gaps -> dots!)
+    const presentInB = new Set<string>(["0:0"])
+    const opsB: FugueOp[] = []
+    for (const op of allOps) {
+      if (op.tag === "insert") {
+        const pk = `${op.parent.replica}:${op.parent.counter}`
+        if (presentInB.has(pk) && rand() < 0.55) {
+          opsB.push(op)
+          presentInB.add(`${op.id.replica}:${op.id.counter}`)
+        }
+      } else {
+        const tk = `${op.target.replica}:${op.target.counter}`
+        if (presentInB.has(tk) && rand() < 0.5) {
+          opsB.push(op)
+        }
+      }
+    }
+    const treeBRes = applyOpBatchChecked(makeInitialTree(), opsB)
+    assert.equal(treeBRes.ok, true)
+    const treeB = treeBRes.nodes
+
+    // 1. computeSpanSyncState vs. compressSyncState vs. untouched computeVerifiedSyncState
+    const flatB = computeVerifiedSyncState(treeB)
+    const spanB = computeSpanSyncState(treeB)
+    const compressedB = compressSyncState(flatB)
+    assert.equal(isValidSpanSyncState(spanB), true)
+    assert.equal(isValidSpanSyncState(compressedB), true)
+    assert.deepEqual(spanB, compressedB)
+
+    // Wire round-trip preserves VerifiedSpanSyncState bit-for-bit
+    const wireB = toWireSpanSyncState(spanB)
+    const parsedWireB = parseSpanSyncState(JSON.parse(JSON.stringify(wireB)))
+    assert.notEqual(parsedWireB, null)
+    assert.deepEqual(fromWireSpanSyncState(parsedWireB!), spanB)
+
+    // 2. Exact op membership equivalence across EVERY op in allOps plus absent probe ops
+    for (const op of allOps) {
+      assert.equal(isOpKnownInSpanDvv(spanB, op), isOpKnownInDvvFast(flatB, op))
+    }
+    for (let r = 1; r <= replicaCount + 1; r++) {
+      for (let c = 1; c <= 12; c++) {
+        const probeIns: FugueOp = {
+          tag: "insert",
+          id: { replica: r, counter: c },
+          parent: { replica: 0, counter: 0 },
+          side: "right",
+          value: "a",
+        }
+        const probeDel: FugueOp = { tag: "delete", target: { replica: r, counter: c } }
+        assert.equal(isOpKnownInSpanDvv(spanB, probeIns), isOpKnownInDvvFast(flatB, probeIns))
+        assert.equal(isOpKnownInSpanDvv(spanB, probeDel), isOpKnownInDvvFast(flatB, probeDel))
+      }
+    }
+
+    // 3. exportSpanDelta exact equivalence to untouched exportDeltaVerified
+    const maxRun = 1 + Math.floor(rand() * 10)
+    const packedLogA = packLog(allOps, maxRun)
+    const spanDelta = exportSpanDelta(packedLogA, spanB, maxRun)
+    assert.equal(isValidPackedLog(spanDelta), true)
+    const refDelta = exportDeltaVerified(allOps, flatB)
+    assert.deepEqual(unpackLog(spanDelta), refDelta)
+
+    // 4. Applying spanDelta to treeB converges bit-for-bit to treeA!
+    const mergedRes = applyPackedBatchChecked(treeB, spanDelta)
+    assert.equal(mergedRes.ok, true)
+    assert.deepEqual(mergedRes.nodes, treeA)
+  }
+})
+
+test("R2 fugue_log: rangeStatusInIdSpans, lookupDvvPrefixBinary, MAX_SAFE_INT, and strict parseSpanSyncState", () => {
+  const spans: IdSpan[] = [
+    { replica: 1, start: 2, len: 4 }, // 2..5
+    { replica: 1, start: 8, len: 3 }, // 8..10
+    { replica: 3, start: MAX_SAFE_INT - 2, len: 3 }, // MAX-2..MAX
+  ]
+  assert.equal(isValidSortedIdSpans(spans), true)
+  // Covered (1) — rangeStatusInIdSpans takes inclusive [lo .. hi]
+  assert.equal(rangeStatusInIdSpans(spans, 1, 2, 5), 1)
+  assert.equal(rangeStatusInIdSpans(spans, 1, 3, 4), 1)
+  assert.equal(rangeStatusInIdSpans(spans, 3, MAX_SAFE_INT - 2, MAX_SAFE_INT), 1)
+  assert.equal(rangeStatusInIdSpans(spans, 3, MAX_SAFE_INT, MAX_SAFE_INT), 1)
+  // Disjoint (-1)
+  assert.equal(rangeStatusInIdSpans(spans, 1, 1, 1), -1)
+  assert.equal(rangeStatusInIdSpans(spans, 1, 6, 7), -1)
+  assert.equal(rangeStatusInIdSpans(spans, 1, 11, 15), -1)
+  assert.equal(rangeStatusInIdSpans(spans, 2, 1, 100), -1)
+  assert.equal(rangeStatusInIdSpans(spans, 4, 1, 1), -1)
+  // Partial overlap (0)
+  assert.equal(rangeStatusInIdSpans(spans, 1, 1, 3), 0)
+  assert.equal(rangeStatusInIdSpans(spans, 1, 4, 6), 0)
+  assert.equal(rangeStatusInIdSpans(spans, 1, 2, 10), 0)
+  assert.equal(rangeStatusInIdSpans(spans, 3, MAX_SAFE_INT - 3, MAX_SAFE_INT - 2), 0)
+
+  // DVV prefix binary lookup
+  const entries = [
+    { replica: 1, prefix: 10 },
+    { replica: 5, prefix: MAX_SAFE_INT },
+  ]
+  assert.equal(isValidDvvEntries(entries), true)
+  assert.equal(lookupDvvPrefixBinary(entries, 1), 10)
+  assert.equal(lookupDvvPrefixBinary(entries, 3), 0)
+  assert.equal(lookupDvvPrefixBinary(entries, 5), MAX_SAFE_INT)
+  assert.equal(lookupDvvPrefixBinary(entries, 9), 0)
+
+  // Export partial overlap on ascending AND descending deleteRuns preserves exact order & step
+  const log = packLog([
+    { tag: "insert", id: { replica: 1, counter: 1 }, parent: { replica: 0, counter: 0 }, side: "right", value: "a" },
+    { tag: "insert", id: { replica: 1, counter: 2 }, parent: { replica: 1, counter: 1 }, side: "right", value: "b" },
+    { tag: "insert", id: { replica: 1, counter: 3 }, parent: { replica: 1, counter: 2 }, side: "right", value: "c" },
+    { tag: "insert", id: { replica: 1, counter: 4 }, parent: { replica: 1, counter: 3 }, side: "right", value: "d" },
+    { tag: "insert", id: { replica: 1, counter: 5 }, parent: { replica: 1, counter: 4 }, side: "right", value: "e" },
+    // Descending delete run: 5, 4, 3, 2, 1
+    { tag: "delete", target: { replica: 1, counter: 5 } },
+    { tag: "delete", target: { replica: 1, counter: 4 } },
+    { tag: "delete", target: { replica: 1, counter: 3 } },
+    { tag: "delete", target: { replica: 1, counter: 2 } },
+    { tag: "delete", target: { replica: 1, counter: 1 } },
+  ])
+  const remoteState = {
+    entries: [{ replica: 1, prefix: 2 }], // already knows inserts 1..2
+    dots: [],
+    deleted: [{ replica: 1, start: 3, len: 1 }], // already knows delete 3
+  }
+  const delta = exportSpanDelta(log, remoteState)
+  assert.equal(delta.length, 3) // insertRun(3..5="cde"), deleteRun(5,4,step=-1), deleteRun(2,1,step=-1)
+  assert.equal(delta[0].tag, "insertRun")
+  assert.deepEqual(delta[0].values, ["c", "d", "e"])
+  assert.deepEqual(delta[0].parent, { replica: 1, counter: 2 })
+  assert.deepEqual(delta[1], { tag: "deleteRun", replica: 1, start: 5, len: 2, step: -1 })
+  assert.deepEqual(delta[2], { tag: "deleteRun", replica: 1, start: 2, len: 2, step: -1 })
+
+  // Strict parseSpanSyncState rejections
+  assert.equal(parseSpanSyncState(null), null)
+  assert.equal(parseSpanSyncState({ vv: {}, dots: ["1:5"], deleted: [] }), null) // legacy string dots
+  assert.equal(parseSpanSyncState({ vv: {}, dots: [], deleted: ["1:5"] }), null) // legacy string deleted
+  assert.equal(parseSpanSyncState({ vv: { "1": 5 }, dots: [[1, 5, 1]], deleted: [] }), null) // dot <= prefix!
+  assert.equal(parseSpanSyncState({ vv: { "1": 5 }, dots: [[1, 4, 3]], deleted: [] }), null) // dot starts <= prefix!
+  assert.equal(
+    parseSpanSyncState({ vv: {}, dots: [[1, 1, 3], [1, 3, 2]], deleted: [] }),
+    null,
+  ) // overlapping dot spans
+  assert.notEqual(
+    parseSpanSyncState({ vv: {}, dots: [[1, 1, 2], [1, 3, 2]], deleted: [] }),
+    null,
+  ) // adjacent disjoint spans are valid sorted IdSpans
+  assert.equal(
+    parseSpanSyncState({ vv: {}, dots: [], deleted: [[1, MAX_SAFE_INT, 2]] }),
+    null,
+  ) // safe-int overflow
+  assert.equal(
+    parseSpanSyncState({ vv: {}, dots: [[1, 1, 60]], deleted: [] }, { maxEntries: 50 }),
+    null,
+  ) // exceeds maxEntries on logical span count
+  assert.equal(
+    parseSpanSyncState({ vv: {}, dots: [], deleted: [[1, 1, 60]] }, { maxEntries: 50 }),
+    null,
+  ) // exceeds maxEntries on logical deleted count
 })

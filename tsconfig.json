@@ -8,5 +8,5 @@
     "skipLibCheck": true,
     "lib": ["ES2022", "DOM"]
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "examples/node-sync.ts", "scripts/bench-r1.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts", "examples/node-sync.ts", "scripts/bench-r1.ts", "scripts/bench-r2.ts"]
 }

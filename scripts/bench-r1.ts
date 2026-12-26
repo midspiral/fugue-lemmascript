@@ -24,7 +24,14 @@ import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { gunzipSync } from "node:zlib"
 import { performance } from "node:perf_hooks"
-import { FugueDoc, SyncClient, SyncRoom, type FugueOp } from "../src/index.js"
+import {
+  encodePackedLog,
+  FugueDoc,
+  packLog,
+  SyncClient,
+  SyncRoom,
+  type FugueOp,
+} from "../src/index.js"
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0
@@ -302,7 +309,10 @@ if (tracesIdx >= 0 && process.argv[tracesIdx + 1]) {
 const sampleRoom = new SyncRoom({ roomId: "bench-room" })
 sampleRoom.connect("s")
 const sampleClient = buildB1("B1.4")
-sampleRoom.handleOps("s", sampleClient.getDoc().getOpLog().slice(0, 100))
+sampleRoom.handleOps(
+  "s",
+  encodePackedLog(packLog(sampleClient.getDoc().getOpLog().slice(0, 100))),
+)
 const packedRoom = sampleRoom.getPackedOpLog()
 const restoredRoom = SyncRoom.fromPackedBatches([packedRoom], { roomId: "bench-room" })
 assert.equal(restoredRoom.getText(), sampleRoom.getText())

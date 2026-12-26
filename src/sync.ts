@@ -24,16 +24,16 @@
 import {
   applyOpBatchChecked,
   binaryFindNode,
-  isOpKnownInDvvFast,
   type CursorAnchor,
   type FugueId,
   type FugueOp,
-  type VerifiedSyncState,
 } from "./fugue.js"
 import {
+  allSafeFugueOps,
   DEFAULT_MAX_RUN_LEN,
   fugueIdLess,
   isIdInIdSpans,
+  isOpKnownInSpanDvv,
   isValidPackedLog,
   isValidSortedIdSpans,
   packedOpLogicalLen,
@@ -48,14 +48,18 @@ import {
   chunkOps,
   encodeIdSpans,
   encodePackedLog,
-  fromWireSyncState,
+  fromWireSpanSyncState,
   isSingleCodePoint,
-  parseFugueOps,
   parseIdSpanPair,
   parsePackedLog,
-  parseSyncState,
+  parseSortedIdSpans,
+  parseSpanSyncState,
+  splitUnicodeScalarsStrict,
+  wirePackedLogLogicalLen,
+  type WireIdSpan,
   type WireIdSpanPair,
   type WirePackedOp,
+  type WireSpanSyncState,
 } from "./validate.js"
 
 /** Default chunk size for outbound op messages (prevents frame / batch-size rejections). */
@@ -146,18 +150,35 @@ function encodeOpKeysToSpanPair(keys: Iterable<string>): WireIdSpanPair {
   }
 }
 
+function hasMixedWirePackedOps(ops: readonly WirePackedOp[]): boolean {
+  let hasInsert = false
+  let hasDelete = false
+  for (let i = 0; i < ops.length; i++) {
+    if (ops[i][0] === "i") hasInsert = true
+    else hasDelete = true
+    if (hasInsert && hasDelete) return true
+  }
+  return false
+}
+
+function encodeLogicalChunksToWire(chunks: readonly FugueOp[][]): WirePackedOp[][] {
+  const out: WirePackedOp[][] = new Array(chunks.length)
+  for (let i = 0; i < chunks.length; i++) {
+    out[i] = encodePackedLog(packLog(chunks[i], DEFAULT_MAX_RUN_LEN))
+  }
+  return out
+}
+
 /**
- * Dequeue the next wire batch from a FIFO queue of outbound chunks, coalescing consecutive
- * leading same-tag plain batches (e.g. queued single-keystroke inserts or deletes) up to
- * `maxOps` while keeping any mixed insert+delete replacement batch intact and isolated.
- *
- * Prevents 1-op-per-RTT send-queue backlogs under fast typing or high latency without
- * breaking single-message replacement atomicity.
+ * Dequeue the next compressed `v3` wire batch from a FIFO queue of outbound chunks,
+ * coalescing consecutive leading same-tag plain batches up to `maxOps` **logical**
+ * operations (and re-packing coalesced runs via verified `packLog`) while keeping any
+ * mixed insert+delete replacement batch intact and isolated.
  */
 export function coalesceNextWireBatch(
-  queue: FugueOp[][],
+  queue: WirePackedOp[][],
   maxOps = DEFAULT_OPS_CHUNK_SIZE,
-): FugueOp[] | null {
+): WirePackedOp[] | null {
   const limit = Math.max(1, maxOps)
   while (queue.length > 0 && queue[0].length === 0) {
     queue.shift()
@@ -165,43 +186,60 @@ export function coalesceNextWireBatch(
   if (queue.length === 0) return null
 
   const first = queue.shift()!
-  if (hasMixedInsertAndDeleteOps(first) || first.length >= limit) {
+  const firstLen = wirePackedLogLogicalLen(first)
+  if (firstLen < 0 || hasMixedWirePackedOps(first) || firstLen >= limit) {
     return first
   }
 
-  const firstTag = first[0].tag
+  const firstTag = first[0][0]
   while (queue.length > 0 && queue[0].length === 0) {
     queue.shift()
   }
+  if (queue.length === 0) return first
+  const peekLen = wirePackedLogLogicalLen(queue[0])
   if (
-    queue.length === 0 ||
-    hasMixedInsertAndDeleteOps(queue[0]) ||
-    queue[0][0].tag !== firstTag ||
-    first.length + queue[0].length > limit
+    peekLen < 0 ||
+    hasMixedWirePackedOps(queue[0]) ||
+    queue[0][0][0] !== firstTag ||
+    firstLen + peekLen > limit
   ) {
     return first
   }
 
-  const merged = first.slice()
+  const batches: WirePackedOp[][] = [first]
+  let totalLogical = firstLen
   while (queue.length > 0) {
     const next = queue[0]
     if (next.length === 0) {
       queue.shift()
       continue
     }
+    const nextLen = wirePackedLogLogicalLen(next)
     if (
-      hasMixedInsertAndDeleteOps(next) ||
-      next[0].tag !== firstTag ||
-      merged.length + next.length > limit
+      nextLen < 0 ||
+      hasMixedWirePackedOps(next) ||
+      next[0][0] !== firstTag ||
+      totalLogical + nextLen > limit
     ) {
       break
     }
     queue.shift()
-    for (let i = 0; i < next.length; i++) {
-      merged.push(next[i])
-    }
+    batches.push(next)
+    totalLogical += nextLen
   }
-  return merged
+
+  const unpackedAll: FugueOp[] = []
+  for (let i = 0; i < batches.length; i++) {
+    const parsed = parsePackedLog(batches[i], { maxOps: limit })
+    if (!parsed) {
+      const flat: WirePackedOp[] = []
+      for (const b of batches) flat.push(...b)
+      return flat
+    }
+    const u = unpackLog(parsed)
+    for (let k = 0; k < u.length; k++) unpackedAll.push(u[k])
+  }
+  return encodePackedLog(packLog(unpackedAll, DEFAULT_MAX_RUN_LEN))
 }
 
 function getWebCrypto():
@@ -249,15 +287,21 @@ function makeInstanceId(): string {
   return `${Date.now().toString(16)}${Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, "0")}`
 }
 
+/** Compressed `v3` acknowledgment payload using sorted, disjoint insert/delete ID spans. */
+export interface SyncAckPayload {
+  inserts: WireIdSpan[]
+  deletes: WireIdSpan[]
+}
+
 export type SyncClientMessage =
-  | { type: "hello"; syncState: SyncState }
-  | { type: "ops"; ops: FugueOp[] }
+  | { type: "hello"; syncState: WireSpanSyncState }
+  | { type: "ops"; ops: WirePackedOp[] }
 
 export type SyncServerMessage =
   | {
       type: "welcome"
-      delta: FugueOp[]
-      serverSyncState: SyncState
+      delta: WirePackedOp[]
+      serverSyncState: WireSpanSyncState
       /** Required logical room/note ID enforced by `SyncClient` to prevent cross-note uploads. */
       roomId: string
       /**
@@ -267,14 +311,20 @@ export type SyncServerMessage =
       roomEpoch?: string
       /** Optional server-enforced node cap advertised by `SyncRoom` so clients can pre-check capacity. */
       maxNodes?: number
-      /** Optional server-enforced per-message op limit so clients can preserve single-message replacement atomicity. */
+      /** Optional server-enforced per-message logical op limit so clients can preserve single-message replacement atomicity. */
       maxOpsPerMessage?: number
     }
-  | { type: "ops"; ops: FugueOp[] }
-  | { type: "ack"; keys: string[] }
-  | { type: "rejected"; reason: string; fullOps: FugueOp[] }
+  | { type: "ops"; ops: WirePackedOp[] }
+  | { type: "ack"; inserts: WireIdSpan[]; deletes: WireIdSpan[] }
+  | {
+      type: "rejected"
+      reason: string
+      fullOps: WirePackedOp[]
+      serverSyncState: WireSpanSyncState
+    }
 
 export type SyncWelcomeMessage = Extract<SyncServerMessage, { type: "welcome" }>
+export type SyncAckMessage = Extract<SyncServerMessage, { type: "ack" }>
 export type SyncRejectedMessage = Extract<SyncServerMessage, { type: "rejected" }>
 
 export interface RoomMismatchInfo {
@@ -367,66 +417,52 @@ function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
   return typeof raw === "object" && raw !== null && !Array.isArray(raw)
 }
 
-/** Build an exact DVV membership predicate backed by Dafny-verified `isOpKnownInDvvFast`. */
+/** Build an exact O(log R + log S) DVV membership predicate backed by Dafny-verified `isOpKnownInSpanDvv`. */
 export function buildSyncStateKnownChecker(serverState: SyncState): (op: FugueOp) => boolean {
-  const totalEntries =
-    Object.keys(serverState.vv).length +
-    serverState.dots.length +
-    serverState.deleted.length
-  if (totalEntries <= 128) {
-    const verified: VerifiedSyncState = fromWireSyncState(serverState)
-    return (op) => isOpKnownInDvvFast(verified, op)
-  }
-  const dots = new Set(serverState.dots)
-  const deleted = new Set(serverState.deleted)
-  return (op) => {
-    if (op.tag === "insert") {
-      const prefix = serverState.vv[op.id.replica] ?? 0
-      if (op.id.counter > 0 && op.id.counter <= prefix) return true
-      return dots.has(idKey(op.id))
-    }
-    return deleted.has(idKey(op.target))
-  }
+  const verified = fromWireSpanSyncState(serverState)
+  return (op) => isOpKnownInSpanDvv(verified, op)
 }
 
-/** Strict parser for untrusted client-to-server wire messages. */
+/** Strict parser for untrusted `v3` client-to-server wire messages. */
 export function parseClientMessage(
   raw: unknown,
-  opts: { maxOps?: number; maxSyncStateEntries?: number; allowLegacySurrogate?: boolean } = {},
+  opts: { maxOps?: number; maxSyncStateEntries?: number } = {},
 ): SyncClientMessage | null {
   if (!isPlainRecord(raw) || typeof raw.type !== "string") return null
   if (raw.type === "hello") {
     const maxEntries = opts.maxSyncStateEntries ?? Math.max(50_000, opts.maxOps ?? 0)
-    const syncState = parseSyncState(raw.syncState, maxEntries)
+    const syncState = parseSpanSyncState(raw.syncState, {
+      maxEntries,
+      maxLogicalIds: maxEntries,
+    })
     if (!syncState) return null
     return { type: "hello", syncState }
   }
   if (raw.type === "ops") {
-    const ops = parseFugueOps(raw.ops, {
+    const packed = parsePackedLog(raw.ops, {
       maxOps: opts.maxOps ?? 2_000,
-      allowLegacySurrogate: opts.allowLegacySurrogate,
     })
-    if (!ops) return null
-    return { type: "ops", ops }
+    if (!packed) return null
+    return { type: "ops", ops: encodePackedLog(packed) }
   }
   return null
 }
 
-/** Strict parser for untrusted server-to-client wire messages. */
+/** Strict parser for untrusted `v3` server-to-client wire messages. */
 export function parseServerMessage(
   raw: unknown,
-  opts: { maxOps?: number; maxSyncStateEntries?: number; allowLegacySurrogate?: boolean } = {},
+  opts: { maxOps?: number; maxSyncStateEntries?: number } = {},
 ): SyncServerMessage | null {
   if (!isPlainRecord(raw) || typeof raw.type !== "string") return null
   const maxOps = opts.maxOps ?? 100_000
   const maxSyncStateEntries = opts.maxSyncStateEntries ?? Math.max(50_000, maxOps)
   if (raw.type === "welcome") {
-    const delta = parseFugueOps(raw.delta, {
-      maxOps,
-      allowLegacySurrogate: opts.allowLegacySurrogate ?? true,
+    const packedDelta = parsePackedLog(raw.delta, { maxOps })
+    const serverSyncState = parseSpanSyncState(raw.serverSyncState, {
+      maxEntries: maxSyncStateEntries,
+      maxLogicalIds: maxSyncStateEntries,
     })
-    const serverSyncState = parseSyncState(raw.serverSyncState, maxSyncStateEntries)
-    if (!delta || !serverSyncState) return null
+    if (!packedDelta || !serverSyncState) return null
     if (typeof raw.roomId !== "string" || raw.roomId.length === 0) return null
     let roomEpoch: string | undefined
     if ("roomEpoch" in raw && raw.roomEpoch !== undefined) {
@@ -457,7 +493,7 @@ export function parseServerMessage(
     }
     return {
       type: "welcome",
-      delta,
+      delta: encodePackedLog(packedDelta),
       serverSyncState,
       roomId: raw.roomId,
       ...(roomEpoch !== undefined ? { roomEpoch } : {}),
@@ -466,30 +502,38 @@ export function parseServerMessage(
     }
   }
   if (raw.type === "ops") {
-    const ops = parseFugueOps(raw.ops, {
-      maxOps,
-      allowLegacySurrogate: opts.allowLegacySurrogate ?? true,
-    })
-    if (!ops) return null
-    return { type: "ops", ops }
+    const packed = parsePackedLog(raw.ops, { maxOps })
+    if (!packed) return null
+    return { type: "ops", ops: encodePackedLog(packed) }
   }
   if (raw.type === "ack") {
-    if (!Array.isArray(raw.keys) || raw.keys.length > maxOps) return null
-    const keys: string[] = new Array(raw.keys.length)
-    for (let i = 0; i < raw.keys.length; i++) {
-      if (typeof raw.keys[i] !== "string") return null
-      keys[i] = raw.keys[i]
+    const ins = parseSortedIdSpans(raw.inserts, { maxLogicalIds: maxOps, maxSpans: maxOps })
+    if (!ins) return null
+    const del = parseSortedIdSpans(raw.deletes, {
+      maxLogicalIds: maxOps - ins.totalLogicalIds,
+      maxSpans: maxOps,
+    })
+    if (!del) return null
+    return {
+      type: "ack",
+      inserts: encodeIdSpans(ins.spans),
+      deletes: encodeIdSpans(del.spans),
     }
-    return { type: "ack", keys }
   }
   if (raw.type === "rejected") {
     if (typeof raw.reason !== "string") return null
-    const fullOps = parseFugueOps(raw.fullOps, {
-      maxOps,
-      allowLegacySurrogate: opts.allowLegacySurrogate ?? true,
+    const packedFull = parsePackedLog(raw.fullOps, { maxOps })
+    const serverSyncState = parseSpanSyncState(raw.serverSyncState, {
+      maxEntries: maxSyncStateEntries,
+      maxLogicalIds: maxSyncStateEntries,
     })
-    if (!fullOps) return null
-    return { type: "rejected", reason: raw.reason, fullOps }
+    if (!packedFull || !serverSyncState) return null
+    return {
+      type: "rejected",
+      reason: raw.reason,
+      fullOps: encodePackedLog(packedFull),
+      serverSyncState,
+    }
   }
   return null
 }
@@ -925,7 +969,7 @@ export class SyncClient {
     ops: FugueOp[],
     chunkSize?: number,
     isAtomicReplacement?: boolean,
-  ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
+  ): { ops: FugueOp[]; opsToSend: WirePackedOp[]; chunks: WirePackedOp[][] } {
     if (ops.length === 0) return { ops: [], opsToSend: [], chunks: [] }
     return this.recordLocalBatches(
       [{ ops, atomic: isAtomicReplacement ?? SyncClient.hasMixedInsertAndDelete(ops) }],
@@ -936,7 +980,7 @@ export class SyncClient {
   private recordLocalBatches(
     batches: Array<{ ops: FugueOp[]; atomic: boolean }>,
     chunkSize?: number,
-  ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
+  ): { ops: FugueOp[]; opsToSend: WirePackedOp[]; chunks: WirePackedOp[][] } {
     const ops: FugueOp[] = []
     for (const entry of batches) {
       if (entry.ops.length === 0) continue
@@ -955,7 +999,12 @@ export class SyncClient {
     if (ops.length === 0) return { ops: [], opsToSend: [], chunks: [] }
     if (this.connected) {
       this.rejected = false
-      return { ops, opsToSend: ops, chunks: this.chunkOpsWithAtomicGroups(ops, chunkSize) }
+      const logicalChunks = this.chunkOpsWithAtomicGroups(ops, chunkSize)
+      return {
+        ops,
+        opsToSend: encodePackedLog(packLog(ops, DEFAULT_MAX_RUN_LEN)),
+        chunks: encodeLogicalChunksToWire(logicalChunks),
+      }
     }
     return { ops, opsToSend: [], chunks: [] }
   }
@@ -964,7 +1013,7 @@ export class SyncClient {
     index: number,
     text: string,
     chunkSize?: number,
-  ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
+  ): { ops: FugueOp[]; opsToSend: WirePackedOp[]; chunks: WirePackedOp[][] } {
     if (text.length === 0) return { ops: [], opsToSend: [], chunks: [] }
     const clamped = Math.max(0, Math.min(index, this.doc.length))
     const ops = this.doc.insert(clamped, text)
@@ -977,7 +1026,7 @@ export class SyncClient {
     index: number,
     count: number,
     chunkSize?: number,
-  ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
+  ): { ops: FugueOp[]; opsToSend: WirePackedOp[]; chunks: WirePackedOp[][] } {
     if (count <= 0) return { ops: [], opsToSend: [], chunks: [] }
     const ops = this.doc.delete(index, count)
     const out = this.recordLocalOps(ops, chunkSize)
@@ -990,7 +1039,7 @@ export class SyncClient {
     deleteCount: number,
     text: string,
     chunkSize?: number,
-  ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
+  ): { ops: FugueOp[]; opsToSend: WirePackedOp[]; chunks: WirePackedOp[][] } {
     const ops = this.doc.replace(index, deleteCount, text)
     const out = this.recordLocalOps(ops, chunkSize)
     if (ops.length > 0) this.notify()
@@ -1000,7 +1049,7 @@ export class SyncClient {
   applyLocalText(
     nextText: string,
     chunkSize?: number,
-  ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
+  ): { ops: FugueOp[]; opsToSend: WirePackedOp[]; chunks: WirePackedOp[][] } {
     const ops = applyTextDiff(this.doc, nextText)
     if (ops.length === 0) return { ops: [], opsToSend: [], chunks: [] }
     const out = this.recordLocalOps(ops, chunkSize)
@@ -1017,7 +1066,7 @@ export class SyncClient {
     nextText: string,
     hint?: TextEditHint,
     chunkSize?: number,
-  ): { ops: FugueOp[]; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
+  ): { ops: FugueOp[]; opsToSend: WirePackedOp[]; chunks: WirePackedOp[][] } {
     const ops = applyTextEdit(this.doc, nextText, hint)
     if (ops.length === 0) return { ops: [], opsToSend: [], chunks: [] }
     const out = this.recordLocalOps(ops, chunkSize)
@@ -1047,8 +1096,8 @@ export class SyncClient {
 
   undo(chunkSize?: number): {
     ops: FugueOp[]
-    opsToSend: FugueOp[]
-    chunks: FugueOp[][]
+    opsToSend: WirePackedOp[]
+    chunks: WirePackedOp[][]
     caretAnchor: CursorAnchor | null
   } {
     const hadUndo = this.doc.canUndo()
@@ -1065,8 +1114,8 @@ export class SyncClient {
 
   redo(chunkSize?: number): {
     ops: FugueOp[]
-    opsToSend: FugueOp[]
-    chunks: FugueOp[][]
+    opsToSend: WirePackedOp[]
+    chunks: WirePackedOp[][]
     caretAnchor: CursorAnchor | null
   } {
     const hadRedo = this.doc.canRedo()
@@ -1082,17 +1131,18 @@ export class SyncClient {
   }
 
   /**
-   * Handle `welcome` from `SyncRoom` (direct execution of Dafny Theorem 18 `ExportDeltaConverges`):
+   * Handle `welcome` from `SyncRoom` (direct execution of Dafny Theorem 18 + R2 `ExportSpanDeltaExact`):
    *   1. Verify `roomId` and `roomEpoch` (refusing to sync or upload ops on mismatch!).
-   *   2. Apply `msg.delta` directly to `this.doc` (preserving undo/redo & cursor anchors!).
-   *   3. Export exact missing ops via `this.doc.exportDelta(msg.serverSyncState)` — never remapping IDs.
+   *   2. Strictly parse and apply compressed `msg.delta` (`WirePackedOp[]`) to `this.doc`.
+   *   3. Export exact missing ops via verified `exportSpanDelta` against `msg.serverSyncState`
+   *      while preserving `atomicGroups` boundaries and returning compressed `WirePackedOp[][]` chunks.
    */
   onWelcome(
     msg: SyncWelcomeMessage,
     chunkSize?: number,
   ): {
-    opsToSend: FugueOp[]
-    chunks: FugueOp[][]
+    opsToSend: WirePackedOp[]
+    chunks: WirePackedOp[][]
     mismatch: RoomMismatchInfo | null
   } {
     const incomingRoomId = msg.roomId
@@ -1128,6 +1178,20 @@ export class SyncClient {
       return { opsToSend: [], chunks: [], mismatch }
     }
 
+    const maxBudget = Math.max(10_000_000, msg.maxNodes ? msg.maxNodes * 2 : 0)
+    const parsedState = parseSpanSyncState(msg.serverSyncState, {
+      maxEntries: maxBudget,
+      maxLogicalIds: maxBudget,
+    })
+    if (!parsedState) {
+      throw new Error("Invalid welcome.serverSyncState payload")
+    }
+    const packedDelta =
+      msg.delta.length > 0 ? parsePackedLog(msg.delta, { maxOps: maxBudget }) : []
+    if (!packedDelta) {
+      throw new Error("Invalid welcome.delta payload")
+    }
+
     this.roomId = incomingRoomId
     if (incomingRoomEpoch !== null) this.roomEpoch = incomingRoomEpoch
     if (typeof msg.maxNodes === "number") this.serverMaxNodes = msg.maxNodes
@@ -1136,16 +1200,16 @@ export class SyncClient {
     }
     this.roomMismatch = null
 
-    if (msg.delta.length > 0) {
-      this.doc.applyDelta(msg.delta)
+    if (packedDelta.length > 0) {
+      this.doc.applyPackedDelta(packedDelta)
     }
     // Retry any deferred same-room peer batches whose dependencies just arrived in `msg.delta`
     // while recording any mixed replacement batches into `atomicGroups` so group boundaries
     // survive reconnect chunking (including when only inserts or only deletes remain).
     const drained = this.drainPendingPeerBatches(false)
-    const opsToSend = this.doc.exportDelta(msg.serverSyncState)
-    this.unackedOps = opsToSend.slice()
-    this.unackedKeys = new Set(opsToSend.map(fugueOpKey))
+    const logicalOpsToSend = this.doc.exportDelta(parsedState)
+    this.unackedOps = logicalOpsToSend.slice()
+    this.unackedKeys = new Set(logicalOpsToSend.map(fugueOpKey))
     this.pruneAtomicGroups()
     for (const entry of drained.appliedBatches) {
       if (entry.atomic) {
@@ -1155,15 +1219,22 @@ export class SyncClient {
     // If a fitting delta contains an offline undo/delete cancelling an unacked insert in the
     // same delta, send it in one message so the undone character can never publish on its own.
     // Otherwise preserve explicit `atomicGroups` boundaries in exact causal order.
-    const chunks =
+    const logicalChunks =
       chunkSize === undefined &&
       this.serverMaxOpsPerMessage !== null &&
-      opsToSend.length > 0 &&
-      opsToSend.length <= this.serverMaxOpsPerMessage &&
-      hasSelfCancellingDeleteOps(opsToSend)
-        ? [opsToSend]
-        : this.chunkOpsWithAtomicGroups(opsToSend, chunkSize)
-    this.lastServerSyncState = msg.serverSyncState
+      logicalOpsToSend.length > 0 &&
+      logicalOpsToSend.length <= this.serverMaxOpsPerMessage &&
+      hasSelfCancellingDeleteOps(logicalOpsToSend)
+        ? [logicalOpsToSend]
+        : this.chunkOpsWithAtomicGroups(logicalOpsToSend, chunkSize)
+
+    const opsToSend =
+      logicalOpsToSend.length > 0
+        ? encodePackedLog(packLog(logicalOpsToSend, DEFAULT_MAX_RUN_LEN))
+        : []
+    const chunks = encodeLogicalChunksToWire(logicalChunks)
+
+    this.lastServerSyncState = parsedState
     this.committedRevision += 1
     this.connected = true
     this.awaitingResync = false
@@ -1189,8 +1260,8 @@ export class SyncClient {
   ): {
     applied: FugueOp[]
     appliedBatches: Array<{ ops: FugueOp[]; atomic: boolean }>
-    opsToSend: FugueOp[]
-    chunks: FugueOp[][]
+    opsToSend: WirePackedOp[]
+    chunks: WirePackedOp[][]
   } {
     if (this.pendingPeerBatches.length === 0) {
       return { applied: [], appliedBatches: [], opsToSend: [], chunks: [] }
@@ -1233,21 +1304,26 @@ export class SyncClient {
   }
 
   /**
-   * Apply broadcast remote operations from `SyncRoom`.
+   * Apply compressed broadcast remote operations (`WirePackedOp[]`) from `SyncRoom`.
    * Ignored unless `this.connected === true` so unverified broadcasts arriving before
    * `welcome` or after a room/epoch mismatch are never merged into the wrong note.
    *
    * If any deferred local-peer batches (`applyLocalPeerOps`) were waiting on parents
-   * delivered in `ops`, they are integrated atomically here, tracked as unconfirmed
+   * delivered in `rawOps`, they are integrated atomically here, tracked as unconfirmed
    * (`unackedOps`), and returned in `peerOpsToSend` / `peerChunks` for immediate relay.
    */
   onRemoteOps(
-    ops: FugueOp[],
+    rawOps: WirePackedOp[],
     chunkSize?: number,
-  ): { applied: number; peerOpsToSend: FugueOp[]; peerChunks: FugueOp[][] } {
-    if (!this.connected || ops.length === 0) {
+  ): { applied: number; peerOpsToSend: WirePackedOp[]; peerChunks: WirePackedOp[][] } {
+    if (!this.connected || rawOps.length === 0) {
       return { applied: 0, peerOpsToSend: [], peerChunks: [] }
     }
+    const packed = parsePackedLog(rawOps, { maxOps: 10_000_000 })
+    if (!packed) {
+      throw new Error("Invalid remote WirePackedOp[] payload")
+    }
+    const ops = unpackLog(packed)
     const res = this.doc.applyRemoteOps(ops)
     let removedUnacked = false
     if (this.unackedKeys.size > 0) {
@@ -1286,22 +1362,12 @@ export class SyncClient {
   /**
    * Integrate an operation batch from a trusted same-room local peer (e.g. same-browser
    * `BroadcastChannel` tab sync).
-   *
-   * Uses `applyBatchChecked` to integrate the peer batch atomically as a unit: if any
-   * causal parent is missing (e.g. BroadcastChannel beat the WebSocket carrying an
-   * insertion's parent), the ENTIRE batch is deferred in `pendingPeerBatches` (never
-   * leaking a replacement's deletion without its insertion) and retried automatically
-   * when dependencies arrive via `onRemoteOps`, `onWelcome`, or another peer batch.
-   *
-   * Newly integrated peer ops are recorded as unconfirmed (`unackedOps`) until server
-   * confirmation arrives, and when `this.connected === true`, `opsToSend` / `chunks` are
-   * returned so an online tab forwards them before dependent local writes.
    */
   applyLocalPeerOps(
     roomId: string,
     ops: FugueOp[],
     chunkSize?: number,
-  ): { applied: number; deferred: boolean; opsToSend: FugueOp[]; chunks: FugueOp[][] } {
+  ): { applied: number; deferred: boolean; opsToSend: WirePackedOp[]; chunks: WirePackedOp[][] } {
     if (roomId !== this.roomId) {
       throw new Error(
         `SyncClient.applyLocalPeerOps roomId mismatch: expected ${JSON.stringify(this.roomId)}, got ${JSON.stringify(roomId)}`,
@@ -1340,46 +1406,82 @@ export class SyncClient {
   }
 
   /**
-   * Called when the room confirms our ops were durably persisted.
-   * Also checks that every acked op is present in `this.doc` (returning `needsResync: true`
-   * if an ack arrives for an op rolled back by an earlier stale rejection snapshot!).
+   * Called when the room confirms our ops were durably persisted via compressed
+   * `ack` spans (`{ inserts: WireIdSpan[], deletes: WireIdSpan[] }`).
+   *
+   * Uses Dafny-verified O(log S) `isIdInIdSpans` to clear unacked ops and verifies in
+   * O(log N) per insert span (and O(log N + len) per delete span) that every acked op
+   * is still present/deleted in `this.doc` (returning `needsResync: true` if an ack
+   * arrives for an op rolled back by an earlier stale rejection snapshot!).
    */
-  onAck(keys: string[]): { needsResync: boolean } {
-    if (keys.length === 0 || this.awaitingResync) return { needsResync: false }
-    const acked = new Set(keys)
+  onAck(ack: SyncAckPayload): { needsResync: boolean } {
+    if (this.awaitingResync) return { needsResync: false }
+    if (!ack || !Array.isArray(ack.inserts) || !Array.isArray(ack.deletes)) {
+      throw new Error("Invalid ack payload")
+    }
+    if (ack.inserts.length === 0 && ack.deletes.length === 0) {
+      return { needsResync: false }
+    }
+    const tree = this.doc.getTree()
+    const maxLogicalIds = Math.max(10_000_000, tree.length + this.unackedOps.length)
+    const parsedIns = parseSortedIdSpans(ack.inserts, { maxLogicalIds })
+    const parsedDel = parseSortedIdSpans(ack.deletes, { maxLogicalIds })
+    if (!parsedIns || !parsedDel) {
+      throw new Error("Invalid ack ID spans")
+    }
+    const insertSpans = parsedIns.spans
+    const deleteSpans = parsedDel.spans
+
     let changed = false
     const remaining: FugueOp[] = []
     const remainingKeys = new Set<string>()
     for (const op of this.unackedOps) {
-      const k = fugueOpKey(op)
-      if (acked.has(k)) {
+      const matched =
+        op.tag === "insert"
+          ? insertSpans.length > 0 && isIdInIdSpans(insertSpans, op.id)
+          : deleteSpans.length > 0 && isIdInIdSpans(deleteSpans, op.target)
+      if (matched) {
         changed = true
       } else {
         remaining.push(op)
-        remainingKeys.add(k)
+        remainingKeys.add(fugueOpKey(op))
       }
     }
 
-    const tree = this.doc.getTree()
     let needsResync = false
-    for (const key of acked) {
-      const parts = key.split(":")
-      if (parts.length !== 3) continue
-      const kind = parts[0]
-      const replica = Number(parts[1])
-      const counter = Number(parts[2])
-      if (!Number.isSafeInteger(replica) || !Number.isSafeInteger(counter)) continue
-      const idx = binaryFindNode(tree, { replica, counter })
-      if (kind === "I") {
-        if (idx < 0) {
+    for (let i = 0; i < insertSpans.length; i++) {
+      const sp = insertSpans[i]
+      const idx = binaryFindNode(tree, { replica: sp.replica, counter: sp.start })
+      if (
+        idx < 0 ||
+        idx + sp.len > tree.length ||
+        tree[idx + sp.len - 1].id.replica !== sp.replica ||
+        tree[idx + sp.len - 1].id.counter !== sp.start + (sp.len - 1)
+      ) {
+        needsResync = true
+        break
+      }
+    }
+    if (!needsResync) {
+      for (let i = 0; i < deleteSpans.length; i++) {
+        const sp = deleteSpans[i]
+        const idx = binaryFindNode(tree, { replica: sp.replica, counter: sp.start })
+        if (
+          idx < 0 ||
+          idx + sp.len > tree.length ||
+          tree[idx + sp.len - 1].id.replica !== sp.replica ||
+          tree[idx + sp.len - 1].id.counter !== sp.start + (sp.len - 1)
+        ) {
           needsResync = true
           break
         }
-      } else if (kind === "D") {
-        if (idx < 0 || !tree[idx].deleted) {
-          needsResync = true
-          break
+        for (let k = 0; k < sp.len; k++) {
+          if (!tree[idx + k].deleted) {
+            needsResync = true
+            break
+          }
         }
+        if (needsResync) break
       }
     }
 
@@ -1427,14 +1529,6 @@ export class SyncClient {
    * Roll back strictly to canonical server state on permanent policy rejection
    * (`canWrite === false` or `maxNodes` cap), preserving the monotonic counter floor
    * on `this.replicaId` so subsequent edits never reuse `(replica, counter)` IDs.
-   *
-   * Multi-chunk / repeated rejection safety:
-   *   - Sets `connected = false` and `awaitingResync = true` until a fresh `hello` -> `welcome`
-   *     resync completes (preventing silent divergence from later server commits).
-   *   - Ignores redundant `rejected` frames arriving while `awaitingResync === true` so
-   *     chunk #2/#3 rejections never overwrite recovery text or wipe new local edits.
-   *   - Extracts visible unacked characters in document order before rollback and appends
-   *     them to `rejectedRecoveryText` until `clearRejectedRecoveryText()`.
    */
   onRejected(msg: SyncRejectedMessage): RejectedRollbackResult {
     const previousText = this.doc.toString()
@@ -1451,13 +1545,26 @@ export class SyncClient {
       }
     }
 
+    const packedFull =
+      msg.fullOps.length > 0 ? parsePackedLog(msg.fullOps, { maxOps: 10_000_000 }) : []
+    if (!packedFull) {
+      throw new Error("Invalid rejected.fullOps payload")
+    }
+    const parsedState = parseSpanSyncState(msg.serverSyncState, {
+      maxEntries: 10_000_000,
+      maxLogicalIds: 10_000_000,
+    })
+    if (!parsedState) {
+      throw new Error("Invalid rejected.serverSyncState payload")
+    }
+
     const rejectedOps = this.unackedOps.slice()
     const rejectedText = this.extractVisibleUnackedText()
 
     const prevCounter = this.doc.getCounter()
     this.doc = new FugueDoc(this.replicaId)
-    if (msg.fullOps.length > 0) {
-      this.doc.applyRemoteOps(msg.fullOps)
+    if (packedFull.length > 0) {
+      this.doc.applyPackedDelta(packedFull)
     }
     this.doc.setMinCounter(prevCounter)
 
@@ -1473,7 +1580,7 @@ export class SyncClient {
     this.atomicGroups = []
     this.atomicGroupKeys.clear()
     this.pendingPeerBatches = []
-    this.lastServerSyncState = this.doc.getSyncState()
+    this.lastServerSyncState = parsedState
     this.committedRevision += 1
 
     const resyncHello = this.createHelloMessage()
@@ -1761,8 +1868,6 @@ export interface SyncRoomOptions<TMeta = unknown> {
   getOwnerId?: (sessionId: string, meta: TMeta | undefined) => string | undefined
   /** Optional persisted `(replicaId, ownerId)` map to restore on room restart. */
   replicaOwners?: Iterable<readonly [number, string]>
-  /** Allow legacy UTF-16 lone surrogate ops (default: false for live wire traffic). */
-  allowLegacySurrogate?: boolean
 }
 
 export type HandleHelloResult =
@@ -1772,11 +1877,11 @@ export type HandleHelloResult =
 export type HandleOpsResult =
   | {
       ok: true
-      ack: Extract<SyncServerMessage, { type: "ack" }>
-      /** Ops to broadcast to OTHER connected sessions (null if all duplicates). */
+      ack: SyncAckMessage
+      /** Compressed ops to broadcast to OTHER connected sessions (null if all duplicates). */
       broadcast: Extract<SyncServerMessage, { type: "ops" }> | null
-      /** Newly integrated ops to persist as a single batch row (empty if all duplicates). */
-      persistedOps: FugueOp[]
+      /** Newly integrated ops compressed as a single `PackedOp[]` batch row (empty if all duplicates). */
+      persistedOps: PackedOp[]
     }
   | {
       ok: false
@@ -1822,7 +1927,6 @@ export class SyncRoom<TMeta = unknown> {
   private readonly maxOpsPerMessage: number
   private readonly canWrite?: (sessionId: string, meta: TMeta | undefined) => boolean
   private readonly getOwnerId?: (sessionId: string, meta: TMeta | undefined) => string | undefined
-  private readonly allowLegacySurrogate: boolean
   private sessions = new Map<string, { meta: TMeta | undefined; awaitingResync: boolean }>()
   private replicaOwner = new Map<number, string>()
   private writeQueue: Promise<unknown> = Promise.resolve()
@@ -1838,7 +1942,6 @@ export class SyncRoom<TMeta = unknown> {
     this.maxOpsPerMessage = options.maxOpsPerMessage ?? 2_000
     this.canWrite = options.canWrite
     this.getOwnerId = options.getOwnerId
-    this.allowLegacySurrogate = options.allowLegacySurrogate ?? false
     if (options.replicaOwners) {
       for (const [rep, owner] of options.replicaOwners) {
         this.replicaOwner.set(rep, owner)
@@ -1851,15 +1954,15 @@ export class SyncRoom<TMeta = unknown> {
     batches: Iterable<readonly FugueOp[]>,
     options: SyncRoomOptions<TMeta>,
   ): SyncRoom<TMeta> {
-    const room = new SyncRoom<TMeta>(options)
-    const allOps: FugueOp[] = []
+    const packedBatches: PackedOp[][] = []
     for (const batch of batches) {
-      for (const op of batch) allOps.push(op)
+      const arr = Array.isArray(batch) ? (batch as FugueOp[]) : Array.from(batch)
+      if (!allSafeFugueOps(arr)) {
+        throw new Error("Invalid FugueOp batch in SyncRoom.fromOpBatches")
+      }
+      packedBatches.push(packLog(arr, DEFAULT_MAX_RUN_LEN))
     }
-    if (allOps.length > 0) {
-      room.doc.applyRemoteOps(allOps)
-    }
-    return room
+    return SyncRoom.fromPackedBatches(packedBatches, options)
   }
 
   /**
@@ -1941,7 +2044,7 @@ export class SyncRoom<TMeta = unknown> {
 
   /** Return the room's causal operation log compressed via Dafny-verified `packLog`. */
   getPackedOpLog(maxRunLen = DEFAULT_MAX_RUN_LEN): PackedOp[] {
-    return packLog(this.doc.getOpLog(), maxRunLen)
+    return this.doc.getPackedOpLog(maxRunLen)
   }
 
   getNodeCount(): number {
@@ -1982,7 +2085,8 @@ export class SyncRoom<TMeta = unknown> {
     return {
       type: "rejected",
       reason,
-      fullOps: this.doc.getOpLog(),
+      fullOps: encodePackedLog(this.getPackedOpLog()),
+      serverSyncState: this.doc.getSyncState(),
     }
   }
 
@@ -2017,14 +2121,17 @@ export class SyncRoom<TMeta = unknown> {
     const session = this.sessions.get(sessionId)
     if (!session) return { ok: false, reason: "unknown session" }
     const maxSyncEntries = Math.max(50_000, this.maxNodes)
-    const syncState = parseSyncState(this.extractRawSyncState(rawSyncStateOrHello), maxSyncEntries)
+    const syncState = parseSpanSyncState(this.extractRawSyncState(rawSyncStateOrHello), {
+      maxEntries: maxSyncEntries,
+      maxLogicalIds: maxSyncEntries,
+    })
     if (!syncState) return { ok: false, reason: "invalid syncState" }
     session.awaitingResync = false
     return {
       ok: true,
       welcome: {
         type: "welcome",
-        delta: this.doc.exportDelta(syncState),
+        delta: encodePackedLog(this.doc.exportPackedDelta(syncState)),
         serverSyncState: this.doc.getSyncState(),
         roomId: this.roomId,
         maxNodes: this.maxNodes,
@@ -2073,15 +2180,55 @@ export class SyncRoom<TMeta = unknown> {
       return reject("write permission denied")
     }
 
-    if (Array.isArray(rawOps) && rawOps.length > this.maxOpsPerMessage) {
+    if (!Array.isArray(rawOps)) {
+      return reject("invalid ops payload")
+    }
+    if (rawOps.length > this.maxOpsPerMessage) {
       return reject(`batch size limit (${this.maxOpsPerMessage} ops) exceeded`)
     }
 
-    const ops = parseFugueOps(rawOps, {
+    const packedOps = parsePackedLog(rawOps, {
       maxOps: this.maxOpsPerMessage,
-      allowLegacySurrogate: this.allowLegacySurrogate,
     })
-    if (!ops) return reject("invalid ops payload")
+    if (!packedOps) {
+      let logicalTooLarge = false
+      let estLogical = 0
+      for (let i = 0; i < rawOps.length; i++) {
+        const entry = rawOps[i]
+        if (
+          Array.isArray(entry) &&
+          entry[0] === "d" &&
+          typeof entry[3] === "number" &&
+          Number.isSafeInteger(entry[3]) &&
+          entry[3] > 0
+        ) {
+          if (entry[3] > this.maxOpsPerMessage - estLogical) {
+            logicalTooLarge = true
+            break
+          }
+          estLogical += entry[3]
+        } else if (Array.isArray(entry) && entry[0] === "i" && typeof entry[6] === "string") {
+          if (entry[6].length > (this.maxOpsPerMessage - estLogical) * 2) {
+            logicalTooLarge = true
+            break
+          }
+          const units = splitUnicodeScalarsStrict(entry[6])
+          if (!units) break
+          if (units.length > this.maxOpsPerMessage - estLogical) {
+            logicalTooLarge = true
+            break
+          }
+          estLogical += units.length
+        }
+      }
+      return reject(
+        logicalTooLarge
+          ? `batch size limit (${this.maxOpsPerMessage} ops) exceeded`
+          : "invalid ops payload",
+      )
+    }
+
+    const ops = unpackLog(packedOps)
 
     const ownerId = this.getOwnerId?.(sessionId, session.meta)
     const tree = this.doc.getTree()
@@ -2136,11 +2283,15 @@ export class SyncRoom<TMeta = unknown> {
     }
 
     this.recordReplicaOwners(validated.ownerId, validated.newReplicas)
+    const ackPair = encodeOpKeysToSpanPair(validated.ops.map(fugueOpKey))
+    const persistedOps =
+      applied.applied.length > 0 ? packLog(applied.applied, DEFAULT_MAX_RUN_LEN) : []
     return {
       ok: true,
-      ack: { type: "ack", keys: validated.ops.map(fugueOpKey) },
-      broadcast: applied.applied.length > 0 ? { type: "ops", ops: applied.applied } : null,
-      persistedOps: applied.applied,
+      ack: { type: "ack", inserts: ackPair.i, deletes: ackPair.d },
+      broadcast:
+        persistedOps.length > 0 ? { type: "ops", ops: encodePackedLog(persistedOps) } : null,
+      persistedOps,
     }
   }
 
@@ -2153,7 +2304,7 @@ export class SyncRoom<TMeta = unknown> {
   handleOpsAsync(
     sessionId: string,
     rawOps: unknown,
-    persistBatch: (ops: FugueOp[], meta: PersistBatchMeta) => Promise<void> | void,
+    persistBatch: (ops: PackedOp[], meta: PersistBatchMeta) => Promise<void> | void,
   ): Promise<HandleOpsAsyncResult> {
     const run = async (): Promise<HandleOpsAsyncResult> => {
       const validated = this.validateOpsForSession(sessionId, rawOps)
@@ -2203,13 +2354,16 @@ export class SyncRoom<TMeta = unknown> {
         newlyApplied = applied.applied
       }
 
-      if (newlyApplied.length > 0) {
+      const persistedOps =
+        newlyApplied.length > 0 ? packLog(newlyApplied, DEFAULT_MAX_RUN_LEN) : []
+
+      if (persistedOps.length > 0) {
         const newReplicaOwners: Array<[number, string]> =
           validated.ownerId !== undefined
             ? Array.from(validated.newReplicas, (rep) => [rep, validated.ownerId!] as [number, string])
             : []
         try {
-          await persistBatch(newlyApplied, { newReplicaOwners })
+          await persistBatch(persistedOps, { newReplicaOwners })
         } catch (saveError) {
           return { ok: false, saveError, shouldCloseSocket: true }
         }
@@ -2221,11 +2375,13 @@ export class SyncRoom<TMeta = unknown> {
         this.recordReplicaOwners(validated.ownerId, validated.newReplicas)
       }
 
+      const ackPair = encodeOpKeysToSpanPair(validated.ops.map(fugueOpKey))
       return {
         ok: true,
-        ack: { type: "ack", keys: validated.ops.map(fugueOpKey) },
-        broadcast: newlyApplied.length > 0 ? { type: "ops", ops: newlyApplied } : null,
-        persistedOps: newlyApplied,
+        ack: { type: "ack", inserts: ackPair.i, deletes: ackPair.d },
+        broadcast:
+          persistedOps.length > 0 ? { type: "ops", ops: encodePackedLog(persistedOps) } : null,
+        persistedOps,
       }
     }
 

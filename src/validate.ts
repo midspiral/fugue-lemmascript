@@ -6,7 +6,7 @@
  * Workers / Durable Objects) with zero dependencies.
  */
 
-import type { CursorAnchor, FugueId, FugueOp, Side, VerifiedSyncState } from "./fugue.js"
+import type { CursorAnchor, DvvEntry, FugueId, FugueOp, Side, VerifiedSyncState } from "./fugue.js"
 import {
   idSpanLess,
   isValidIdSpan,
@@ -14,8 +14,8 @@ import {
   packedOpLogicalLen,
   type IdSpan,
   type PackedOp,
+  type VerifiedSpanSyncState,
 } from "./fugue_log.js"
-import type { SyncState } from "./doc.js"
 
 const MAX_SAFE_ID = Number.MAX_SAFE_INTEGER
 
@@ -101,8 +101,18 @@ export interface WireIdSpanPair {
   d: WireIdSpan[]
 }
 
+/** Compact JSON wire encoding of a `VerifiedSpanSyncState` (`v3` / R2 interval DVV). */
+export interface WireSpanSyncState {
+  /** Contiguous causal prefix per replica (`replica > 0` -> `prefix >= 1`): every `1..vv[r]` is integrated. */
+  vv: Record<number, number>
+  /** Sorted, disjoint out-of-order integrated intervals above `vv[r]`: `[replica, start, len][]`. */
+  dots: WireIdSpan[]
+  /** Sorted, disjoint deleted ID intervals: `[replica, start, len][]`. */
+  deleted: WireIdSpan[]
+}
+
 /**
- * Compact JSON tuple encoding of a `PackedOp` (`v3` / R1 format):
+ * Compact JSON tuple encoding of a `PackedOp` (`v3` / R1+R2 format):
  *   - Insert run: `["i", replica, counter, parentReplica, parentCounter, "l" | "r", text]`
  *   - Delete run: `["d", replica, start, len, 1 | -1]`
  *
@@ -368,29 +378,20 @@ export function parseFugueOps(raw: unknown, opts: ParseOpsOptions = {}): FugueOp
   return out
 }
 
-function parseDotKey(raw: unknown): FugueId | null {
-  if (typeof raw !== "string") return null
-  const sep = raw.indexOf(":")
-  if (sep <= 0 || sep !== raw.lastIndexOf(":")) return null
-  const repStr = raw.slice(0, sep)
-  const cntStr = raw.slice(sep + 1)
-  if (!/^[1-9]\d*$/.test(repStr) || !/^[1-9]\d*$/.test(cntStr)) return null
-  const replica = Number(repStr)
-  const counter = Number(cntStr)
-  if (!isSafePosInt(replica) || !isSafePosInt(counter)) return null
-  return { replica, counter }
-}
-
-/** Strict parser for wire `SyncState` (`{ vv, dots, deleted }`) from untrusted JSON. */
-export function parseSyncState(raw: unknown, maxEntries = 50_000): SyncState | null {
+/** Strict parser for `v3` wire `WireSpanSyncState` (`{ vv, dots: WireIdSpan[], deleted: WireIdSpan[] }`). */
+export function parseSpanSyncState(
+  raw: unknown,
+  opts: number | { maxEntries?: number; maxLogicalIds?: number } = 50_000,
+): WireSpanSyncState | null {
   if (!isPlainRecord(raw)) return null
   if (!isPlainRecord(raw.vv) || !Array.isArray(raw.dots) || !Array.isArray(raw.deleted)) {
     return null
   }
+  const maxEntries = typeof opts === "number" ? opts : (opts.maxEntries ?? 50_000)
+  const maxLogicalIds =
+    typeof opts === "number" ? opts : (opts.maxLogicalIds ?? maxEntries)
   const vvKeys = Object.keys(raw.vv)
-  if (vvKeys.length > maxEntries || raw.dots.length > maxEntries || raw.deleted.length > maxEntries) {
-    return null
-  }
+  if (vvKeys.length > maxEntries) return null
   const vv: Record<number, number> = Object.create(null) as Record<number, number>
   for (const key of vvKeys) {
     if (!/^[1-9]\d*$/.test(key)) return null
@@ -399,22 +400,27 @@ export function parseSyncState(raw: unknown, maxEntries = 50_000): SyncState | n
     if (!isSafePosInt(replica) || !isSafeNonNegInt(prefix)) return null
     if (prefix > 0) vv[replica] = prefix
   }
-  const dots: string[] = new Array(raw.dots.length)
-  for (let i = 0; i < raw.dots.length; i++) {
-    const id = parseDotKey(raw.dots[i])
-    if (!id) return null
-    dots[i] = `${id.replica}:${id.counter}`
+  const dots = parseSortedIdSpans(raw.dots, { maxLogicalIds, maxSpans: maxEntries })
+  if (!dots) return null
+  // Every dot interval must lie strictly above its replica's contiguous prefix
+  for (let i = 0; i < dots.spans.length; i++) {
+    const sp = dots.spans[i]
+    const prefix = vv[sp.replica] ?? 0
+    if (sp.start <= prefix) return null
   }
-  const deleted: string[] = new Array(raw.deleted.length)
-  for (let i = 0; i < raw.deleted.length; i++) {
-    const id = parseDotKey(raw.deleted[i])
-    if (!id) return null
-    deleted[i] = `${id.replica}:${id.counter}`
+  const deleted = parseSortedIdSpans(raw.deleted, { maxLogicalIds, maxSpans: maxEntries })
+  if (!deleted) return null
+  return {
+    vv: { ...vv },
+    dots: encodeIdSpans(dots.spans),
+    deleted: encodeIdSpans(deleted.spans),
   }
-  return { vv: { ...vv }, dots, deleted }
 }
 
-/** Strict parser for Dafny-verified `VerifiedSyncState` (`{ entries, dots, deleted }`). */
+/** Alias for `parseSpanSyncState` (canonical `v3` wire `SyncState` parser). */
+export const parseSyncState = parseSpanSyncState
+
+/** Strict parser for Dafny-verified character-level `VerifiedSyncState` (reference oracle). */
 export function parseVerifiedSyncState(raw: unknown, maxEntries = 50_000): VerifiedSyncState | null {
   if (!isPlainRecord(raw)) return null
   if (
@@ -454,36 +460,67 @@ export function parseVerifiedSyncState(raw: unknown, maxEntries = 50_000): Verif
   return { entries, dots, deleted }
 }
 
-/** Convert Dafny-verified `VerifiedSyncState` to compact wire `SyncState`. */
-export function toWireSyncState(state: VerifiedSyncState): SyncState {
+/** Convert Dafny-verified `VerifiedSpanSyncState` to compact wire `WireSpanSyncState`. */
+export function toWireSpanSyncState(state: VerifiedSpanSyncState): WireSpanSyncState {
   const vv: Record<number, number> = {}
-  for (const e of state.entries) {
+  for (let i = 0; i < state.entries.length; i++) {
+    const e = state.entries[i]
     if (e.replica > 0 && e.prefix > 0) {
       vv[e.replica] = e.prefix
     }
   }
-  const dots = state.dots.map((d) => `${d.replica}:${d.counter}`)
-  const deleted = state.deleted.map((d) => `${d.replica}:${d.counter}`)
-  return { vv, dots, deleted }
+  return {
+    vv,
+    dots: encodeIdSpans(state.dots),
+    deleted: encodeIdSpans(state.deleted),
+  }
 }
 
-/** Convert compact wire `SyncState` to Dafny-verified `VerifiedSyncState`. */
-export function fromWireSyncState(state: SyncState): VerifiedSyncState {
-  const entries = Object.entries(state.vv)
-    .map(([r, p]) => ({ replica: Number(r), prefix: p }))
-    .filter((e) => Number.isInteger(e.replica) && e.replica > 0 && Number.isInteger(e.prefix) && e.prefix > 0)
-    .sort((a, b) => a.replica - b.replica)
-  const dots: FugueId[] = []
-  for (const s of state.dots) {
-    const id = parseDotKey(s)
-    if (id) dots.push(id)
+/** Convert compact wire `WireSpanSyncState` to Dafny-verified `VerifiedSpanSyncState`. */
+export function fromWireSpanSyncState(state: WireSpanSyncState): VerifiedSpanSyncState {
+  const entries: DvvEntry[] = []
+  for (const [rStr, p] of Object.entries(state.vv)) {
+    const replica = Number(rStr)
+    if (isSafePosInt(replica) && isSafePosInt(p)) {
+      entries.push({ replica, prefix: p })
+    }
   }
-  const deleted: FugueId[] = []
-  for (const s of state.deleted) {
-    const id = parseDotKey(s)
-    if (id) deleted.push(id)
+  entries.sort((a, b) => a.replica - b.replica)
+  const dots: IdSpan[] = []
+  for (let i = 0; i < state.dots.length; i++) {
+    const sp = parseIdSpan(state.dots[i])
+    if (sp && (dots.length === 0 || idSpanLess(dots[dots.length - 1], sp))) {
+      dots.push(sp)
+    }
+  }
+  const deleted: IdSpan[] = []
+  for (let i = 0; i < state.deleted.length; i++) {
+    const sp = parseIdSpan(state.deleted[i])
+    if (sp && (deleted.length === 0 || idSpanLess(deleted[deleted.length - 1], sp))) {
+      deleted.push(sp)
+    }
   }
   return { entries, dots, deleted }
+}
+
+/** Canonical wire `SyncState` conversions (v3 interval DVV). */
+export const toWireSyncState = toWireSpanSyncState
+export const fromWireSyncState = fromWireSpanSyncState
+
+/** Exact logical op count of an already-encoded `WirePackedOp[]` array (safe against malformed runs). */
+export function wirePackedLogLogicalLen(raw: readonly WirePackedOp[]): number {
+  let total = 0
+  for (let i = 0; i < raw.length; i++) {
+    const op = raw[i]
+    if (op[0] === "i") {
+      const units = splitUnicodeScalarsStrict(op[6])
+      if (!units) return -1
+      total += units.length
+    } else {
+      total += op[3]
+    }
+  }
+  return total
 }
 
 /**

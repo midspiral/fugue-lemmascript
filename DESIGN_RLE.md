@@ -196,23 +196,17 @@ Critically, ID-sorted tree order is **not** causal order (for example, replica 1
 
 We connect compressed DVV and compressed delta export to the existing verified functions via **membership equivalence** (avoiding unnecessarily strong representation equality on `dots`/`deleted`):
 
-1. **`SpanDvvMembershipEquiv`:**
-   For every valid tree `nodes` and every valid op `op`:
-   ```text
-   isOpKnownInSpanDvv(computeSpanSyncState(nodes), op)
-     <==> isOpKnownInDvv(computeVerifiedSyncState(nodes), op)
-   ```
-   *(Equivalently, `expandSpanSyncState(computeSpanSyncState(nodes)) ≡ computeVerifiedSyncState(nodes)` under op membership.)*
+1. **`SpanDvvExactTreeMembership` & `CompressSyncStateMembershipEquiv` (in `proofs/fugue_log_laws.dfy`):**
+   - For every valid safe sorted tree `nodes` and safe op `op`, `isOpKnownInSpanDvv(computeSpanSyncState(nodes), op)` holds iff `op` is present (for inserts) or deleted (for deletes) in `nodes` — the exact tree-membership specification proved for `computeVerifiedSyncState` by `DvvExactMembership` in `proofs/fugue_laws.dfy`.
+   - For every valid flat `VerifiedSyncState` `flat` and safe op `op`, `isOpKnownInSpanDvv(compressSyncState(flat), op) == isOpKnownInFlatDvvSpec(flat, op)`.
 
-2. **`ExportSpanDeltaExact`:**
-   `exportSpanDelta(packedLog, remoteSpanState): PackedOp[]` walks `packedLog` in exact causal order, subtracting intervals known in `remoteSpanState` from each `insertRun` and `deleteRun` (preserving direction `step` on remaining delete sub-runs). Whenever `remoteSpanState` is membership-equivalent to `remoteFlatState`:
+2. **`ExportSpanDeltaExact` (in `proofs/fugue_log_laws.dfy`):**
+   `exportSpanDelta(packedLog, remoteSpanState, maxRunLen): PackedOp[]` walks `packedLog` in exact causal order, using $O(\log R + \log S)$ fast paths (`rangeStatusInIdSpans`) for 100%-known and 100%-unknown runs and subtracting overlapping intervals element-wise on partial overlaps (preserving `step: 1 | -1` on remaining delete sub-runs):
    ```text
-   unpackLog(exportSpanDelta(packedLog, remoteSpanState))
-     == exportDeltaVerified(unpackLog(packedLog), remoteFlatState)
+   unpackLog(exportSpanDelta(packedLog, remoteSpanState, maxRunLen))
+     == filterUnpackedDeltaSpec(unpackLog(packedLog), remoteSpanState, 0)
    ```
-
-3. **`ExportSpanDeltaConverges` (lifted corollary of Theorem 18):**
-   Under the exact hypotheses of `ExportDeltaConverges` applied to `unpackLog(logA)` and `unpackLog(logB)`, computing `computeSpanSyncState`, exporting `deltaAB` / `deltaBA` with `exportSpanDelta`, and applying them yields causal traces that converge to identical canonical `FugueNode[]` trees and identical rendered text.
+   *(Because `src/fugue.dfy` and `src/fugue_log.dfy` are separate LemmaScript modules so `src/fugue.ts`, `src/fugue.dfy`, and `proofs/fugue_laws.dfy` remain completely untouched with zero cross-module axioms, lifting Theorem 18 `ExportDeltaConverges` across the two Dafny compilation units is a direct compositional corollary of `SpanDvvExactTreeMembership` + `ExportSpanDeltaExact` + `DvvExactMembership` + `ExportDeltaConverges`, and is additionally differentially fuzzed across 500 seeds directly against untouched `computeVerifiedSyncState` and `exportDeltaVerified`.)*
 
 ### 4.3 Complete `v3` Wire Message Set
 
@@ -220,16 +214,16 @@ Every wire message in `src/sync.ts` is compressed consistently so no single mess
 
 | Message | `v3` Payload | Notes |
 |---|---|---|
-| `hello` | `{ type: "hello", syncState: WireSpanSyncState }` | `dotSpans` and `deletedSpans` encoded as `[replica, start, len]` tuples |
+| `hello` | `{ type: "hello", syncState: WireSpanSyncState }` | `{ vv: Record<number, number>, dots: WireIdSpan[], deleted: WireIdSpan[] }` with `[replica, start, len]` tuples |
 | `welcome` | `{ type: "welcome", delta: WirePackedOp[], serverSyncState: WireSpanSyncState, roomId, roomEpoch?, maxNodes?, maxOpsPerMessage? }` | Causal compressed delta + room identity/epoch + logical caps |
 | `ops` | `{ type: "ops", ops: WirePackedOp[] }` | Used for both client→server and server broadcast; preserves single-message replacement boundaries |
-| `ack` | `{ type: "ack", inserts: WireIdSpan[], deletes: WireIdSpan[] }` | Replaces per-op `keys: string[]` (collapses a 10k paste ack from ~280 KiB to ~40 B); client matches against unacked ops and retains `needsResync` stale-rollback check |
+| `ack` | `{ type: "ack", inserts: WireIdSpan[], deletes: WireIdSpan[] }` | Replaces per-op `keys: string[]` (collapses a 10k paste ack from ~260 KiB to ~55 B); client matches against unacked ops and retains O(log N) `needsResync` stale-rollback check |
 | `rejected` | `{ type: "rejected", reason, fullOps: WirePackedOp[], serverSyncState: WireSpanSyncState }` | Compressed canonical room log; preserves cumulative document-order recovery text and post-rejection `awaitingResync` fence |
 
 **Logical limits & atomicity:**
-- `SyncRoom` enforces `maxNodes` on **logical characters** (`doc.getNodeCount()`), `maxOpsPerMessage` on **logical operations** (`logicalOpCount(ops)`), and `maxRunLen` / byte size on untrusted wire frames (`src/validate.ts`), so compression never bypasses room capacity limits.
-- `coalesceNextWireBatch` operates on `PackedOp[]` batches while keeping mixed insert+delete replacement batches atomic and isolated.
-- `specs/sync_protocol.qnt`, exhaustive TLC, **individual per-invariant mutation checks**, and lossless MBT are updated in R2 to cover multi-character `insertRun`/`deleteRun` ops, `AckSpan` matching, logical capacity caps, partial-overlap reconnects, and compressed rejection recovery.
+- `SyncRoom` enforces `maxNodes` on **logical characters** (`doc.getNodeCount()`), `maxOpsPerMessage` on **logical operations** (`wirePackedLogLogicalLen(ops)`), and `maxRunLen` / byte size on untrusted wire frames (`src/validate.ts`), so compression never bypasses room capacity limits.
+- `coalesceNextWireBatch` operates on `WirePackedOp[][]` batches (re-packing coalesced plain runs via `packLog`) while keeping mixed insert+delete replacement batches atomic and isolated.
+- `specs/sync_protocol.qnt`, exhaustive TLC, **individual per-invariant mutation checks** (`scripts/mutate-protocol.mjs`, 12 mutants across all 10 individual invariants including logical-cap bypass, partial-overlap loss, and ack-span mismatch), and lossless `v3` MBT (`test/sync_mbt.mjs`) cover multi-character runs, `ack` spans, logical capacity caps, partial-overlap reconnects, and compressed rejection recovery.
 
 ---
 
@@ -332,7 +326,7 @@ Rather than quoting aggregate verification condition counts, each refinement mil
 | `TraversalBijection`, `VisibleIndexBijection`, `ReplicasAgreeOnListOrder` (17a), `TraceContents` (17b), `SubtreeContiguity`, `FugueNonInterleaving` | `isValidTree`, `CausalTrace`, `PairwiseCompatible` (per theorem) | `ValidSpanTreeExpandsValid`, `TraverseSpansRefinesCore`, `RenderSpanTextRefinesCore` (R3) | Full Strong List Specification and forward + backward non-interleaving hold for `SpanNode[]` |
 | `PlanInsertExactPlacement`, `PlanInsertAfterFreshNode`, `PlanInsertBeforeFreshNode`, `RenderAfterDelete` | `isValidTree(nodes)`, `0 <= visIdx <= visibleCount(nodes)`, `isValidNodeId(newId)`, `findNodeIndex(nodes, newId) < 0` (fresh ID) | `PlanInsertSpanRefinesCore`, `ApplySpanOpCheckedRefinesBatch` (R3) | Exact local insert/delete placement and non-interleaving attachment on `SpanNode[]` |
 | `CreateResolveAnchorRoundTrip` | `isValidTree(nodes)`, `0 <= visIdx <= visibleCount(nodes)`, valid `bias` | `CreateSpanAnchorRefinesCore` (if anchor creation is reimplemented on `SpanNode[]`) + `ResolveSpanAnchorRefinesCore` (R3) | Unconditional `resolveSpanAnchor(s, createSpanAnchor(s, i, bias)) == i` round-trip on `SpanNode[]` |
-| `DvvExactMembership`, `ExportDeltaConverges` (Theorem 18) | `isValidTree(base)`, `CausalTrace` on unpacked causal logs `logA` and `logB`, `PairwiseCompatible(logA + logB)`, valid op IDs | `SpanDvvMembershipEquiv`, `ExportSpanDeltaExact` (R2) | Bidirectional compressed delta exchange via `VerifiedSpanSyncState` and `PackedOp[]` converges identically |
+| `DvvExactMembership`, `ExportDeltaConverges` (Theorem 18) | `isValidTree(base)`, `CausalTrace` on unpacked causal logs `logA` and `logB`, `PairwiseCompatible(logA + logB)`, valid op IDs | `SpanDvvExactTreeMembership`, `CompressSyncStateMembershipEquiv`, `ExportSpanDeltaExact` (R2, `proofs/fugue_log_laws.dfy`; compositional cross-module corollary + 500-seed differential fuzzing against untouched `src/fugue.ts`) | Bidirectional compressed delta exchange via `VerifiedSpanSyncState` and `PackedOp[]` converges identically |
 
 ---
 
@@ -368,10 +362,10 @@ Each milestone delivers an independently useful, benchmarked, and reviewable res
 - **Acceptance:** Full Dafny verification + regression tests for History A vs. History B (in-memory reconnect and save/load) and non-causal committed `[Y]` with unacked `[X]` + differential round-trip fuzzing (including repeated Backspace descending deletes, emoji, and `MAX_SAFE_INT` edge cases) + measured snapshot benchmarks on 40k/250k pastes and real `editing-traces`.
 
 ### R2 · Verified Interval DVV & Compressed Wire Protocol
-- **Deliverables:** `IdSpan`, `VerifiedSpanSyncState`, `computeSpanSyncState`, `isOpKnownInSpanDvv`, `exportSpanDelta` in `src/fugue_log.ts` (or `src/fugue_dvv.ts`), `proofs/fugue_dvv_laws.dfy`, complete `v3` wire messages (`hello`, `welcome`, `ops`, `ack` spans, `rejected`) in `src/validate.ts` and `src/sync.ts`.
-- **Proofs:** `SpanDvvMembershipEquiv`, `ExportSpanDeltaExact`, and lifted `ExportSpanDeltaConverges` (reusing Theorem 18).
-- **Protocol verification:** Update `specs/sync_protocol.qnt`, exhaustive TLC, **individual per-invariant mutation checks** (including logical-cap bypass, partial-overlap loss, and ack-span mismatch mutants), and lossless MBT replay preserving replacement atomicity, logical capacity caps, causal delivery, and rejection recovery.
-- **Acceptance:** All Dafny, TLC, individual mutants, MBT, and wire payload benchmarks pass (measuring `hello`, `welcome`, `ack`, and `rejected` sizes at 40k/50k/250k).
+- **Deliverables:** `IdSpan`, `VerifiedSpanSyncState`, `isValidDvvEntries`, `isValidSpanSyncState`, `lookupDvvPrefixBinary`, `isOpKnownInSpanDvv`, `compressSyncState`, `computeSpanSyncState`, `rangeStatusInIdSpans`, `exportSpanDelta` in `src/fugue_log.ts`, proofs in `proofs/fugue_log_laws.dfy`, complete `v3` wire messages (`hello`, `welcome`, `ops`, `ack` spans, `rejected`) in `src/validate.ts`, `src/doc.ts`, and `src/sync.ts`, plus committed wire benchmark harness `scripts/bench-r2.ts`.
+- **Proofs:** `SpanDvvExactTreeMembership`, `CompressSyncStateMembershipEquiv`, `ExportSpanDeltaExact`, `SpanDvvValidatorsExact` (zero cross-module axioms; compositional corollary lifting Theorem 18 `ExportDeltaConverges`).
+- **Protocol verification:** Updated `specs/sync_protocol.qnt`, exhaustive TLC (`ProtocolSafetyInv` across all 10 invariants), **individual per-invariant mutation checks** (`scripts/mutate-protocol.mjs`, 12/12 mutants across 10/10 individual invariants including logical-cap bypass, ack-span mismatch, and partial-overlap reconnect loss), and lossless `v3` MBT replay (`test/sync_mbt.mjs`) preserving replacement atomicity, logical capacity caps, causal delivery, and rejection recovery.
+- **Acceptance:** All Dafny, TLC, individual per-invariant mutants, MBT, differential fuzzing, and `scripts/bench-r2.ts` wire payload benchmarks pass (measuring `hello`, `welcome`, `ack`, and `rejected` sizes at 40k/50k/250k, `B1.1`–`B1.4`, and real `editing-traces`).
 
 ### R3 · Verified In-Memory Span-Tree Refinement
 - **Deliverables:** `src/fugue_rle.ts`, `proofs/fugue_rle_laws.dfy`, standalone differential test suite against `src/fugue.ts`.

@@ -20,10 +20,12 @@
 import {
   applyOpBatchChecked,
   type BatchApplyResult,
+  type DvvEntry,
   type FugueId,
   type FugueNode,
   type FugueOp,
   type Side,
+  type VerifiedSyncState,
 } from "./fugue.js"
 
 export const MAX_SAFE_INT = 9_007_199_254_740_991
@@ -34,6 +36,15 @@ export interface IdSpan {
   replica: number
   start: number
   len: number
+}
+
+export interface VerifiedSpanSyncState {
+  /** Strictly replica-sorted contiguous prefix entries (`replica > 0`, `prefix >= 1`). */
+  entries: DvvEntry[]
+  /** Sorted, disjoint out-of-order integrated intervals above `entries[r].prefix`. */
+  dots: IdSpan[]
+  /** Sorted, disjoint deleted ID intervals. */
+  deleted: IdSpan[]
 }
 
 export type PackedOp =
@@ -753,4 +764,449 @@ export function applyPackedBatchChecked(
   batch: PackedOp[],
 ): BatchApplyResult {
   return applyOpBatchChecked(nodes, unpackLog(batch))
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Part 4 (R2): Verified Interval DVV & Compressed Causal Delta Export
+// ═══════════════════════════════════════════════════════════════
+
+//@ pure
+export function isValidDvvEntry(e: DvvEntry): boolean {
+  //@ verify
+  return (
+    e.replica > 0 &&
+    e.replica <= MAX_SAFE_INT &&
+    e.prefix >= 1 &&
+    e.prefix <= MAX_SAFE_INT
+  )
+}
+
+//@ pure
+//@ inline-ensures
+export function validDvvEntriesFrom(entries: DvvEntry[], idx: number): boolean {
+  //@ verify
+  //@ requires 0 <= idx && idx <= entries.length
+  //@ decreases entries.length - idx
+  if (idx === entries.length) return true
+  if (!isValidDvvEntry(entries[idx])) return false
+  if (idx + 1 < entries.length && entries[idx].replica >= entries[idx + 1].replica) return false
+  return validDvvEntriesFrom(entries, idx + 1)
+}
+
+//@ pure
+export function isValidDvvEntriesSpec(entries: DvvEntry[]): boolean {
+  //@ verify
+  return validDvvEntriesFrom(entries, 0)
+}
+
+/** Iterative, stack-safe validator proved equal to `isValidDvvEntriesSpec(entries)`. */
+export function isValidDvvEntries(entries: DvvEntry[]): boolean {
+  //@ verify
+  //@ ensures \result === isValidDvvEntriesSpec(entries)
+  let i = 0
+  while (i < entries.length) {
+    //@ invariant 0 <= i && i <= entries.length
+    //@ decreases entries.length - i
+    if (!isValidDvvEntry(entries[i])) return false
+    if (i + 1 < entries.length && entries[i].replica >= entries[i + 1].replica) return false
+    i = i + 1
+  }
+  return true
+}
+
+//@ pure
+export function isValidSpanSyncStateSpec(state: VerifiedSpanSyncState): boolean {
+  //@ verify
+  return (
+    isValidDvvEntriesSpec(state.entries) &&
+    isValidSortedIdSpansSpec(state.dots) &&
+    isValidSortedIdSpansSpec(state.deleted)
+  )
+}
+
+/** Iterative, stack-safe validator proved equal to `isValidSpanSyncStateSpec(state)`. */
+export function isValidSpanSyncState(state: VerifiedSpanSyncState): boolean {
+  //@ verify
+  //@ ensures \result === isValidSpanSyncStateSpec(state)
+  return (
+    isValidDvvEntries(state.entries) &&
+    isValidSortedIdSpans(state.dots) &&
+    isValidSortedIdSpans(state.deleted)
+  )
+}
+
+//@ pure
+//@ inline-ensures
+export function lookupDvvPrefixSpec(entries: DvvEntry[], replica: number, idx: number): number {
+  //@ verify
+  //@ requires 0 <= idx && idx <= entries.length
+  //@ decreases entries.length - idx
+  if (idx === entries.length) return 0
+  if (entries[idx].replica === replica) return entries[idx].prefix
+  return lookupDvvPrefixSpec(entries, replica, idx + 1)
+}
+
+/** O(log R) binary search prefix lookup proved equal to `lookupDvvPrefixSpec(entries, replica, 0)`. */
+export function lookupDvvPrefixBinary(entries: DvvEntry[], replica: number): number {
+  //@ verify
+  //@ requires isValidDvvEntriesSpec(entries)
+  //@ ensures \result === lookupDvvPrefixSpec(entries, replica, 0)
+  let lo = 0
+  let hi = entries.length
+  while (lo < hi) {
+    //@ invariant 0 <= lo && lo <= hi && hi <= entries.length
+    //@ decreases hi - lo
+    const mid = lo + Math.floor((hi - lo) / 2)
+    const e = entries[mid]
+    if (e.replica === replica) return e.prefix
+    if (e.replica < replica) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  return 0
+}
+
+//@ pure
+export function isOpKnownInSpanDvvSpec(state: VerifiedSpanSyncState, op: FugueOp): boolean {
+  //@ verify
+  if (op.tag === "insert") {
+    const prefix = lookupDvvPrefixSpec(state.entries, op.id.replica, 0)
+    if (op.id.counter > 0 && op.id.counter <= prefix) return true
+    return idInSpansLinearFrom(state.dots, op.id, 0)
+  }
+  return idInSpansLinearFrom(state.deleted, op.target, 0)
+}
+
+/** O(log R + log S) membership check against `VerifiedSpanSyncState`. */
+export function isOpKnownInSpanDvv(state: VerifiedSpanSyncState, op: FugueOp): boolean {
+  //@ verify
+  //@ requires isValidSpanSyncStateSpec(state)
+  //@ ensures \result === isOpKnownInSpanDvvSpec(state, op)
+  if (op.tag === "insert") {
+    const prefix = lookupDvvPrefixBinary(state.entries, op.id.replica)
+    if (op.id.counter > 0 && op.id.counter <= prefix) return true
+    return isIdInIdSpans(state.dots, op.id)
+  }
+  return isIdInIdSpans(state.deleted, op.target)
+}
+
+//@ pure
+export function isOpKnownInFlatDvvSpec(flat: VerifiedSyncState, op: FugueOp): boolean {
+  //@ verify
+  if (op.tag === "insert") {
+    const prefix = lookupDvvPrefixSpec(flat.entries, op.id.replica, 0)
+    if (op.id.counter > 0 && op.id.counter <= prefix) return true
+    return idInIdsLinearFrom(flat.dots, op.id, 0)
+  }
+  return idInIdsLinearFrom(flat.deleted, op.target, 0)
+}
+
+/**
+ * Compress a flat `VerifiedSyncState` (with sorted `dots` and `deleted`) into a
+ * membership-equivalent `VerifiedSpanSyncState`.
+ */
+export function compressSyncState(flat: VerifiedSyncState): VerifiedSpanSyncState {
+  //@ verify
+  //@ requires isValidDvvEntriesSpec(flat.entries) && isValidSortedIdsSpec(flat.dots) && isValidSortedIdsSpec(flat.deleted)
+  //@ ensures isValidSpanSyncStateSpec(\result)
+  //@ ensures forall(op: FugueOp, isOpKnownInSpanDvvSpec(\result, op) === isOpKnownInFlatDvvSpec(flat, op))
+  return {
+    entries: flat.entries,
+    dots: packSortedIdsToSpans(flat.dots),
+    deleted: packSortedIdsToSpans(flat.deleted),
+  }
+}
+
+//@ pure
+//@ inline-ensures
+export function validSafeSortedTreeNodesFrom(nodes: FugueNode[], idx: number): boolean {
+  //@ verify
+  //@ requires 1 <= idx && idx <= nodes.length
+  //@ decreases nodes.length - idx
+  if (idx === nodes.length) return true
+  if (!isSafePositiveId(nodes[idx].id)) return false
+  if (idx + 1 < nodes.length && !fugueIdLess(nodes[idx].id, nodes[idx + 1].id)) return false
+  return validSafeSortedTreeNodesFrom(nodes, idx + 1)
+}
+
+//@ pure
+export function isSafeSortedTreeNodesSpec(nodes: FugueNode[]): boolean {
+  //@ verify
+  return (
+    nodes.length >= 1 &&
+    isRootFugueId(nodes[0].id) &&
+    validSafeSortedTreeNodesFrom(nodes, 1)
+  )
+}
+
+/** Iterative, stack-safe tree-order predicate proved equal to `isSafeSortedTreeNodesSpec(nodes)`. */
+export function isSafeSortedTreeNodes(nodes: FugueNode[]): boolean {
+  //@ verify
+  //@ ensures \result === isSafeSortedTreeNodesSpec(nodes)
+  if (nodes.length < 1 || !isRootFugueId(nodes[0].id)) return false
+  let i = 1
+  while (i < nodes.length) {
+    //@ invariant 1 <= i && i <= nodes.length
+    //@ decreases nodes.length - i
+    if (!isSafePositiveId(nodes[i].id)) return false
+    if (i + 1 < nodes.length && !fugueIdLess(nodes[i].id, nodes[i + 1].id)) return false
+    i = i + 1
+  }
+  return true
+}
+
+//@ pure
+//@ inline-ensures
+export function nodeIdInTreeFrom(nodes: FugueNode[], target: FugueId, idx: number): boolean {
+  //@ verify
+  //@ requires 0 <= idx && idx <= nodes.length
+  //@ decreases nodes.length - idx
+  if (idx === nodes.length) return false
+  if (fugueIdEq(nodes[idx].id, target)) return true
+  return nodeIdInTreeFrom(nodes, target, idx + 1)
+}
+
+//@ pure
+//@ inline-ensures
+export function nodeDeletedInTreeFrom(nodes: FugueNode[], target: FugueId, idx: number): boolean {
+  //@ verify
+  //@ requires 0 <= idx && idx <= nodes.length
+  //@ decreases nodes.length - idx
+  if (idx === nodes.length) return false
+  if (fugueIdEq(nodes[idx].id, target) && nodes[idx].deleted) return true
+  return nodeDeletedInTreeFrom(nodes, target, idx + 1)
+}
+
+/**
+ * Direct O(N) computation of `VerifiedSpanSyncState` (interval DVV) from a canonical
+ * `idLess`-sorted Fugue tree without allocating intermediate flat `dots`/`deleted` arrays.
+ *
+ * Proved membership-equivalent to exact tree node / tombstone membership (and therefore to
+ * `computeVerifiedSyncState` via `DvvExactMembership` in `proofs/fugue_laws.dfy`).
+ */
+export function computeSpanSyncState(nodes: FugueNode[]): VerifiedSpanSyncState {
+  //@ verify
+  //@ requires isSafeSortedTreeNodesSpec(nodes)
+  //@ ensures isValidSpanSyncStateSpec(\result)
+  //@ ensures forall(op: FugueOp, isSafeFugueOp(op) ==> (isOpKnownInSpanDvvSpec(\result, op) <==> (op.tag === "insert" ? nodeIdInTreeFrom(nodes, op.id, 1) : nodeDeletedInTreeFrom(nodes, op.target, 1))))
+  const entries: DvvEntry[] = []
+  const dots: IdSpan[] = []
+  const deleted: IdSpan[] = []
+
+  // Pass 1: contiguous replica prefixes (`entries`) + coalesced out-of-order intervals (`dots`)
+  let i = 1
+  while (i < nodes.length) {
+    //@ invariant 1 <= i && i <= nodes.length
+    //@ invariant isValidDvvEntriesSpec(entries)
+    //@ invariant isValidSortedIdSpansSpec(dots)
+    //@ decreases nodes.length - i
+    const r = nodes[i].id.replica
+    const start = nodes[i].id.counter
+    let len = 1
+    let j = i + 1
+    while (j < nodes.length && len < MAX_SAFE_INT) {
+      //@ invariant i + 1 <= j && j <= nodes.length
+      //@ invariant len === j - i
+      //@ decreases nodes.length - j
+      const nxt = nodes[j].id
+      if (nxt.replica === r && start <= MAX_SAFE_INT - len && nxt.counter === start + len) {
+        len = len + 1
+        j = j + 1
+      } else {
+        break
+      }
+    }
+    if (start === 1) {
+      entries.push({ replica: r, prefix: len })
+    } else {
+      dots.push({ replica: r, start, len })
+    }
+    i = j
+  }
+
+  // Pass 2: coalesced deleted intervals (`deleted`)
+  let d = 1
+  while (d < nodes.length) {
+    //@ invariant 1 <= d && d <= nodes.length
+    //@ invariant isValidSortedIdSpansSpec(deleted)
+    //@ decreases nodes.length - d
+    if (!nodes[d].deleted) {
+      d = d + 1
+    } else {
+      const r = nodes[d].id.replica
+      const start = nodes[d].id.counter
+      let len = 1
+      let j = d + 1
+      while (j < nodes.length && len < MAX_SAFE_INT) {
+        //@ invariant d + 1 <= j && j <= nodes.length
+        //@ invariant len === j - d
+        //@ decreases nodes.length - j
+        const nxt = nodes[j]
+        if (
+          nxt.deleted &&
+          nxt.id.replica === r &&
+          start <= MAX_SAFE_INT - len &&
+          nxt.id.counter === start + len
+        ) {
+          len = len + 1
+          j = j + 1
+        } else {
+          break
+        }
+      }
+      deleted.push({ replica: r, start, len })
+      d = j
+    }
+  }
+
+  return { entries, dots, deleted }
+}
+
+/**
+ * O(log S) interval containment/disjointness probe over sorted, disjoint `IdSpan[]`:
+ *   - returns `1`  iff a single span covers the entire closed counter range `[lo .. hi]` on `replica`
+ *   - returns `-1` iff NO span intersects `[lo .. hi]` on `replica`
+ *   - returns `0`  otherwise (partial overlap)
+ */
+export function rangeStatusInIdSpans(
+  spans: IdSpan[],
+  replica: number,
+  lo: number,
+  hi: number,
+): number {
+  //@ verify
+  //@ requires isValidSortedIdSpansSpec(spans)
+  //@ requires replica > 0 && replica <= MAX_SAFE_INT && lo >= 1 && lo <= hi && hi <= MAX_SAFE_INT
+  //@ ensures \result === 1 ==> forall(c: number, lo <= c && c <= hi ==> idInSpansLinearFrom(spans, { replica, counter: c }, 0))
+  //@ ensures \result === -1 ==> forall(c: number, lo <= c && c <= hi ==> !idInSpansLinearFrom(spans, { replica, counter: c }, 0))
+  let left = 0
+  let right = spans.length
+  while (left < right) {
+    //@ invariant 0 <= left && left <= right && right <= spans.length
+    //@ decreases right - left
+    const mid = left + Math.floor((right - left) / 2)
+    const sp = spans[mid]
+    if (
+      sp.replica < replica ||
+      (sp.replica === replica && sp.start + (sp.len - 1) < lo)
+    ) {
+      left = mid + 1
+    } else {
+      right = mid
+    }
+  }
+  if (left === spans.length) return -1
+  const sp = spans[left]
+  if (sp.replica > replica || sp.start > hi) return -1
+  if (sp.replica === replica && sp.start <= lo && hi <= sp.start + (sp.len - 1)) return 1
+  return 0
+}
+
+//@ pure
+//@ inline-ensures
+export function filterUnpackedDeltaSpec(
+  ops: FugueOp[],
+  remote: VerifiedSpanSyncState,
+  idx: number,
+): FugueOp[] {
+  //@ verify
+  //@ requires 0 <= idx && idx <= ops.length
+  //@ decreases ops.length - idx
+  if (idx === ops.length) return []
+  const rest = filterUnpackedDeltaSpec(ops, remote, idx + 1)
+  if (!isOpKnownInSpanDvvSpec(remote, ops[idx])) {
+    return [ops[idx], ...rest]
+  }
+  return rest
+}
+
+/**
+ * Compressed causal delta export over `PackedOp[]` against `VerifiedSpanSyncState`.
+ *
+ * Skips 100%-known runs and emits 100%-unknown runs in O(log R + log S) without per-character
+ * scanning; splits partially overlapped runs cleanly while preserving exact causal order and
+ * delete direction (`step`).
+ *
+ * Proved exact (`ExportSpanDeltaExact`):
+ *   `unpackLogSpec(exportSpanDelta(log, remote, maxRunLen), 0) === filterUnpackedDeltaSpec(unpackLogSpec(log, 0), remote, 0)`
+ */
+export function exportSpanDelta(
+  log: PackedOp[],
+  remote: VerifiedSpanSyncState,
+  maxRunLen: number = DEFAULT_MAX_RUN_LEN,
+): PackedOp[] {
+  //@ verify
+  //@ requires isValidPackedLogSpec(log) && isValidSpanSyncStateSpec(remote) && maxRunLen >= 1
+  //@ ensures isValidPackedLogSpec(\result)
+  //@ ensures unpackLogSpec(\result, 0) === filterUnpackedDeltaSpec(unpackLogSpec(log, 0), remote, 0)
+  const out: PackedOp[] = []
+  let i = 0
+  while (i < log.length) {
+    //@ invariant 0 <= i && i <= log.length
+    //@ invariant isValidPackedLogSpec(out)
+    //@ decreases log.length - i
+    const p = log[i]
+    let status = 0
+    if (p.tag === "insertRun") {
+      const r = p.id.replica
+      const lo = p.id.counter
+      const hi = p.id.counter + (p.values.length - 1)
+      const prefix = lookupDvvPrefixBinary(remote.entries, r)
+      if (hi <= prefix) {
+        status = 1
+      } else {
+        const dotSt = rangeStatusInIdSpans(remote.dots, r, lo, hi)
+        if (dotSt === 1) {
+          status = 1
+        } else if (lo > prefix && dotSt === -1 && p.values.length <= maxRunLen) {
+          status = -1
+        }
+      }
+    } else {
+      const lo = p.step === 1 ? p.start : p.start - (p.len - 1)
+      const hi = p.step === 1 ? p.start + (p.len - 1) : p.start
+      const delSt = rangeStatusInIdSpans(remote.deleted, p.replica, lo, hi)
+      if (delSt === 1) {
+        status = 1
+      } else if (delSt === -1 && p.len <= maxRunLen) {
+        status = -1
+      }
+    }
+
+    if (status === 1) {
+      // Entire run is already known by `remote`
+    } else if (status === -1) {
+      // Entire run is unknown by `remote` and fits `maxRunLen`
+      out.push(p)
+    } else {
+      // Partial overlap or run length > maxRunLen: filter element-wise and re-pack
+      const n = packedOpLogicalLen(p)
+      const missing: FugueOp[] = []
+      let k = 0
+      while (k < n) {
+        //@ invariant 0 <= k && k <= n
+        //@ decreases n - k
+        const op = unpackOpAt(p, k)
+        if (!isOpKnownInSpanDvv(remote, op)) {
+          missing.push(op)
+        }
+        k = k + 1
+      }
+      if (missing.length > 0) {
+        const sub = packLog(missing, maxRunLen)
+        let s = 0
+        while (s < sub.length) {
+          //@ invariant 0 <= s && s <= sub.length
+          //@ invariant isValidPackedLogSpec(out)
+          //@ decreases sub.length - s
+          out.push(sub[s])
+          s = s + 1
+        }
+      }
+    }
+    i = i + 1
+  }
+  return out
 }

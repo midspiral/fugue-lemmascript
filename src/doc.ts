@@ -50,24 +50,28 @@ import {
   type UndoEntry,
   type VerifiedSyncState,
 } from "./fugue.js"
-import { DEFAULT_MAX_RUN_LEN, packLog, unpackLog } from "./fugue_log.js"
+import {
+  computeSpanSyncState,
+  DEFAULT_MAX_RUN_LEN,
+  exportSpanDelta,
+  packLog,
+  unpackLog,
+  type PackedOp,
+  type VerifiedSpanSyncState,
+} from "./fugue_log.js"
 import {
   encodePackedLog,
+  fromWireSpanSyncState,
   parsePackedLog,
   splitUnicodeScalarsStrict,
-  toWireSyncState,
+  toWireSpanSyncState,
+  type WireSpanSyncState,
 } from "./validate.js"
 
 export type { ChildIndex, CursorAnchor, UndoEntry }
 
-export interface SyncState {
-  /** Contiguous causal prefix per replica: every counter `1..vv[r]` is integrated. */
-  vv: Record<number, number>
-  /** Out-of-order integrated dots above `vv[r]` (true Dotted Version Vector). */
-  dots: string[]
-  /** Set of deleted node IDs encoded as `"replica:counter"`. */
-  deleted: string[]
-}
+/** Compact `v3` wire Dotted Version Vector (`{ vv, dots: WireIdSpan[], deleted: WireIdSpan[] }`). */
+export type SyncState = WireSpanSyncState
 
 interface TreeLayout {
   index: ChildIndex
@@ -273,6 +277,7 @@ export class FugueDoc {
   private pendingKeys = new Set<string>()
   private opHistory: FugueOp[] = []
   private opHistoryKeys = new Set<string>()
+  private cachedPackedOpLog: PackedOp[] | null = null
   private undoStack: UndoEntry[][] = []
   private redoStack: UndoEntry[][] = []
   private listeners = new Set<(doc: FugueDoc) => void>()
@@ -325,6 +330,7 @@ export class FugueDoc {
     if (!this.opHistoryKeys.has(key)) {
       this.opHistoryKeys.add(key)
       this.opHistory.push(op)
+      this.cachedPackedOpLog = null
     }
   }
 
@@ -971,50 +977,73 @@ export class FugueDoc {
     return { ok: true, applied: newlyApplied }
   }
 
-  /** Dafny-verified Dotted Version Vector summary (`computeVerifiedSyncState`, Theorem 15a). */
+  /** Return the document's causal op log compressed via Dafny-verified `packLog` (cached at default `maxRunLen`). */
+  getPackedOpLog(maxRunLen = DEFAULT_MAX_RUN_LEN): PackedOp[] {
+    if (maxRunLen === DEFAULT_MAX_RUN_LEN) {
+      if (!this.cachedPackedOpLog) {
+        this.cachedPackedOpLog = packLog(this.opHistory, DEFAULT_MAX_RUN_LEN)
+      }
+      return this.cachedPackedOpLog
+    }
+    return packLog(this.opHistory, maxRunLen)
+  }
+
+  /** Dafny-verified character-level DVV reference oracle (`computeVerifiedSyncState`, Theorem 15a). */
   getVerifiedSyncState(): VerifiedSyncState {
     return computeVerifiedSyncState(this.nodes)
   }
 
-  /** Compact wire Dotted Version Vector sync summary (backed by Dafny-verified `computeVerifiedSyncState`). */
+  /** Dafny-verified interval DVV summary (`computeSpanSyncState`, Theorem R2.1). */
+  getSpanSyncState(): VerifiedSpanSyncState {
+    return computeSpanSyncState(this.nodes)
+  }
+
+  /** Compact `v3` wire interval DVV sync summary (backed by Dafny-verified `computeSpanSyncState`). */
   getSyncState(): SyncState {
-    return toWireSyncState(computeVerifiedSyncState(this.nodes))
+    return toWireSpanSyncState(computeSpanSyncState(this.nodes))
   }
 
   /**
    * Export only the operations missing from a Dafny-verified `VerifiedSyncState`
-   * using Dafny-verified `exportDeltaVerified` (Theorem 15b).
+   * using Dafny-verified `exportDeltaVerified` (Theorem 15b reference oracle).
    */
   exportDeltaVerified(remoteState: VerifiedSyncState): FugueOp[] {
     return coreExportDeltaVerified(this.opHistory, remoteState)
   }
 
   /**
+   * Export only the operations missing from `remoteState` as compressed `PackedOp[]`
+   * in exact causal order, backed directly by Dafny-verified `exportSpanDelta` (Theorem R2.3).
+   */
+  exportPackedDelta(remoteState: SyncState, maxRunLen = DEFAULT_MAX_RUN_LEN): PackedOp[] {
+    return exportSpanDelta(
+      this.getPackedOpLog(maxRunLen),
+      fromWireSpanSyncState(remoteState),
+      maxRunLen,
+    )
+  }
+
+  /**
    * Export only the operations missing from `remoteState` in causal order!
-   * Safe even when `remoteState` has out-of-order gaps (Dotted Version Vector).
+   * Backed by Dafny-verified `exportSpanDelta` + `unpackLog`.
    */
   exportDelta(remoteState: SyncState): FugueOp[] {
-    const remoteDots = new Set(remoteState.dots)
-    const remoteDeleted = new Set(remoteState.deleted)
-    const out: FugueOp[] = []
-    for (const op of this.opHistory) {
-      if (op.tag === "insert") {
-        const prefix = remoteState.vv[op.id.replica] ?? 0
-        if (op.id.counter > prefix && !remoteDots.has(idKey(op.id))) {
-          out.push(op)
-        }
-      } else {
-        if (!remoteDeleted.has(idKey(op.target))) {
-          out.push(op)
-        }
-      }
-    }
-    return out
+    return unpackLog(this.exportPackedDelta(remoteState))
   }
 
   /** Apply an exported delta from another peer. */
   applyDelta(delta: FugueOp[]): { applied: number; pending: number } {
     return this.applyRemoteOps(delta)
+  }
+
+  /** Apply a compressed `PackedOp[]` delta from another peer. */
+  applyPackedDelta(delta: PackedOp[]): { applied: number; pending: number } {
+    return this.applyRemoteOps(unpackLog(delta))
+  }
+
+  /** Atomically validate and apply a compressed `PackedOp[]` batch. */
+  applyPackedBatchChecked(batch: PackedOp[]): { ok: boolean; applied: FugueOp[] } {
+    return this.applyBatchChecked(unpackLog(batch))
   }
 
   canUndo(): boolean {

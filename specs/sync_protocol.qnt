@@ -24,12 +24,13 @@
 
 module sync_protocol {
   type OpId = { replica: int, counter: int }
-  type WireOp = { id: OpId, deps: Set[OpId], intent: int, ch: str }
+  type WireOp = { id: OpId, deps: Set[OpId], intent: int, ch: str, logicalLen: int }
   type StalePacket = { sender: str, op: WireOp }
 
   pure val CLIENTS: Set[str] = Set("a", "b", "c")
   pure val MAX_INTENTS: int = 2
   pure val MAX_RESTARTS: int = 1
+  pure val MAX_SERVER_LOGICAL_NODES: int = 2
 
   // ── State Variables ───────────────────────────────────────────────────────
   var serverOps: Set[WireOp]
@@ -71,14 +72,17 @@ module sync_protocol {
 
   // ── Pure Helpers ──────────────────────────────────────────────────────────
 
-  pure def intentChar(i: int): str =
+  pure def intentChar(i: int, logicalLen: int): str =
     if (i == 1) "A"
-    else if (i == 2) "B"
+    else if (i == 2) (if (logicalLen == 2) "BY" else "B")
     else "C"
+
+  pure def totalLogicalNodes(ops: Set[WireOp]): int =
+    ops.fold(0, (acc, op) => acc + op.logicalLen)
 
   pure def noConflictingIds(batch: Set[WireOp], srv: Set[WireOp]): bool =
     batch.forall(op =>
-      srv.forall(s => s.id == op.id implies (s.intent == op.intent and s.ch == op.ch))
+      srv.forall(s => s.id == op.id implies (s.intent == op.intent and s.ch == op.ch and s.logicalLen == op.logicalLen))
     )
 
   // ── Init ──────────────────────────────────────────────────────────────────
@@ -119,14 +123,17 @@ module sync_protocol {
   // ── Actions ───────────────────────────────────────────────────────────────
 
   // 1. Local edit (online OR offline): always mints under client's permanent immutable replicaId!
-  action localType(c: str): bool = all {
+  //    Intent 2 may be a 1-char or 2-char compressed `insertRun` (`logicalLen` = 1 or 2) to test
+  //    logical capacity accounting on compressed wire messages.
+  action localType(c: str, runLen: int): bool = all {
     clientAlive.get(c),
     nextIntent <= MAX_INTENTS,
+    runLen == 1 or (nextIntent == 2 and runLen == 2),
     val rep = clientReplica.get(c)
     val cnt = clientCounter.get(c) + 1
-    val ch = intentChar(nextIntent)
+    val ch = intentChar(nextIntent, runLen)
     val deps = clientOps.get(c).map(o => o.id)
-    val op: WireOp = { id: { replica: rep, counter: cnt }, deps: deps, intent: nextIntent, ch: ch }
+    val op: WireOp = { id: { replica: rep, counter: cnt }, deps: deps, intent: nextIntent, ch: ch, logicalLen: runLen }
     all {
       clientCounter' = clientCounter.set(c, cnt),
       clientOps' = clientOps.set(c, clientOps.get(c).union(Set(op))),
@@ -209,9 +216,11 @@ module sync_protocol {
     not(inFlightToServer.get(c).exists(earlier => op.deps.contains(earlier.id))),
     val batch = Set(op)
     val restWire = inFlightToServer.get(c).exclude(batch)
-    // RBAC `canWrite` check + post-rejection session fence + Dafny-verified causal/conflict check
+    // RBAC `canWrite` check + post-rejection session fence + logical capacity + Dafny-verified causal/conflict check
     val causalOk = batch.forall(o => o.deps.subseteq(serverOps.union(batch).map(x => x.id)))
-    val allowed = pendingRejectCount.get(c) == 0 and serverWriteAllowed.get(c) and causalOk and noConflictingIds(batch, serverOps)
+    val newLogical = totalLogicalNodes(batch.exclude(serverOps))
+    val capOk = totalLogicalNodes(serverOps) + newLogical <= MAX_SERVER_LOGICAL_NODES
+    val allowed = pendingRejectCount.get(c) == 0 and serverWriteAllowed.get(c) and capOk and causalOk and noConflictingIds(batch, serverOps)
     if (allowed) all {
       persistingClient' = c,
       persistingOps' = batch,
@@ -344,8 +353,11 @@ module sync_protocol {
     persistingOps.size() == 0,
     val op = pkt.op
     val causalOk = op.deps.subseteq(serverOps.map(x => x.id))
+    val newLogical = if (serverOps.contains(op)) 0 else op.logicalLen
+    val capOk = totalLogicalNodes(serverOps) + newLogical <= MAX_SERVER_LOGICAL_NODES
     val allowed =
       serverWriteAllowed.get(pkt.sender) and
+      capOk and
       causalOk and
       noConflictingIds(Set(op), serverOps)
     val isNew = not(serverOps.contains(op))
@@ -710,7 +722,8 @@ module sync_protocol {
 
   action step = any {
     nondet c = CLIENTS.oneOf()
-    localType(c),
+    nondet runLen = Set(1, 2).oneOf()
+    localType(c, runLen),
     nondet c = CLIENTS.oneOf()
     connectAndWelcome(c),
     nondet c = CLIENTS.oneOf()
@@ -754,7 +767,7 @@ module sync_protocol {
   val PairwiseCompatibleInv: bool =
     allMintedOps.forall(o1 =>
       allMintedOps.forall(o2 =>
-        o1.id == o2.id implies (o1.intent == o2.intent and o1.ch == o2.ch)
+        o1.id == o2.id implies (o1.intent == o2.intent and o1.ch == o2.ch and o1.logicalLen == o2.logicalLen)
       )
     )
 
@@ -805,6 +818,9 @@ module sync_protocol {
         clientOps.get(c) == serverOps
     )
 
+  val LogicalCapacityInv: bool =
+    totalLogicalNodes(serverOps) <= MAX_SERVER_LOGICAL_NODES
+
   val ProtocolSafetyInv: bool = all {
     UniqueClientReplicasInv,
     PairwiseCompatibleInv,
@@ -815,5 +831,6 @@ module sync_protocol {
     NoUnauthorizedCommitInv,
     NoLostRejectionRecoveryInv,
     SyncedClientMatchesServerInv,
+    LogicalCapacityInv,
   }
 }

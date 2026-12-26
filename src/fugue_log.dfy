@@ -13,6 +13,8 @@ function JSFloorDiv(a: int, b: int): int
 
 datatype IdSpan = IdSpan(replica: int, start: int, len: int)
 
+datatype VerifiedSpanSyncState = VerifiedSpanSyncState(entries: seq<DvvEntry>, dots: seq<IdSpan>, deleted: seq<IdSpan>)
+
 datatype PackedOp = insertRun(id: FugueId, parent: FugueId, side: Side, values: seq<string>) | deleteRun(replica: int, start: int, len: int, step: int)
 
 datatype FugueId = FugueId(replica: int, counter: int)
@@ -20,6 +22,12 @@ datatype FugueId = FugueId(replica: int, counter: int)
 datatype FugueOp = insert(id: FugueId, parent: FugueId, side: Side, value: string) | delete(target: FugueId)
 
 datatype Side = left | right
+
+datatype DvvEntry = DvvEntry(replica: int, prefix: int)
+
+datatype VerifiedSyncState = VerifiedSyncState(entries: seq<DvvEntry>, dots: seq<FugueId>, deleted: seq<FugueId>)
+
+datatype FugueNode = FugueNode(id: FugueId, parent: FugueId, side: Side, value: string, deleted: bool)
 
 function isRootFugueId(id: FugueId): bool
 {
@@ -333,6 +341,115 @@ lemma appendPackedOp_ensures(log: seq<PackedOp>, op: FugueOp, maxCoalesceLen: in
     singletonPackedOp_ensures(op);
     UnpackLogSpecAppend(log, singletonPackedOp(op));
   }
+}
+
+function isValidDvvEntry(e: DvvEntry): bool
+{
+  ((((e.replica > 0) && (e.replica <= MAX_SAFE_INT)) && (e.prefix >= 1)) && (e.prefix <= MAX_SAFE_INT))
+}
+
+function validDvvEntriesFrom(entries: seq<DvvEntry>, idx: int): bool
+  requires (0 <= idx)
+  requires (idx <= |entries|)
+  decreases (|entries| - idx)
+{
+  ((idx == |entries|) || (if !(isValidDvvEntry(entries[idx])) then false else (if (((idx + 1) < |entries|) && (entries[idx].replica >= entries[(idx + 1)].replica)) then false else validDvvEntriesFrom(entries, (idx + 1)))))
+}
+
+function isValidDvvEntriesSpec(entries: seq<DvvEntry>): bool
+{
+  validDvvEntriesFrom(entries, 0)
+}
+
+function isValidSpanSyncStateSpec(state: VerifiedSpanSyncState): bool
+{
+  ((isValidDvvEntriesSpec(state.entries) && isValidSortedIdSpansSpec(state.dots)) && isValidSortedIdSpansSpec(state.deleted))
+}
+
+function lookupDvvPrefixSpec(entries: seq<DvvEntry>, replica: int, idx: int): int
+  requires (0 <= idx)
+  requires (idx <= |entries|)
+  decreases (|entries| - idx)
+{
+  if (idx == |entries|) then
+    0
+  else
+    if (entries[idx].replica == replica) then
+      entries[idx].prefix
+    else
+      lookupDvvPrefixSpec(entries, replica, (idx + 1))
+}
+
+function isOpKnownInSpanDvvSpec(state: VerifiedSpanSyncState, op: FugueOp): bool
+{
+  match op {
+    case insert(i_op_id, i_op_parent, i_op_side, i_op_value) =>
+      var prefix := lookupDvvPrefixSpec(state.entries, i_op_id.replica, 0);
+      (((i_op_id.counter > 0) && (i_op_id.counter <= prefix)) || idInSpansLinearFrom(state.dots, i_op_id, 0))
+    case delete(i_op_target) =>
+      idInSpansLinearFrom(state.deleted, i_op_target, 0)
+  }
+}
+
+function isOpKnownInFlatDvvSpec(flat: VerifiedSyncState, op: FugueOp): bool
+{
+  match op {
+    case insert(i_op_id, i_op_parent, i_op_side, i_op_value) =>
+      var prefix := lookupDvvPrefixSpec(flat.entries, i_op_id.replica, 0);
+      (((i_op_id.counter > 0) && (i_op_id.counter <= prefix)) || idInIdsLinearFrom(flat.dots, i_op_id, 0))
+    case delete(i_op_target) =>
+      idInIdsLinearFrom(flat.deleted, i_op_target, 0)
+  }
+}
+
+function validSafeSortedTreeNodesFrom(nodes: seq<FugueNode>, idx: int): bool
+  requires (1 <= idx)
+  requires (idx <= |nodes|)
+  decreases (|nodes| - idx)
+{
+  ((idx == |nodes|) || (if !(isSafePositiveId(nodes[idx].id)) then false else (if (((idx + 1) < |nodes|) && !(fugueIdLess(nodes[idx].id, nodes[(idx + 1)].id))) then false else validSafeSortedTreeNodesFrom(nodes, (idx + 1)))))
+}
+
+function isSafeSortedTreeNodesSpec(nodes: seq<FugueNode>): bool
+{
+  (((|nodes| >= 1) && isRootFugueId(nodes[0].id)) && validSafeSortedTreeNodesFrom(nodes, 1))
+}
+
+function nodeIdInTreeFrom(nodes: seq<FugueNode>, target: FugueId, idx: int): bool
+  requires (0 <= idx)
+  requires (idx <= |nodes|)
+  decreases (|nodes| - idx)
+{
+  if (idx == |nodes|) then
+    false
+  else
+    (fugueIdEq(nodes[idx].id, target) || nodeIdInTreeFrom(nodes, target, (idx + 1)))
+}
+
+function nodeDeletedInTreeFrom(nodes: seq<FugueNode>, target: FugueId, idx: int): bool
+  requires (0 <= idx)
+  requires (idx <= |nodes|)
+  decreases (|nodes| - idx)
+{
+  if (idx == |nodes|) then
+    false
+  else
+    ((fugueIdEq(nodes[idx].id, target) && nodes[idx].deleted) || nodeDeletedInTreeFrom(nodes, target, (idx + 1)))
+}
+
+function filterUnpackedDeltaSpec(ops: seq<FugueOp>, remote: VerifiedSpanSyncState, idx: int): seq<FugueOp>
+  requires (0 <= idx)
+  requires (idx <= |ops|)
+  decreases (|ops| - idx)
+{
+  if (idx == |ops|) then
+    []
+  else
+    var rest := filterUnpackedDeltaSpec(ops, remote, (idx + 1));
+    if !(isOpKnownInSpanDvvSpec(remote, ops[idx])) then
+      ([ops[idx]] + rest)
+    else
+      rest
 }
 
 const MAX_SAFE_INT: int := 9007199254740991
@@ -773,4 +890,442 @@ method compactPackedLog(log: seq<PackedOp>, maxRunLen: int) returns (res: seq<Pa
   var i_t14 := unpackLog(log);
   var i_t13 := packLog(i_t14, maxRunLen);
   return i_t13;
+}
+
+method isValidDvvEntries(entries: seq<DvvEntry>) returns (res: bool)
+  ensures (res == isValidDvvEntriesSpec(entries))
+{
+  var i := 0;
+  while (i < |entries|)
+    invariant (0 <= i)
+    invariant (i <= |entries|)
+    invariant validDvvEntriesFrom(entries, 0) <==> validDvvEntriesFrom(entries, i)
+    decreases (|entries| - i)
+  {
+    var i_t15 := isValidDvvEntry(entries[i]);
+    if !(i_t15) {
+      return false;
+    }
+    if (((i + 1) < |entries|) && (entries[i].replica >= entries[(i + 1)].replica)) {
+      return false;
+    }
+    i := (i + 1);
+  }
+  return true;
+}
+
+method isValidSpanSyncState(state: VerifiedSpanSyncState) returns (res: bool)
+  ensures (res == isValidSpanSyncStateSpec(state))
+{
+  var i_t16 := isValidDvvEntries(state.entries);
+  var i_branch1 := i_t16;
+  if i_branch1 {
+    var i_t17 := isValidSortedIdSpans(state.dots);
+    i_branch1 := i_t17;
+  }
+  var i_branch2 := i_branch1;
+  if i_branch2 {
+    var i_t18 := isValidSortedIdSpans(state.deleted);
+    i_branch2 := i_t18;
+  }
+  return i_branch2;
+}
+
+method lookupDvvPrefixBinary(entries: seq<DvvEntry>, replica: int) returns (res: int)
+  requires isValidDvvEntriesSpec(entries)
+  ensures (res == lookupDvvPrefixSpec(entries, replica, 0))
+{
+  ValidDvvEntriesChar(entries, 0);
+  LookupDvvPrefixChar(entries, replica, 0);
+  var lo := 0;
+  var hi := |entries|;
+  while (lo < hi)
+    invariant (0 <= lo)
+    invariant (lo <= hi)
+    invariant (hi <= |entries|)
+    invariant forall k :: 0 <= k < lo ==> entries[k].replica < replica
+    invariant forall k :: hi <= k < |entries| ==> entries[k].replica > replica
+    decreases (hi - lo)
+  {
+    var mid := (lo + JSFloorDiv((hi - lo), 2));
+    var e := entries[mid];
+    if (e.replica == replica) {
+      return e.prefix;
+    }
+    if (e.replica < replica) {
+      lo := (mid + 1);
+    } else {
+      hi := mid;
+    }
+  }
+  return 0;
+}
+
+method isOpKnownInSpanDvv(state: VerifiedSpanSyncState, op: FugueOp) returns (res: bool)
+  requires isValidSpanSyncStateSpec(state)
+  ensures (res == isOpKnownInSpanDvvSpec(state, op))
+{
+  match op {
+    case insert(_, _, _, _) =>
+      var i_t19 := lookupDvvPrefixBinary(state.entries, op.id.replica);
+      var prefix := i_t19;
+      if ((op.id.counter > 0) && (op.id.counter <= prefix)) {
+        return true;
+      }
+      var i_t20 := isIdInIdSpans(state.dots, op.id);
+      return i_t20;
+    case delete(_) =>
+      var i_t21 := isIdInIdSpans(state.deleted, op.target);
+      return i_t21;
+  }
+}
+
+method compressSyncState(flat: VerifiedSyncState) returns (res: VerifiedSpanSyncState)
+  requires isValidDvvEntriesSpec(flat.entries)
+  requires isValidSortedIdsSpec(flat.dots)
+  requires isValidSortedIdsSpec(flat.deleted)
+  ensures isValidSpanSyncStateSpec(res)
+  ensures forall op: FugueOp :: (isOpKnownInSpanDvvSpec(res, op) == isOpKnownInFlatDvvSpec(flat, op))
+{
+  var i_t22 := packSortedIdsToSpans(flat.dots);
+  var i_t23 := packSortedIdsToSpans(flat.deleted);
+  return VerifiedSpanSyncState(flat.entries, i_t22, i_t23);
+}
+
+method isSafeSortedTreeNodes(nodes: seq<FugueNode>) returns (res: bool)
+  ensures (res == isSafeSortedTreeNodesSpec(nodes))
+{
+  var i_branch3 := (|nodes| < 1);
+  if !(i_branch3) {
+    var i_t24 := isRootFugueId(nodes[0].id);
+    i_branch3 := !(i_t24);
+  }
+  if i_branch3 {
+    return false;
+  }
+  var i := 1;
+  while (i < |nodes|)
+    invariant (1 <= i)
+    invariant (i <= |nodes|)
+    invariant validSafeSortedTreeNodesFrom(nodes, 1) <==> validSafeSortedTreeNodesFrom(nodes, i)
+    decreases (|nodes| - i)
+  {
+    var i_t25 := isSafePositiveId(nodes[i].id);
+    if !(i_t25) {
+      return false;
+    }
+    var i_branch4 := ((i + 1) < |nodes|);
+    if i_branch4 {
+      var i_t26 := fugueIdLess(nodes[i].id, nodes[(i + 1)].id);
+      i_branch4 := !(i_t26);
+    }
+    if i_branch4 {
+      return false;
+    }
+    i := (i + 1);
+  }
+  return true;
+}
+
+method computeSpanSyncState(nodes: seq<FugueNode>) returns (res: VerifiedSpanSyncState)
+  requires isSafeSortedTreeNodesSpec(nodes)
+  ensures isValidSpanSyncStateSpec(res)
+  ensures forall op: FugueOp :: (isSafeFugueOp(op) ==> (isOpKnownInSpanDvvSpec(res, op) <==> (if op.insert? then nodeIdInTreeFrom(nodes, op.id, 1) else nodeDeletedInTreeFrom(nodes, op.target, 1))))
+{
+  ValidSafeSortedTreeNodesChar(nodes, 1);
+  ComputeSpanSyncInit(nodes);
+  var entries: seq<DvvEntry> := [];
+  var dots: seq<IdSpan> := [];
+  var deleted: seq<IdSpan> := [];
+  var i := 1;
+  while (i < |nodes|)
+    invariant (1 <= i)
+    invariant (i <= |nodes|)
+    invariant isValidDvvEntriesSpec(entries)
+    invariant isValidSortedIdSpansSpec(dots)
+    invariant EntriesTrackedUpTo(nodes, entries, i)
+    invariant |dots| > 0 ==> (i > 1 && isValidIdSpan(dots[|dots| - 1]) &&
+      (dots[|dots| - 1].replica < nodes[i - 1].id.replica ||
+        (dots[|dots| - 1].replica == nodes[i - 1].id.replica && dots[|dots| - 1].start + (dots[|dots| - 1].len - 1) <= nodes[i - 1].id.counter)))
+    invariant InsertCoverageUpTo(nodes, entries, dots, i)
+    decreases (|nodes| - i)
+  {
+    var r := nodes[i].id.replica;
+    var start := nodes[i].id.counter;
+    var len := 1;
+    var j := (i + 1);
+    while ((j < |nodes|) && (len < MAX_SAFE_INT))
+      invariant ((i + 1) <= j)
+      invariant (j <= |nodes|)
+      invariant (len == (j - i))
+      invariant 1 <= len <= MAX_SAFE_INT
+      invariant start <= MAX_SAFE_INT - (len - 1)
+      invariant forall k :: i <= k < j ==> nodes[k].id == FugueId(r, start + (k - i))
+      decreases (|nodes| - j)
+    {
+      var nxt := nodes[j].id;
+      if (((nxt.replica == r) && (start <= (MAX_SAFE_INT - len))) && (nxt.counter == (start + len))) {
+        len := (len + 1);
+        j := (j + 1);
+      } else {
+        break;
+      }
+    }
+    if (start == 1) {
+      ComputeSpanSyncEntryStep(nodes, entries, dots, i, j, r, len);
+      entries := (entries + [DvvEntry(r, len)]);
+    } else {
+      ComputeSpanSyncDotStep(nodes, entries, dots, i, j, r, start, len);
+      dots := (dots + [IdSpan(r, start, len)]);
+    }
+    i := j;
+  }
+  var d := 1;
+  while (d < |nodes|)
+    invariant (1 <= d)
+    invariant (d <= |nodes|)
+    invariant isValidSortedIdSpansSpec(deleted)
+    invariant |deleted| > 0 ==> (d > 1 && isValidIdSpan(deleted[|deleted| - 1]) &&
+      (deleted[|deleted| - 1].replica < nodes[d - 1].id.replica ||
+        (deleted[|deleted| - 1].replica == nodes[d - 1].id.replica && deleted[|deleted| - 1].start + (deleted[|deleted| - 1].len - 1) <= nodes[d - 1].id.counter)))
+    invariant DeleteCoverageUpTo(nodes, deleted, d)
+    decreases (|nodes| - d)
+  {
+    if !(nodes[d].deleted) {
+      ComputeSpanSyncDelSkip(nodes, deleted, d);
+      d := (d + 1);
+    } else {
+      var r := nodes[d].id.replica;
+      var start := nodes[d].id.counter;
+      var len := 1;
+      var j := (d + 1);
+      while ((j < |nodes|) && (len < MAX_SAFE_INT))
+        invariant ((d + 1) <= j)
+        invariant (j <= |nodes|)
+        invariant (len == (j - d))
+        invariant 1 <= len <= MAX_SAFE_INT
+        invariant start <= MAX_SAFE_INT - (len - 1)
+        invariant forall k :: d <= k < j ==> nodes[k].id == FugueId(r, start + (k - d)) && nodes[k].deleted
+        decreases (|nodes| - j)
+      {
+        var nxt := nodes[j];
+        if (((nxt.deleted && (nxt.id.replica == r)) && (start <= (MAX_SAFE_INT - len))) && (nxt.id.counter == (start + len))) {
+          len := (len + 1);
+          j := (j + 1);
+        } else {
+          break;
+        }
+      }
+      ComputeSpanSyncDelStep(nodes, deleted, d, j, r, start, len);
+      deleted := (deleted + [IdSpan(r, start, len)]);
+      d := j;
+    }
+  }
+  ComputeSpanSyncFinish(nodes, entries, dots, deleted);
+  return VerifiedSpanSyncState(entries, dots, deleted);
+}
+
+method rangeStatusInIdSpans(spans: seq<IdSpan>, replica: int, lo: int, hi: int) returns (res: int)
+  requires isValidSortedIdSpansSpec(spans)
+  requires (replica > 0)
+  requires (replica <= MAX_SAFE_INT)
+  requires (lo >= 1)
+  requires (lo <= hi)
+  requires (hi <= MAX_SAFE_INT)
+  ensures ((res == 1) ==> forall c: int :: ((lo <= c) ==> (c <= hi) ==> idInSpansLinearFrom(spans, FugueId(replica, c), 0)))
+  ensures ((res == -1) ==> forall c: int :: ((lo <= c) ==> (c <= hi) ==> !(idInSpansLinearFrom(spans, FugueId(replica, c), 0))))
+{
+  ValidSortedIdSpansChar(spans, 0);
+  var left := 0;
+  var right := |spans|;
+  while (left < right)
+    invariant (0 <= left)
+    invariant (left <= right)
+    invariant (right <= |spans|)
+    invariant forall k :: 0 <= k < left ==> (spans[k].replica < replica || (spans[k].replica == replica && spans[k].start + (spans[k].len - 1) < lo))
+    invariant forall k :: right <= k < |spans| ==> !(spans[k].replica < replica || (spans[k].replica == replica && spans[k].start + (spans[k].len - 1) < lo))
+    decreases (right - left)
+  {
+    var mid := (left + JSFloorDiv((right - left), 2));
+    var sp_2 := spans[mid];
+    if ((sp_2.replica < replica) || ((sp_2.replica == replica) && ((sp_2.start + (sp_2.len - 1)) < lo))) {
+      forall k | 0 <= k <= mid
+        ensures spans[k].replica < replica || (spans[k].replica == replica && spans[k].start + (spans[k].len - 1) < lo)
+      {
+        if k < mid {
+          assert idSpanLess(spans[k], spans[mid]);
+        }
+      }
+      left := (mid + 1);
+    } else {
+      forall k | mid <= k < |spans|
+        ensures !(spans[k].replica < replica || (spans[k].replica == replica && spans[k].start + (spans[k].len - 1) < lo))
+      {
+        if k > mid {
+          assert idSpanLess(spans[mid], spans[k]);
+        }
+      }
+      right := mid;
+    }
+  }
+  if (left == |spans|) {
+    forall c: int | lo <= c <= hi
+      ensures !idInSpansLinearFrom(spans, FugueId(replica, c), 0)
+    {
+      IdInSpansLinearChar(spans, FugueId(replica, c), 0);
+    }
+    return -1;
+  }
+  var sp := spans[left];
+  if ((sp.replica > replica) || (sp.start > hi)) {
+    forall c: int | lo <= c <= hi
+      ensures !idInSpansLinearFrom(spans, FugueId(replica, c), 0)
+    {
+      IdInSpansLinearChar(spans, FugueId(replica, c), 0);
+      forall k | left <= k < |spans|
+        ensures !idInSpan(spans[k], FugueId(replica, c))
+      {
+        if k > left {
+          assert idSpanLess(spans[left], spans[k]);
+        }
+      }
+    }
+    return -1;
+  }
+  if (((sp.replica == replica) && (sp.start <= lo)) && (hi <= (sp.start + (sp.len - 1)))) {
+    forall c: int | lo <= c <= hi
+      ensures idInSpansLinearFrom(spans, FugueId(replica, c), 0)
+    {
+      IdInSpansLinearChar(spans, FugueId(replica, c), 0);
+      assert idInSpan(spans[left], FugueId(replica, c));
+    }
+    return 1;
+  }
+  return 0;
+}
+
+method exportSpanDelta(log: seq<PackedOp>, remote: VerifiedSpanSyncState, maxRunLen: int) returns (res: seq<PackedOp>)
+  requires isValidPackedLogSpec(log)
+  requires isValidSpanSyncStateSpec(remote)
+  requires (maxRunLen >= 1)
+  ensures isValidPackedLogSpec(res)
+  ensures (unpackLogSpec(res, 0) == filterUnpackedDeltaSpec(unpackLogSpec(log, 0), remote, 0))
+{
+  AllValidPackedOpsChar(log, 0);
+  var out: seq<PackedOp> := [];
+  var i := 0;
+  while (i < |log|)
+    invariant (0 <= i)
+    invariant (i <= |log|)
+    invariant isValidPackedLogSpec(out)
+    invariant isValidPackedLogSpec(log[..i])
+    invariant unpackLogSpec(out, 0) == filterUnpackedDeltaSpec(unpackLogSpec(log[..i], 0), remote, 0)
+    decreases (|log| - i)
+  {
+    var p := log[i];
+    var status := 0;
+    match p {
+      case insertRun(_, _, _, _) =>
+        var r := p.id.replica;
+        var lo := p.id.counter;
+        var hi := (p.id.counter + (|p.values| - 1));
+        var i_t27 := lookupDvvPrefixBinary(remote.entries, r);
+        var prefix := i_t27;
+        if (hi <= prefix) {
+          status := 1;
+        } else {
+          var i_t28 := rangeStatusInIdSpans(remote.dots, r, lo, hi);
+          var dotSt := i_t28;
+          if (dotSt == 1) {
+            status := 1;
+          } else if (((lo > prefix) && (dotSt == -1)) && (|p.values| <= maxRunLen)) {
+            status := -1;
+          }
+        }
+      case deleteRun(_, _, _, _) =>
+        var lo := (if (p.step == 1) then p.start else (p.start - (p.len - 1)));
+        var hi := (if (p.step == 1) then (p.start + (p.len - 1)) else p.start);
+        var i_t29 := rangeStatusInIdSpans(remote.deleted, p.replica, lo, hi);
+        var delSt := i_t29;
+        if (delSt == 1) {
+          status := 1;
+        } else if ((delSt == -1) && (p.len <= maxRunLen)) {
+          status := -1;
+        }
+    }
+    assert log[..i + 1] == log[..i] + [p];
+    UnpackLogSpecAppend(log[..i], p);
+    FilterUnpackedDeltaConcat(unpackLogSpec(log[..i], 0), unpackOpFrom(p, 0), remote);
+    if (status == 1) {
+
+      var uP := unpackOpFrom(p, 0);
+      forall k | 0 <= k < |uP|
+        ensures isOpKnownInSpanDvvSpec(remote, uP[k])
+      {
+        UnpackOpFromIndex(p, 0, k);
+      }
+      FilterUnpackedDeltaAllKnown(uP, remote);
+    } else if (status == -1) {
+      var uP := unpackOpFrom(p, 0);
+      forall k | 0 <= k < |uP|
+        ensures !isOpKnownInSpanDvvSpec(remote, uP[k])
+      {
+        UnpackOpFromIndex(p, 0, k);
+      }
+      FilterUnpackedDeltaNoneKnown(uP, remote);
+      UnpackLogSpecAppend(out, p);
+      out := (out + [p]);
+    } else {
+      var i_t30 := packedOpLogicalLen(p);
+      var n := i_t30;
+      var missing: seq<FugueOp> := [];
+      var k := 0;
+      while (k < n)
+        invariant (0 <= k)
+        invariant (k <= n)
+        invariant allSafeFugueOpsSpec(missing)
+        invariant missing == filterUnpackedDeltaSpec(unpackOpFrom(p, 0)[..k], remote, 0)
+        decreases (n - k)
+      {
+        var i_t31 := unpackOpAt(p, k);
+        var op := i_t31;
+        unpackOpAt_ensures(p, k);
+        UnpackOpFromIndex(p, 0, k);
+        FilterUnpackedDeltaPrefixStep(unpackOpFrom(p, 0), k, remote);
+        var i_t32 := isOpKnownInSpanDvv(remote, op);
+        if !(i_t32) {
+          AllSafeFugueOpsChar(missing, 0);
+          AllSafeFugueOpsChar(missing + [op], 0);
+          missing := (missing + [op]);
+        }
+        k := (k + 1);
+      }
+      assert unpackOpFrom(p, 0)[..n] == unpackOpFrom(p, 0);
+      if (|missing| > 0) {
+        var i_t33 := packLog(missing, maxRunLen);
+        var sub := i_t33;
+        AllValidPackedOpsChar(sub, 0);
+        ghost var outBefore := out;
+        var s := 0;
+        while (s < |sub|)
+          invariant (0 <= s)
+          invariant (s <= |sub|)
+          invariant isValidPackedLogSpec(out)
+          invariant isValidPackedLogSpec(sub[..s])
+          invariant unpackLogSpec(out, 0) == unpackLogSpec(outBefore, 0) + unpackLogSpec(sub[..s], 0)
+          decreases (|sub| - s)
+        {
+          assert sub[..s + 1] == sub[..s] + [sub[s]];
+          UnpackLogSpecAppend(sub[..s], sub[s]);
+          UnpackLogSpecAppend(out, sub[s]);
+          out := (out + [sub[s]]);
+          s := (s + 1);
+        }
+        assert sub[..|sub|] == sub;
+      }
+    }
+    i := (i + 1);
+  }
+  assert log[..|log|] == log;
+  return out;
 }

@@ -1563,30 +1563,19 @@ lemma RefIntegrateInsertSorted(nodes: seq<FugueNode>, id: FugueId, parent: Fugue
   RefStrictlySortedChar(res, 0);
 }
 
-lemma RefIntegrateInsertValid(nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string)
+lemma {:fuel validSpanNodesAndOrderFrom, 0, 0} {:fuel allSpansReachRootFrom, 0, 0} {:fuel expandSpansFrom, 0, 0} {:fuel RefTraverseSubtree, 0, 0} {:fuel RefTraverseChildren, 0, 0} {:fuel RefFilterVisibleFrom, 0, 0} RefIntegrateInsertParentsAndRoot(
+  nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string, pos: int, res: seq<FugueNode>
+)
   requires RefIsValidTree(nodes)
   requires RefIsValidNodeId(id)
   requires !(rleIsRootId(parent) && side.left?)
-  requires RefFindNodeIndex(nodes, parent) >= 0
-  ensures RefIsValidTree(RefIntegrateInsert(nodes, id, parent, side, value))
+  requires RefFindNodeIndex(nodes, parent) >= 0 && RefFindNodeIndex(nodes, id) < 0
+  requires pos == RefFindInsertPos(nodes, id) && 1 <= pos <= |nodes|
+  requires res == nodes[0..pos] + [FugueNode(id, parent, side, value, false)] + nodes[pos..]
+  requires RefStrictlySortedById(res)
+  ensures RefParentsExist(res) && RefAllReachRootFrom(res, 0)
 {
-  if RefFindNodeIndex(nodes, id) >= 0 {
-    return;
-  }
-  RefNoLeftRootChildrenChar(nodes, 0);
   RefParentsExistChar(nodes, 0);
-  var pos := RefFindInsertPos(nodes, id);
-  var res := RefIntegrateInsert(nodes, id, parent, side, value);
-  RefIntegrateInsertSorted(nodes, id, parent, side, value, pos, res);
-  forall k | 0 <= k < |res|
-    ensures k == 0 || !(rleIsRootId(res[k].parent) && res[k].side.left?)
-  {
-    if k > 0 && k != pos {
-      var ok := if k < pos then k else k - 1;
-      assert res[k] == nodes[ok];
-    }
-  }
-  RefNoLeftRootChildrenChar(res, 0);
   var oldP := RefFindNodeIndex(nodes, parent);
   var newP := if oldP < pos then oldP else oldP + 1;
   forall k | 1 <= k < |res|
@@ -1620,6 +1609,32 @@ lemma RefIntegrateInsertValid(nodes: seq<FugueNode>, id: FugueId, parent: FugueI
     }
   }
   RefAllReachRootChar(res, 0);
+}
+
+lemma {:isolate_assertions} {:fuel validSpanNodesAndOrderFrom, 0, 0} {:fuel allSpansReachRootFrom, 0, 0} {:fuel expandSpansFrom, 0, 0} {:fuel RefTraverseSubtree, 0, 0} {:fuel RefTraverseChildren, 0, 0} {:fuel RefFilterVisibleFrom, 0, 0} RefIntegrateInsertValid(nodes: seq<FugueNode>, id: FugueId, parent: FugueId, side: Side, value: string)
+  requires RefIsValidTree(nodes)
+  requires RefIsValidNodeId(id)
+  requires !(rleIsRootId(parent) && side.left?)
+  requires RefFindNodeIndex(nodes, parent) >= 0
+  ensures RefIsValidTree(RefIntegrateInsert(nodes, id, parent, side, value))
+{
+  if RefFindNodeIndex(nodes, id) >= 0 {
+    return;
+  }
+  RefNoLeftRootChildrenChar(nodes, 0);
+  var pos := RefFindInsertPos(nodes, id);
+  var res := RefIntegrateInsert(nodes, id, parent, side, value);
+  RefIntegrateInsertSorted(nodes, id, parent, side, value, pos, res);
+  forall k | 0 <= k < |res|
+    ensures k == 0 || !(rleIsRootId(res[k].parent) && res[k].side.left?)
+  {
+    if k > 0 && k != pos {
+      var ok := if k < pos then k else k - 1;
+      assert res[k] == nodes[ok];
+    }
+  }
+  RefNoLeftRootChildrenChar(res, 0);
+  RefIntegrateInsertParentsAndRoot(nodes, id, parent, side, value, pos, res);
 }
 
 lemma RefIntegrateDeleteReachesRoot(nodes: seq<FugueNode>, res: seq<FugueNode>, idx: int, steps: int)
@@ -2997,7 +3012,7 @@ method ApplySpanOpCheckedRefinesBatch(spans: seq<SpanNode>, op: PackedOp, maxCoa
   ensures !res.ok ==> res.spans == spans
 {
   ValidSpanTreeExpandsValid(spans);
-  res := applySpanOpChecked(spans, op, maxCoalesceLen);
+  res := applySpanOpCheckedVerified(spans, op, maxCoalesceLen);
 }
 
 /** Theorem R3.7: Atomic `PackedOp[]` batch span application refines `applyOpBatchChecked` exactly. */
@@ -3012,7 +3027,7 @@ method ApplySpanBatchCheckedRefinesCore(spans: seq<SpanNode>, batch: seq<PackedO
   ensures !res.ok ==> res.spans == spans
 {
   ValidSpanTreeExpandsValid(spans);
-  res := applySpanBatchChecked(spans, batch, maxCoalesceLen);
+  res := applySpanBatchCheckedVerified(spans, batch, maxCoalesceLen);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -4767,4 +4782,248 @@ method ResolveSpanAnchorRefinesCore(spans: seq<SpanNode>, anchorId: FugueId, bia
   var order := traverseSpansFast(spans);
   TraverseSpansSpecRefines(spans);
   offset := resolveSpanAnchor(spans, order, anchorId, bias);
+}
+
+// ── R3.1 O(S log S) `buildSpanSideBuckets` & `compactSpans` Helpers ─────────
+
+lemma CollectSpanSideChildrenPrefixLenMono(spans: seq<SpanNode>, p: int, side: Side, a: int, b: int)
+  requires isSpanTreeValidSpec(spans) && 0 <= p < |spans| && 1 <= a <= b <= |spans|
+  ensures |CollectSpanSideChildrenPrefix(spans, p, side, a)| <= |CollectSpanSideChildrenPrefix(spans, p, side, b)|
+  decreases b - a
+{
+  reveal CollectSpanSideChildrenPrefix();
+  if a < b {
+    CollectSpanSideChildrenPrefixLenMono(spans, p, side, a, b - 1);
+  }
+}
+
+ghost function CompactRunLen(spans: seq<SpanNode>, i: int, u: int): int
+  requires validSpanShapeAndOrder(spans) && 0 <= i <= u <= |spans|
+  decreases u - i
+{
+  if u == i then 0
+  else CompactRunLen(spans, i, u - 1) + spans[u - 1].len
+}
+
+ghost function ConcatSpanValues(spans: seq<SpanNode>, i: int, u: int): seq<string>
+  requires validSpanShapeAndOrder(spans) && 0 <= i <= u <= |spans|
+  decreases u - i
+{
+  if u == i then []
+  else ConcatSpanValues(spans, i, u - 1) + spans[u - 1].values
+}
+
+ghost predicate CompactMergeableEdge(spans: seq<SpanNode>, t: int)
+  requires isSpanTreeValidSpec(spans) && 1 <= t && t + 1 < |spans|
+{
+  spans[t + 1].id.replica == spans[t].id.replica &&
+  spans[t + 1].deleted == spans[t].deleted &&
+  spans[t].id.counter <= RLE_MAX_SAFE_INT - spans[t].len &&
+  spans[t].id.counter + spans[t].len == spans[t + 1].id.counter &&
+  spans[t + 1].side.right? &&
+  spans[t + 1].parent == FugueId(spans[t].id.replica, spans[t].id.counter + (spans[t].len - 1)) &&
+  |collectSpanSideChildren(spans, t + 1, Side.left)| == 0 &&
+  |collectSpanSideChildren(spans, t, Side.right)| == 1
+}
+
+ghost predicate {:opaque} OutNoForbiddenAttach(out: seq<SpanNode>, spans: seq<SpanNode>, i: int)
+  requires isSpanTreeValidSpec(spans) && 1 <= i <= |spans|
+{
+  forall m :: 1 <= m < |out| ==>
+    var p := findSpanContainingSpec(spans, out[m].parent, 0);
+    p >= 0 &&
+    (out[m].side.left? ==> |collectSpanSideChildren(spans, p, Side.left)| > 0) &&
+    (out[m].side.right? && i <= p && p + 1 < |spans| &&
+     idInSpanNode(spans[p], spans[p + 1].parent) && spans[p + 1].side.right? ==>
+     |collectSpanSideChildren(spans, p, Side.right)| > 1)
+}
+
+lemma OutNoForbiddenAttachInit(spans: seq<SpanNode>)
+  requires isSpanTreeValidSpec(spans)
+  ensures OutNoForbiddenAttach([spans[0]], spans, 1)
+{
+  reveal OutNoForbiddenAttach();
+}
+
+lemma OutNoForbiddenAttachPush(out: seq<SpanNode>, spans: seq<SpanNode>, i: int, end: int, item: SpanNode)
+  requires isSpanTreeValidSpec(spans) && 1 <= i <= end < |spans|
+  requires OutNoForbiddenAttach(out, spans, i)
+  requires item.parent == spans[i].parent && item.side == spans[i].side
+  ensures OutNoForbiddenAttach(out + [item], spans, end + 1)
+{
+  reveal OutNoForbiddenAttach();
+  assert isCanonicalAttachment(spans, i);
+  var p := findSpanContainingSpec(spans, spans[i].parent, 0);
+  assert p >= 0 && idInSpanNode(spans[p], spans[i].parent);
+  if spans[i].side.left? {
+    var m := CollectSpanSideChildrenComplete(spans, p, Side.left, i, 1);
+    assert |collectSpanSideChildren(spans, p, Side.left)| > 0;
+  } else if end + 1 <= p && p + 1 < |spans| && idInSpanNode(spans[p], spans[p + 1].parent) && spans[p + 1].side.right? {
+    var m1 := CollectSpanSideChildrenComplete(spans, p, Side.right, i, 1);
+    var m2 := CollectSpanSideChildrenComplete(spans, p, Side.right, p + 1, 1);
+    var cs := collectSpanSideChildren(spans, p, Side.right);
+    assert cs[m1] == i && cs[m2] == p + 1 && i != p + 1;
+    assert m1 != m2;
+    assert |cs| > 1;
+  }
+}
+
+lemma CompactRunSpanProps(spans: seq<SpanNode>, i: int, end: int)
+  requires isSpanTreeValidSpec(spans) && 1 <= i <= end < |spans|
+  requires forall t :: i <= t < end ==> CompactMergeableEdge(spans, t)
+  ensures spans[i].id.replica == spans[end].id.replica
+  ensures spans[i].deleted == spans[end].deleted
+  ensures spans[i].id.counter + CompactRunLen(spans, i, end + 1) == spans[end].id.counter + spans[end].len
+  ensures CompactRunLen(spans, i, end + 1) <= RLE_MAX_SAFE_INT
+  ensures |ConcatSpanValues(spans, i, end + 1)| == CompactRunLen(spans, i, end + 1)
+  decreases end - i
+{
+  ValidSpanNodesChar(spans, 0);
+  if i == end {
+    assert CompactRunLen(spans, i, i + 1) == spans[i].len;
+    assert |ConcatSpanValues(spans, i, i + 1)| == |spans[i].values| == spans[i].len;
+  } else {
+    CompactRunSpanProps(spans, i, end - 1);
+    assert CompactMergeableEdge(spans, end - 1);
+  }
+}
+
+lemma {:fuel validSpanNodesAndOrderFrom, 0, 0} {:fuel allSpansReachRootFrom, 0, 0} {:fuel expandSpansFrom, 0, 0} {:fuel RefIsValidTree, 0, 0} {:fuel RefTraverseSubtree, 0, 0} {:fuel RefTraverseChildren, 0, 0} {:fuel RefFilterVisibleFrom, 0, 0} CompactRunMergeStep(
+  spans: seq<SpanNode>, out: seq<SpanNode>, i: int, end: int, k: int
+)
+  requires isSpanTreeValidSpec(spans) && 1 <= i <= k <= end < |spans|
+  requires |out| >= 1 && out[0] == spans[0]
+  requires isSpanTreeValidSpec(out + spans[i..])
+  requires OutNoForbiddenAttach(out, spans, i)
+  requires forall t :: i <= t < end ==> CompactMergeableEdge(spans, t)
+  ensures var acc := SpanNode(
+      spans[i].id,
+      CompactRunLen(spans, i, k + 1),
+      spans[i].parent,
+      spans[i].side,
+      ConcatSpanValues(spans, i, k + 1),
+      spans[i].deleted
+    );
+    var cur := (out + [acc]) + spans[k + 1..];
+    isSpanTreeValidSpec(cur) &&
+    expandSpansFrom(cur, 0) == expandSpansFrom(out + spans[i..], 0)
+  decreases k - i
+{
+  if k == i {
+    assert CompactRunLen(spans, i, i + 1) == spans[i].len;
+    assert ConcatSpanValues(spans, i, i + 1) == spans[i].values;
+    var acc := SpanNode(spans[i].id, CompactRunLen(spans, i, i + 1), spans[i].parent, spans[i].side, ConcatSpanValues(spans, i, i + 1), spans[i].deleted);
+    assert acc == spans[i];
+    assert (out + [acc]) + spans[i + 1..] == out + spans[i..];
+    return;
+  }
+  CompactRunMergeStep(spans, out, i, end, k - 1);
+  CompactRunSpanProps(spans, i, k - 1);
+  CompactRunSpanProps(spans, i, k);
+  assert CompactMergeableEdge(spans, k - 1);
+
+  var accPrev := SpanNode(
+    spans[i].id,
+    CompactRunLen(spans, i, k),
+    spans[i].parent,
+    spans[i].side,
+    ConcatSpanValues(spans, i, k),
+    spans[i].deleted
+  );
+  var prevCur := (out + [accPrev]) + spans[k..];
+  var idx := |out|;
+  assert prevCur[idx] == accPrev;
+  assert prevCur[idx + 1] == spans[k];
+
+  // Show noInteriorAttachFrom(prevCur, idx, 1)
+  assert {:split_here} true;
+  var aEndCounter := accPrev.id.counter + (accPrev.len - 1);
+  assert aEndCounter == spans[k - 1].id.counter + (spans[k - 1].len - 1);
+  reveal OutNoForbiddenAttach();
+  forall m | 1 <= m < |prevCur|
+    ensures !(prevCur[m].side.left? && rleIdEq(prevCur[m].parent, spans[k].id)) &&
+            !(m != idx + 1 && prevCur[m].side.right? && prevCur[m].parent.replica == accPrev.id.replica && prevCur[m].parent.counter == aEndCounter)
+  {
+    if m < idx {
+      assert prevCur[m] == out[m];
+      if out[m].side.left? && rleIdEq(out[m].parent, spans[k].id) {
+        FindSpanContainingChar(spans, out[m].parent, 0);
+        assert idInSpanNode(spans[k], out[m].parent);
+        assert findSpanContainingSpec(spans, out[m].parent, 0) == k;
+        assert false;
+      }
+      if out[m].side.right? && out[m].parent.replica == accPrev.id.replica && out[m].parent.counter == aEndCounter {
+        FindSpanContainingChar(spans, out[m].parent, 0);
+        assert idInSpanNode(spans[k - 1], out[m].parent);
+        assert findSpanContainingSpec(spans, out[m].parent, 0) == k - 1;
+        assert idInSpanNode(spans[k - 1], spans[k].parent);
+        assert false;
+      }
+    } else if m == idx {
+      assert prevCur[m].parent == spans[i].parent && prevCur[m].side == spans[i].side;
+      if spans[i].side.left? && rleIdEq(spans[i].parent, spans[k].id) {
+        var cIdx := CollectSpanSideChildrenComplete(spans, k, Side.left, i, 1);
+        assert false;
+      }
+      if spans[i].side.right? && spans[i].parent.replica == accPrev.id.replica && spans[i].parent.counter == aEndCounter {
+        assert idInSpanNode(spans[k - 1], spans[i].parent);
+        var m1 := CollectSpanSideChildrenComplete(spans, k - 1, Side.right, i, 1);
+        var m2 := CollectSpanSideChildrenComplete(spans, k - 1, Side.right, k, 1);
+        var cs := collectSpanSideChildren(spans, k - 1, Side.right);
+        assert cs[m1] == i && cs[m2] == k && i != k && m1 != m2;
+        assert false;
+      }
+    } else if m > idx + 1 {
+      var orig := k + (m - (idx + 1));
+      assert prevCur[m] == spans[orig] && orig > k;
+      if spans[orig].side.left? && rleIdEq(spans[orig].parent, spans[k].id) {
+        var cIdx := CollectSpanSideChildrenComplete(spans, k, Side.left, orig, 1);
+        assert false;
+      }
+      if spans[orig].side.right? && spans[orig].parent.replica == accPrev.id.replica && spans[orig].parent.counter == aEndCounter {
+        assert idInSpanNode(spans[k - 1], spans[orig].parent);
+        var m1 := CollectSpanSideChildrenComplete(spans, k - 1, Side.right, orig, 1);
+        var m2 := CollectSpanSideChildrenComplete(spans, k - 1, Side.right, k, 1);
+        var cs := collectSpanSideChildren(spans, k - 1, Side.right);
+        assert cs[m1] == orig && cs[m2] == k && orig != k && m1 != m2;
+        assert false;
+      }
+    }
+  }
+  NoInteriorAttachChar(prevCur, idx, 1);
+  assert {:split_here} true;
+  var merged := SpanNode(
+    accPrev.id,
+    accPrev.len + spans[k].len,
+    accPrev.parent,
+    accPrev.side,
+    accPrev.values + spans[k].values,
+    accPrev.deleted
+  );
+  assert canCoalesceSpanAtSpec(prevCur, idx, RLE_MAX_SAFE_INT);
+  var nextCur := (prevCur[0..idx] + [merged]) + prevCur[idx + 2..];
+  CoalesceSpanAtProof(prevCur, idx, RLE_MAX_SAFE_INT, nextCur);
+  assert prevCur[0..idx] == out;
+  assert prevCur[idx + 2..] == spans[k + 1..];
+  assert nextCur == (out + [merged]) + spans[k + 1..];
+}
+
+lemma CompactRunMergeProof(spans: seq<SpanNode>, out: seq<SpanNode>, i: int, end: int, merged: SpanNode)
+  requires isSpanTreeValidSpec(spans) && 1 <= i <= end < |spans|
+  requires |out| >= 1 && out[0] == spans[0]
+  requires isSpanTreeValidSpec(out + spans[i..])
+  requires OutNoForbiddenAttach(out, spans, i)
+  requires forall t :: i <= t < end ==> CompactMergeableEdge(spans, t)
+  requires merged == SpanNode(
+    FugueId(spans[i].id.replica, spans[i].id.counter),
+    CompactRunLen(spans, i, end + 1),
+    FugueId(spans[i].parent.replica, spans[i].parent.counter),
+    spans[i].side,
+    ConcatSpanValues(spans, i, end + 1),
+    spans[i].deleted
+  )
+  ensures isSpanTreeValidSpec((out + [merged]) + spans[end + 1..])
+  ensures expandSpansFrom((out + [merged]) + spans[end + 1..], 0) == expandSpansFrom(out + spans[i..], 0)
+{
+  CompactRunMergeStep(spans, out, i, end, end);
 }

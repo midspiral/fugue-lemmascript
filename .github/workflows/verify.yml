@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   dafny:
-    name: Dafny Proofs (16,129 VCs, Z3 4.16.0)
+    name: Dafny Proofs (16,313 VCs, Z3 4.16.0)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -56,7 +56,7 @@ jobs:
         working-directory: .tooling/LemmaScript
         run: npm ci && npm run build
 
-      - name: Verify all 16,129 Dafny VCs
+      - name: Verify all 16,313 Dafny VCs
         env:
           LEMMASCRIPT_ROOT: ${{ github.workspace }}/.tooling/LemmaScript
           DAFNY_SOLVER_PATH: ${{ github.workspace }}/.tooling/z3/z3-4.16.0-x64-glibc-2.39/bin/z3

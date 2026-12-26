@@ -21,6 +21,7 @@ import {
   type FugueId,
   type FugueNode,
 } from "../src/fugue.js"
+import { FugueDoc } from "../src/doc.js"
 import { packLog, unpackLog, unpackOp, type PackedOp } from "../src/fugue_log.js"
 import {
   applySpanBatchChecked,
@@ -859,4 +860,153 @@ test("R3 fugue_rle: 50,000-character paste compression and 50,000-span deep chai
   assert.equal(deepPlan.side, "left")
   const deepAnchor = createSpanAnchor(deepSpans, deepVis, Math.floor(D / 2), "right")
   assert.equal(resolveSpanAnchor(deepSpans, deepOrder, deepAnchor.id, deepAnchor.bias), Math.floor(D / 2))
+})
+
+test("R3.1 review regressions: defensive cloning, fractional coordinate rejection, mutable input isolation, and O(S log S) compactSpans / buildSpanChildIndex", () => {
+  // 1. P1: getPackedOpLog(2), exportPackedDelta(state, 2), exportDelta(), getOpLog() never leak mutable IDs
+  const doc = new FugueDoc(1)
+  doc.insert(0, "abcde")
+  const emptyDoc = new FugueDoc(2)
+  const emptyState = emptyDoc.getSyncState()
+
+  const packed2 = doc.getPackedOpLog(2)
+  assert.equal(packed2[0].tag, "insertRun")
+  if (packed2[0].tag === "insertRun") {
+    packed2[0].id.counter = 999
+    packed2[0].parent.counter = 999
+    packed2[0].values[0] = "Z"
+  }
+  assert.equal(doc.toString(), "abcde")
+  assert.deepEqual(doc.getPackedOpLog(2)[0], {
+    tag: "insertRun",
+    id: { replica: 1, counter: 1 },
+    parent: { replica: 0, counter: 0 },
+    side: "right",
+    values: ["a", "b"],
+  })
+
+  const deltaPacked2 = doc.exportPackedDelta(emptyState, 2)
+  if (deltaPacked2[0].tag === "insertRun") {
+    deltaPacked2[0].id.counter = 888
+    deltaPacked2[0].parent.counter = 888
+    deltaPacked2[0].values[0] = "Y"
+  }
+  assert.equal(doc.toString(), "abcde")
+
+  const deltaPlain = doc.exportDelta(emptyState)
+  if (deltaPlain[0].tag === "insert") {
+    deltaPlain[0].id.counter = 777
+    deltaPlain[0].parent.counter = 777
+  }
+  const opLog = doc.getOpLog()
+  if (opLog[0].tag === "insert") {
+    opLog[0].id.counter = 666
+  }
+  const peer = new FugueDoc(2)
+  peer.applyDelta(doc.exportDelta(peer.getSyncState()))
+  assert.equal(peer.toString(), "abcde")
+  assert.equal(FugueDoc.treesEqual(doc, peer), true)
+
+  // 2. P2: fractional coordinates rejected at public boundary without corrupting SpanNode[]
+  const base = applySpanInsertChecked(makeInitialSpanTree(), {
+    tag: "insertRun",
+    id: { replica: 1, counter: 1 },
+    parent: { replica: 0, counter: 0 },
+    side: "right",
+    values: ["a", "b", "c"],
+  })
+  assert.equal(base.ok, true)
+  const fracDel: PackedOp = { tag: "deleteRun", replica: 1, start: 1.5, len: 1, step: 1 }
+  const rFracDel = applySpanOpChecked(base.spans, fracDel)
+  assert.equal(rFracDel.ok, false)
+  assert.equal(rFracDel.spans, base.spans)
+  assert.equal(isSpanTreeValid(rFracDel.spans), true)
+
+  const fracIns: PackedOp = {
+    tag: "insertRun",
+    id: { replica: 2, counter: 1.5 },
+    parent: { replica: 0, counter: 0 },
+    side: "right",
+    values: ["x"],
+  }
+  assert.equal(applySpanInsertChecked(base.spans, fracIns).ok, false)
+  assert.equal(applySpanBatchChecked(base.spans, [fracIns]).ok, false)
+  assert.equal(validateInsertRunPrefix(base.spans, fracIns), -1)
+  assert.equal(
+    isSpanTreeValid([
+      base.spans[0],
+      {
+        id: { replica: 1, counter: 1.5 },
+        len: 1,
+        parent: { replica: 0, counter: 0 },
+        side: "right",
+        values: ["a"],
+        deleted: false,
+      },
+    ]),
+    false,
+  )
+
+  // 3. P2: mutating caller-owned values/id/parent after insert cannot corrupt SpanNode[]
+  const callerValues = ["h", "i"]
+  const callerId = { replica: 2, counter: 1 }
+  const callerParent = { replica: 1, counter: 3 }
+  const callerOp: PackedOp = {
+    tag: "insertRun",
+    id: callerId,
+    parent: callerParent,
+    side: "right",
+    values: callerValues,
+  }
+  const rMut = applySpanOpChecked(base.spans, callerOp)
+  assert.equal(rMut.ok, true)
+  callerValues[0] = "X"
+  callerValues.push("!")
+  callerId.counter = 999
+  callerParent.counter = 999
+  assert.equal(isSpanTreeValid(rMut.spans), true)
+  assert.equal(renderSpanText(rMut.spans), "abchi")
+
+  // 4. O(S log S + N) compactSpans on 10,000 mergeable singleton tombstones (was ~2.15s quadratic!)
+  const M = 10_000
+  const tombSpans: SpanNode[] = [makeInitialSpanTree()[0]]
+  for (let i = 1; i <= M; i++) {
+    tombSpans.push({
+      id: { replica: 1, counter: i },
+      len: 1,
+      parent: i === 1 ? { replica: 0, counter: 0 } : { replica: 1, counter: i - 1 },
+      side: "right",
+      values: ["a"],
+      deleted: true,
+    })
+  }
+  assert.equal(isSpanTreeValid(tombSpans), true)
+  const t0 = performance.now()
+  const compacted = compactSpans(tombSpans, M)
+  const compactMs = performance.now() - t0
+  assert.equal(compacted.length, 2)
+  assert.equal(compacted[1].len, M)
+  assert.equal(isSpanTreeValid(compacted), true)
+  assert.ok(compactMs < 500, `compactSpans on 10k singletons took ${compactMs.toFixed(1)}ms`)
+
+  // 5. O(S log S) buildSpanChildIndex on 20,000 wide siblings attached to ROOT (was quadratic!)
+  const W = 20_000
+  const wideSpans: SpanNode[] = [makeInitialSpanTree()[0]]
+  for (let i = 1; i <= W; i++) {
+    wideSpans.push({
+      id: { replica: i, counter: 1 },
+      len: 1,
+      parent: { replica: 0, counter: 0 },
+      side: "right",
+      values: ["x"],
+      deleted: false,
+    })
+  }
+  const t1 = performance.now()
+  const wideIdx = buildSpanChildIndex(wideSpans)
+  const wideMs = performance.now() - t1
+  assert.equal(wideIdx.rights[0].length, W)
+  assert.equal(wideIdx.rights[0][0], 1)
+  assert.equal(wideIdx.rights[0][W - 1], W)
+  assert.ok(wideMs < 500, `buildSpanChildIndex on 20k wide siblings took ${wideMs.toFixed(1)}ms`)
 })

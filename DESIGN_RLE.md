@@ -264,7 +264,7 @@ Each `SpanNode` `s` expands to `s.len` consecutive `FugueNode`s: offset `0` uses
 - **`coalesceSpanAt(spans, idx)` (merging `A = spans[idx]` and `B = spans[idx + 1]`):**
   Allowed iff `idx >= 1`, same replica, `A.id.counter + A.len === B.id.counter`, `A.deleted === B.deleted`, `B.parent === A.endId && B.side === "right"`, no span attaches `"left"` to `B.id`, and no span `k != idx + 1` attaches `"right"` to `A.endId`. Preserves `isSpanTreeValid` and **`expandSpans(coalesceSpanAt(spans, idx)) == expandSpans(spans)`**.
 - **Bounded coalescing policy (preventing quadratic copying):**
-  Live keystroke coalescing only merges while `A.len + B.len <= MAX_COALESCE_SPAN_LEN` (e.g., `256`), guaranteeing $O(1)$ character copy per keystroke. Larger pastes enter as a single allocated span up to `MAX_RUN_LEN`; full linear compaction (`compactSpans`, $O(N)$ total) can run on demand or snapshot rebuild.
+  Live keystroke coalescing only merges while `A.len + B.len <= MAX_COALESCE_SPAN_LEN` (e.g., `256`), guaranteeing $O(1)$ character copy per keystroke. Larger pastes enter as a single allocated span up to `MAX_RUN_LEN`; full $O(S \log S + N)$ compaction (`compactSpans`, using a single attachment-degree prepass plus linear run accumulation) can run on demand or snapshot rebuild.
 
 ### 5.3 Prefix-Overlap Lemma & Atomic Span Application (`applySpanOpChecked`)
 
@@ -317,7 +317,9 @@ We refine [`applyOpBatchChecked`](src/fugue.ts) directly as the atomic specifica
 
 ## 6. Exact Theorem Transfer Matrix
 
-Rather than quoting aggregate verification condition counts, each refinement milestone establishes explicit obligations that lift specific named theorems from [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy):
+Because LemmaScript translates each verified `.ts` module (`src/fugue.ts`, `src/fugue_log.ts`, `src/fugue_rle.ts`) into an independent self-contained Dafny file, `proofs/fugue_log_laws.dfy` and `proofs/fugue_rle_laws.dfy` prove mechanized refinement obligations against handwritten Dafny `Ref*` mirrors of the character-level core in [`src/fugue.ts`](src/fugue.ts) rather than importing [`src/fugue.dfy`](src/fugue.dfy) directly in one Dafny compilation unit. The correspondence between the `Ref*` mirrors and the untouched character core is checked by direct inspection and 500-seed / 45,000+ executable differential tests against `src/fugue.ts`.
+
+Each refinement milestone establishes explicit obligations that lift specific named theorems from [`proofs/fugue_laws.dfy`](proofs/fugue_laws.dfy) under this compositional mirror-plus-differential-testing argument:
 
 | Existing Theorem (`proofs/fugue_laws.dfy`) | Hypotheses Required | New Refinement Obligation | Transferred Guarantee |
 |---|---|---|---|

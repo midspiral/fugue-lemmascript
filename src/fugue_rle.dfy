@@ -257,7 +257,7 @@ function splitSpanAt(spans: seq<SpanNode>, idx: int, offset: int): seq<SpanNode>
   requires (offset < spans[idx].len)
 {
   var s := spans[idx];
-  var left := SpanNode(s.id, offset, s.parent, s.side, s.values[0..offset], s.deleted);
+  var left := SpanNode(FugueId(s.id.replica, s.id.counter), offset, FugueId(s.parent.replica, s.parent.counter), s.side, s.values[0..offset], s.deleted);
   var right := SpanNode(FugueId(s.id.replica, (s.id.counter + offset)), (s.len - offset), FugueId(s.id.replica, ((s.id.counter + offset) - 1)), Side.right, s.values[offset..], s.deleted);
   ((spans[0..idx] + [left, right]) + spans[(idx + 1)..])
 }
@@ -801,7 +801,7 @@ method checkAllSpansReachRoot(spans: seq<SpanNode>) returns (res: bool)
   return true;
 }
 
-method isSpanTreeValid(spans: seq<SpanNode>) returns (res: bool)
+method isSpanTreeValidVerified(spans: seq<SpanNode>) returns (res: bool)
   ensures (res == isSpanTreeValidSpec(spans))
 {
   var i_t6 := checkSpanShapeAndOrder(spans);
@@ -930,26 +930,124 @@ method compactSpans(spans: seq<SpanNode>, maxCoalesceLen: int) returns (res: seq
   if ((maxCoalesceLen < 2) || (|spans| <= 2)) {
     return spans;
   }
-  var cur := spans;
-  var i := 1;
-  while ((i + 1) < |cur|)
-    invariant isSpanTreeValidSpec(cur)
-    invariant (expandSpansFrom(cur, 0) == expandSpansFrom(spans, 0))
-    invariant (1 <= i)
-    invariant (i <= |cur|)
-    decreases (|cur| - i)
+  reveal CollectSpanSideChildrenPrefix();
+  var hasLeftChild: seq<bool> := [];
+  var rightChildCount: seq<int> := [];
+  var z := 0;
+  while (z < |spans|)
+    invariant (0 <= z)
+    invariant (z <= |spans|)
+    invariant (|hasLeftChild| == z)
+    invariant (|rightChildCount| == z)
+    invariant forall p :: 0 <= p < z ==> !hasLeftChild[p] && rightChildCount[p] == 0
+    decreases (|spans| - z)
   {
-    var i_t12 := canCoalesceSpanAt(cur, i, maxCoalesceLen);
-    if i_t12 {
-      cur := coalesceSpanAt(cur, i, maxCoalesceLen);
-    } else {
-      i := (i + 1);
-    }
+    hasLeftChild := (hasLeftChild + [false]);
+    rightChildCount := (rightChildCount + [0]);
+    z := (z + 1);
   }
-  return cur;
+  var k := 1;
+  while (k < |spans|)
+    invariant (1 <= k)
+    invariant (k <= |spans|)
+    invariant (|hasLeftChild| == |spans|)
+    invariant (|rightChildCount| == |spans|)
+    invariant forall p :: 0 <= p < |spans| ==>
+      (hasLeftChild[p] <==> |CollectSpanSideChildrenPrefix(spans, p, Side.left, k)| > 0) &&
+      rightChildCount[p] == |CollectSpanSideChildrenPrefix(spans, p, Side.right, k)|
+    decreases (|spans| - k)
+  {
+    assert isCanonicalAttachment(spans, k);
+    var i_t12 := findSpanContaining(spans, spans[k].parent);
+    var p := i_t12;
+    assert 0 <= p < |spans| && idInSpanNode(spans[p], spans[k].parent);
+    forall q | 0 <= q < |spans| && q != p
+      ensures !idInSpanNode(spans[q], spans[k].parent)
+    {
+      FindSpanContainingChar(spans, spans[k].parent, 0);
+    }
+    if spans[k].side.left? {
+      hasLeftChild := hasLeftChild[p := true];
+    } else {
+      rightChildCount := rightChildCount[p := (rightChildCount[p] + 1)];
+    }
+    k := (k + 1);
+  }
+  forall p | 0 <= p < |spans|
+    ensures hasLeftChild[p] <==> |collectSpanSideChildren(spans, p, Side.left)| > 0
+    ensures rightChildCount[p] == |collectSpanSideChildren(spans, p, Side.right)|
+  {
+    CollectSpanSideChildrenPrefixSplit(spans, p, Side.left, |spans|);
+    CollectSpanSideChildrenPrefixSplit(spans, p, Side.right, |spans|);
+  }
+  assert {:split_here} true;
+  var out := [spans[0]];
+  OutNoForbiddenAttachInit(spans);
+  assert out + spans[1..] == spans;
+  var i := 1;
+  while (i < |spans|)
+    invariant (1 <= i)
+    invariant (i <= |spans|)
+    invariant |out| >= 1 && out[0] == spans[0]
+    invariant isSpanTreeValidSpec(out + spans[i..])
+    invariant expandSpansFrom(out + spans[i..], 0) == expandSpansFrom(spans, 0)
+    invariant OutNoForbiddenAttach(out, spans, i)
+    decreases (|spans| - i)
+  {
+    var first := spans[i];
+    var end := i;
+    var runLen := first.len;
+    while ((((((((((((end + 1) < |spans|) && (spans[(end + 1)].id.replica == first.id.replica)) && (spans[(end + 1)].deleted == first.deleted)) && (runLen <= (maxCoalesceLen - spans[(end + 1)].len))) && (spans[end].id.counter <= (RLE_MAX_SAFE_INT - spans[end].len))) && ((spans[end].id.counter + spans[end].len) == spans[(end + 1)].id.counter)) && spans[(end + 1)].side.right?) && (spans[(end + 1)].parent.replica == spans[end].id.replica)) && (spans[(end + 1)].parent.counter == (spans[end].id.counter + (spans[end].len - 1)))) && !(hasLeftChild[(end + 1)])) && (rightChildCount[end] == 1))
+      invariant (i <= end)
+      invariant (end < |spans|)
+      invariant (runLen >= 1)
+      invariant spans[end].id.replica == first.id.replica && spans[end].deleted == first.deleted
+      invariant runLen == CompactRunLen(spans, i, end + 1)
+      invariant forall t :: i <= t < end ==> CompactMergeableEdge(spans, t)
+      decreases ((|spans| - 1) - end)
+    {
+      end := (end + 1);
+      runLen := (runLen + spans[end].len);
+    }
+    if (end == i) {
+      OutNoForbiddenAttachPush(out, spans, i, end, first);
+      assert (out + [first]) + spans[i + 1..] == out + spans[i..];
+      out := (out + [first]);
+    } else {
+      var vals: seq<string> := [];
+      var u := i;
+      while (u <= end)
+        invariant (i <= u)
+        invariant (u <= (end + 1))
+        invariant vals == ConcatSpanValues(spans, i, u)
+        decreases ((end + 1) - u)
+      {
+        var sv := spans[u].values;
+        var v := 0;
+        while (v < |sv|)
+          invariant (0 <= v)
+          invariant (v <= |sv|)
+          invariant vals == ConcatSpanValues(spans, i, u) + sv[..v]
+          decreases (|sv| - v)
+        {
+          vals := (vals + [sv[v]]);
+          v := (v + 1);
+        }
+        assert sv[..|sv|] == sv;
+        u := (u + 1);
+      }
+      var merged := SpanNode(FugueId(first.id.replica, first.id.counter), runLen, FugueId(first.parent.replica, first.parent.counter), first.side, vals, first.deleted);
+      CompactRunMergeProof(spans, out, i, end, merged);
+      OutNoForbiddenAttachPush(out, spans, i, end, merged);
+      out := (out + [merged]);
+    }
+    i := (end + 1);
+  }
+  assert out + spans[|spans|..] == out;
+  return out;
 }
 
-method validateInsertRunPrefix(spans: seq<SpanNode>, op: PackedOp) returns (res: int)
+method validateInsertRunPrefixVerified(spans: seq<SpanNode>, op: PackedOp) returns (res: int)
   requires isSpanTreeValidSpec(spans)
   ensures RefIsValidTree(expandSpansFrom(spans, 0))
   ensures res >= -1
@@ -1145,7 +1243,7 @@ method insertFreshSpanSuffix(spans: seq<SpanNode>, sufId: FugueId, sufParent: Fu
     ExpandSpansFindNode(spans, tid);
     ExpandSpansFindNode(work, tid);
   }
-  var newSpan := SpanNode(sufId, |sufValues|, sufParent, sufSide, sufValues, false);
+  var newSpan := SpanNode(FugueId(sufId.replica, sufId.counter), |sufValues|, FugueId(sufParent.replica, sufParent.counter), sufSide, sufValues[0..], false);
   var i_t20 := findSpanInsertPos(work, sufId);
   var insPos := i_t20;
   var spliced := ((work[0..insPos] + [newSpan]) + work[insPos..]);
@@ -1160,7 +1258,7 @@ method insertFreshSpanSuffix(spans: seq<SpanNode>, sufId: FugueId, sufParent: Fu
   return work;
 }
 
-method applySpanInsertChecked(spans: seq<SpanNode>, op: PackedOp, maxCoalesceLen: int) returns (res: SpanBatchApplyResult)
+method applySpanInsertCheckedVerified(spans: seq<SpanNode>, op: PackedOp, maxCoalesceLen: int) returns (res: SpanBatchApplyResult)
   requires isSpanTreeValidSpec(spans)
   ensures isSpanTreeValidSpec(res.spans)
   ensures (!(res.ok) ==> (res.spans == spans))
@@ -1173,7 +1271,7 @@ method applySpanInsertChecked(spans: seq<SpanNode>, op: PackedOp, maxCoalesceLen
   var nodes := expandSpansFrom(spans, 0);
   match op {
     case insertRun(_, _, _, _) =>
-      var i_t22 := validateInsertRunPrefix(spans, op);
+      var i_t22 := validateInsertRunPrefixVerified(spans, op);
       var p := i_t22;
       if (p < 0) {
         return SpanBatchApplyResult(false, spans);
@@ -1184,9 +1282,9 @@ method applySpanInsertChecked(spans: seq<SpanNode>, op: PackedOp, maxCoalesceLen
         return SpanBatchApplyResult(true, spans);
       }
       var sufId := FugueId(op.id.replica, (op.id.counter + p));
-      var sufParent := (if (p == 0) then op.parent else FugueId(op.id.replica, ((op.id.counter + p) - 1)));
+      var sufParent := (if (p == 0) then FugueId(op.parent.replica, op.parent.counter) else FugueId(op.id.replica, ((op.id.counter + p) - 1)));
       var sufSide := (if (p == 0) then op.side else Side.right);
-      var sufValues := (if (p == 0) then op.values else op.values[p..]);
+      var sufValues := op.values[p..];
       if p > 0 {
         assert rleUnpackOpAt(op, p - 1).id == sufParent;
       }
@@ -1302,7 +1400,7 @@ method markSpanRangeDeleted(spans: seq<SpanNode>, sFirst: int, sLast: int) retur
   return out;
 }
 
-method applySpanDeleteChecked(spans: seq<SpanNode>, op: PackedOp) returns (res: SpanBatchApplyResult)
+method applySpanDeleteCheckedVerified(spans: seq<SpanNode>, op: PackedOp) returns (res: SpanBatchApplyResult)
   requires isSpanTreeValidSpec(spans)
   ensures isSpanTreeValidSpec(res.spans)
   ensures (!(res.ok) ==> (res.spans == spans))
@@ -1367,7 +1465,7 @@ method applySpanDeleteChecked(spans: seq<SpanNode>, op: PackedOp) returns (res: 
   return SpanBatchApplyResult(true, next);
 }
 
-method applySpanOpChecked(spans: seq<SpanNode>, op: PackedOp, maxCoalesceLen: int) returns (res: SpanBatchApplyResult)
+method applySpanOpCheckedVerified(spans: seq<SpanNode>, op: PackedOp, maxCoalesceLen: int) returns (res: SpanBatchApplyResult)
   requires isSpanTreeValidSpec(spans)
   ensures isSpanTreeValidSpec(res.spans)
   ensures (!(res.ok) ==> (res.spans == spans))
@@ -1379,15 +1477,15 @@ method applySpanOpChecked(spans: seq<SpanNode>, op: PackedOp, maxCoalesceLen: in
   ValidSpanTreeExpandsValid(spans);
   match op {
     case insertRun(_, _, _, _) =>
-      var i_t28 := applySpanInsertChecked(spans, op, maxCoalesceLen);
+      var i_t28 := applySpanInsertCheckedVerified(spans, op, maxCoalesceLen);
       return i_t28;
     case deleteRun(_, _, _, _) =>
-      var i_t29 := applySpanDeleteChecked(spans, op);
+      var i_t29 := applySpanDeleteCheckedVerified(spans, op);
       return i_t29;
   }
 }
 
-method applySpanBatchChecked(spans: seq<SpanNode>, batch: seq<PackedOp>, maxCoalesceLen: int) returns (res: SpanBatchApplyResult)
+method applySpanBatchCheckedVerified(spans: seq<SpanNode>, batch: seq<PackedOp>, maxCoalesceLen: int) returns (res: SpanBatchApplyResult)
   requires isSpanTreeValidSpec(spans)
   ensures isSpanTreeValidSpec(res.spans)
   ensures (!(res.ok) ==> (res.spans == spans))
@@ -1409,7 +1507,7 @@ method applySpanBatchChecked(spans: seq<SpanNode>, batch: seq<PackedOp>, maxCoal
       expandSpansFrom(cur, 0) == RefApplyBatchFrom(nodes0, RleUnpackLogPrefix(batch, i), 0)
     decreases (|batch| - i)
   {
-    var i_t30 := applySpanOpChecked(cur, batch[i], maxCoalesceLen);
+    var i_t30 := applySpanOpCheckedVerified(cur, batch[i], maxCoalesceLen);
     var step := i_t30;
     if !(step.ok) {
       if rleAllValidPackedOpsFrom(batch, 0) {
@@ -1434,6 +1532,185 @@ method applySpanBatchChecked(spans: seq<SpanNode>, batch: seq<PackedOp>, maxCoal
   return SpanBatchApplyResult(true, cur);
 }
 
+method computeSpanParents(spans: seq<SpanNode>) returns (res: seq<int>)
+  requires isSpanTreeValidSpec(spans)
+  ensures (|res| == |spans|)
+  ensures (res[0] == 0)
+  ensures forall i: int :: ((1 <= i) ==> (i < |spans|) ==> (((0 <= res[i]) && (res[i] < |spans|)) && (res[i] == findSpanContainingSpec(spans, spans[i].parent, 0))))
+{
+  var parentOf := [0];
+  var i := 1;
+  while (i < |spans|)
+    invariant (1 <= i)
+    invariant (i <= |spans|)
+    invariant (|parentOf| == i)
+    invariant (parentOf[0] == 0)
+    invariant forall k: int :: ((1 <= k) ==> (k < i) ==> (((0 <= parentOf[k]) && (parentOf[k] < |spans|)) && (parentOf[k] == findSpanContainingSpec(spans, spans[k].parent, 0))))
+    decreases (|spans| - i)
+  {
+    assert isCanonicalAttachment(spans, i);
+    var i_t31 := findSpanContaining(spans, spans[i].parent);
+    parentOf := (parentOf + [i_t31]);
+    i := (i + 1);
+  }
+  return parentOf;
+}
+
+method buildSpanSideBuckets(spans: seq<SpanNode>, parentOf: seq<int>, side: Side) returns (res: seq<seq<int>>)
+  requires isSpanTreeValidSpec(spans)
+  requires (|parentOf| == |spans|)
+  requires forall i: int :: ((1 <= i) ==> (i < |spans|) ==> (((0 <= parentOf[i]) && (parentOf[i] < |spans|)) && (parentOf[i] == findSpanContainingSpec(spans, spans[i].parent, 0))))
+  ensures (|res| == |spans|)
+  ensures forall p: int :: ((0 <= p) ==> (p < |spans|) ==> (res[p] == collectSpanSideChildren(spans, p, side)))
+{
+  reveal CollectSpanSideChildrenPrefix();
+  var n := |spans|;
+  var counts: seq<int> := [];
+  var z := 0;
+  while (z < n)
+    invariant (0 <= z)
+    invariant (z <= n)
+    invariant (|counts| == z)
+    invariant forall p: int :: ((0 <= p) ==> (p < z) ==> (counts[p] == 0))
+    decreases (n - z)
+  {
+    counts := (counts + [0]);
+    z := (z + 1);
+  }
+  var i := 1;
+  while (i < n)
+    invariant (1 <= i)
+    invariant (i <= n)
+    invariant (|counts| == n)
+    invariant forall q :: 0 <= q < n ==> counts[q] == |CollectSpanSideChildrenPrefix(spans, q, side, i)|
+    decreases (n - i)
+  {
+    if (spans[i].side == side) {
+      var p_2 := parentOf[i];
+      assert isCanonicalAttachment(spans, i);
+      assert idInSpanNode(spans[p_2], spans[i].parent);
+      forall q | 0 <= q < n && q != p_2
+        ensures !idInSpanNode(spans[q], spans[i].parent)
+      {
+        FindSpanContainingChar(spans, spans[i].parent, 0);
+      }
+      counts := counts[p_2 := (counts[p_2] + 1)];
+    }
+    i := (i + 1);
+  }
+  forall q | 0 <= q < n
+    ensures counts[q] == |collectSpanSideChildren(spans, q, side)|
+  {
+    CollectSpanSideChildrenPrefixSplit(spans, q, side, n);
+  }
+  assert {:split_here} true;
+  var starts := [0];
+  var cursor: seq<int> := [];
+  var total := 0;
+  var p := 0;
+  while (p < n)
+    invariant (0 <= p)
+    invariant (p <= n)
+    invariant (|starts| == (p + 1))
+    invariant (|cursor| == p)
+    invariant (total >= 0)
+    invariant (starts[p] == total)
+    invariant forall q :: 0 <= q < p ==> starts[q + 1] == starts[q] + counts[q] && cursor[q] == starts[q]
+    invariant forall a, b :: 0 <= a <= b <= p ==> 0 <= starts[a] <= starts[b] <= total
+    decreases (n - p)
+  {
+    cursor := (cursor + [total]);
+    total := (total + counts[p]);
+    starts := (starts + [total]);
+    p := (p + 1);
+  }
+  assert {:split_here} true;
+  var flat: seq<int> := [];
+  var f := 0;
+  while (f < total)
+    invariant (0 <= f)
+    invariant (f <= total)
+    invariant (|flat| == f)
+    decreases (total - f)
+  {
+    flat := (flat + [0]);
+    f := (f + 1);
+  }
+  var j := 1;
+  while (j < n)
+    invariant (1 <= j)
+    invariant (j <= n)
+    invariant (|flat| == total)
+    invariant (|cursor| == n)
+    invariant (|starts| == (n + 1))
+    invariant forall q :: 0 <= q < n ==>
+      cursor[q] == starts[q] + |CollectSpanSideChildrenPrefix(spans, q, side, j)| &&
+      starts[q] <= cursor[q] <= starts[q + 1] &&
+      flat[starts[q]..cursor[q]] == CollectSpanSideChildrenPrefix(spans, q, side, j)
+    decreases (n - j)
+  {
+    if (spans[j].side == side) {
+      var par := parentOf[j];
+      assert isCanonicalAttachment(spans, j);
+      assert idInSpanNode(spans[par], spans[j].parent);
+      forall q | 0 <= q < n && q != par
+        ensures !idInSpanNode(spans[q], spans[j].parent)
+      {
+        FindSpanContainingChar(spans, spans[j].parent, 0);
+      }
+      CollectSpanSideChildrenPrefixLenMono(spans, par, side, j + 1, n);
+      assert starts[par + 1] == starts[par] + counts[par];
+      assert 0 <= starts[par] && starts[par + 1] <= starts[n] == total;
+      var pos := cursor[par];
+      assert starts[par] <= pos < starts[par + 1] <= total;
+      ghost var prevFlat := flat;
+      flat := flat[pos := j];
+      cursor := cursor[par := (pos + 1)];
+      assert flat[starts[par]..pos + 1] == prevFlat[starts[par]..pos] + [j];
+      forall q | 0 <= q < n
+        ensures cursor[q] == starts[q] + |CollectSpanSideChildrenPrefix(spans, q, side, j + 1)|
+        ensures starts[q] <= cursor[q] <= starts[q + 1]
+        ensures flat[starts[q]..cursor[q]] == CollectSpanSideChildrenPrefix(spans, q, side, j + 1)
+      {
+        assert 0 <= starts[q] && starts[q + 1] <= starts[n] == total;
+        if q == par {
+          assert CollectSpanSideChildrenPrefix(spans, par, side, j + 1) == CollectSpanSideChildrenPrefix(spans, par, side, j) + [j];
+        } else {
+          assert CollectSpanSideChildrenPrefix(spans, q, side, j + 1) == CollectSpanSideChildrenPrefix(spans, q, side, j);
+          if q < par {
+            assert cursor[q] <= starts[q + 1] <= starts[par] <= pos;
+          } else {
+            assert pos < starts[par + 1] <= starts[q];
+          }
+          assert flat[starts[q]..cursor[q]] == prevFlat[starts[q]..cursor[q]];
+        }
+      }
+    }
+    if !(spans[j].side == side) {
+      forall q | 0 <= q < n
+        ensures CollectSpanSideChildrenPrefix(spans, q, side, j + 1) == CollectSpanSideChildrenPrefix(spans, q, side, j)
+      {}
+    }
+    j := (j + 1);
+  }
+  assert {:split_here} true;
+  var buckets: seq<seq<int>> := [];
+  var q := 0;
+  while (q < n)
+    invariant (0 <= q)
+    invariant (q <= n)
+    invariant (|buckets| == q)
+    invariant forall m :: 0 <= m < q ==> buckets[m] == collectSpanSideChildren(spans, m, side)
+    decreases (n - q)
+  {
+    CollectSpanSideChildrenPrefixSplit(spans, q, side, n);
+    assert cursor[q] == starts[q + 1];
+    buckets := (buckets + [flat[starts[q]..starts[(q + 1)]]]);
+    q := (q + 1);
+  }
+  return buckets;
+}
+
 method buildSpanChildIndex(spans: seq<SpanNode>) returns (res: SpanChildIndex)
   requires isSpanTreeValidSpec(spans)
   ensures (|res.lefts| == |spans|)
@@ -1441,56 +1718,12 @@ method buildSpanChildIndex(spans: seq<SpanNode>) returns (res: SpanChildIndex)
   ensures forall p: int :: ((0 <= p) ==> (p < |spans|) ==> (res.lefts[p] == collectSpanSideChildren(spans, p, Side.left)))
   ensures forall p: int :: ((0 <= p) ==> (p < |spans|) ==> (res.rights[p] == collectSpanSideChildren(spans, p, Side.right)))
 {
-  reveal CollectSpanSideChildrenPrefix();
-  var lefts: seq<seq<int>> := [];
-  var rights: seq<seq<int>> := [];
-  var z := 0;
-  while (z < |spans|)
-    invariant (0 <= z)
-    invariant (z <= |spans|)
-    invariant (|lefts| == z)
-    invariant (|rights| == z)
-    invariant forall p: int :: ((0 <= p) ==> (p < z) ==> ((|lefts[p]| == 0) && (|rights[p]| == 0)))
-    decreases (|spans| - z)
-  {
-    lefts := (lefts + [[]]);
-    rights := (rights + [[]]);
-    z := (z + 1);
-  }
-  var i := 1;
-  while (i < |spans|)
-    invariant (1 <= i)
-    invariant (i <= |spans|)
-    invariant (|lefts| == |spans|)
-    invariant (|rights| == |spans|)
-    invariant forall p: int :: 0 <= p < |spans| ==>
-      lefts[p] == CollectSpanSideChildrenPrefix(spans, p, Side.left, i) &&
-      rights[p] == CollectSpanSideChildrenPrefix(spans, p, Side.right, i)
-    decreases (|spans| - i)
-  {
-    assert isCanonicalAttachment(spans, i);
-    var i_t31 := findSpanContaining(spans, spans[i].parent);
-    var p := i_t31;
-    assert 0 <= p < |spans| && idInSpanNode(spans[p], spans[i].parent);
-    forall q: int | 0 <= q < |spans| && q != p
-      ensures !idInSpanNode(spans[q], spans[i].parent)
-    {
-      FindSpanContainingChar(spans, spans[i].parent, 0);
-    }
-    if spans[i].side.left? {
-      lefts := lefts[p := (lefts[p] + [i])];
-    } else {
-      rights := rights[p := (rights[p] + [i])];
-    }
-    i := (i + 1);
-  }
-  forall p: int | 0 <= p < |spans|
-    ensures lefts[p] == collectSpanSideChildren(spans, p, Side.left)
-    ensures rights[p] == collectSpanSideChildren(spans, p, Side.right)
-  {
-    CollectSpanSideChildrenPrefixSplit(spans, p, Side.left, |spans|);
-    CollectSpanSideChildrenPrefixSplit(spans, p, Side.right, |spans|);
-  }
+  var i_t32 := computeSpanParents(spans);
+  var parentOf := i_t32;
+  var i_t33 := buildSpanSideBuckets(spans, parentOf, Side.left);
+  var lefts := i_t33;
+  var i_t34 := buildSpanSideBuckets(spans, parentOf, Side.right);
+  var rights := i_t34;
   return SpanChildIndex(lefts, rights);
 }
 
@@ -1576,10 +1809,10 @@ method traverseSpansFast(spans: seq<SpanNode>) returns (res: seq<int>)
   requires isSpanTreeValidSpec(spans)
   ensures (res == traverseSpansSpec(spans))
 {
-  var i_t32 := buildSpanChildIndex(spans);
-  var index := i_t32;
-  var i_t33 := traverseSpansWithIndex(spans, index);
-  return i_t33;
+  var i_t35 := buildSpanChildIndex(spans);
+  var index := i_t35;
+  var i_t36 := traverseSpansWithIndex(spans, index);
+  return i_t36;
 }
 
 method visibleSpanOrder(spans: seq<SpanNode>, spanOrder: seq<int>) returns (res: seq<int>)
@@ -1661,13 +1894,13 @@ method renderSpanTextWithIndex(spans: seq<SpanNode>, index: SpanChildIndex) retu
   ensures RefIsValidTree(expandSpansFrom(spans, 0))
   ensures res == RefRenderText(expandSpansFrom(spans, 0))
 {
-  var i_t34 := traverseSpansWithIndex(spans, index);
-  var order := i_t34;
-  var i_t35 := visibleSpanOrder(spans, order);
-  var vis := i_t35;
-  var i_t36 := renderFromVisibleSpans(spans, vis);
+  var i_t37 := traverseSpansWithIndex(spans, index);
+  var order := i_t37;
+  var i_t38 := visibleSpanOrder(spans, order);
+  var vis := i_t38;
+  var i_t39 := renderFromVisibleSpans(spans, vis);
   RenderSpanTextSpecRefines(spans);
-  return i_t36;
+  return i_t39;
 }
 
 method renderSpanText(spans: seq<SpanNode>) returns (res: string)
@@ -1675,10 +1908,10 @@ method renderSpanText(spans: seq<SpanNode>) returns (res: string)
   ensures RefIsValidTree(expandSpansFrom(spans, 0))
   ensures res == RefRenderText(expandSpansFrom(spans, 0))
 {
-  var i_t37 := buildSpanChildIndex(spans);
-  var index := i_t37;
-  var i_t38 := renderSpanTextWithIndex(spans, index);
-  return i_t38;
+  var i_t40 := buildSpanChildIndex(spans);
+  var index := i_t40;
+  var i_t41 := renderSpanTextWithIndex(spans, index);
+  return i_t41;
 }
 
 method leftmostSpanDescendant(spans: seq<SpanNode>, index: SpanChildIndex, idx: int) returns (res: int)
@@ -1735,8 +1968,8 @@ method planInsertSpan(spans: seq<SpanNode>, index: SpanChildIndex, visSpans: seq
       assert idInSpanNode(spans[0], spans[0].id);
       return InsertPlan(spans[0].id, Side.right);
     }
-    var i_t39 := leftmostSpanDescendant(spans, index, rights0[0]);
-    var ro0 := i_t39;
+    var i_t42 := leftmostSpanDescendant(spans, index, rights0[0]);
+    var ro0 := i_t42;
     PlanInsertRootHasRightRefines(spans, ro0);
     FindSpanContainingChar(spans, spans[ro0].id, 0);
     assert idInSpanNode(spans[ro0], spans[ro0].id);
@@ -1778,8 +2011,8 @@ method planInsertSpan(spans: seq<SpanNode>, index: SpanChildIndex, visSpans: seq
     PlanInsertSpanEndNoRightRefines(spans, visSpans, visIdx, leftSpanIdx);
     return InsertPlan(FugueId(leftSpan.id.replica, (leftSpan.id.counter + (leftSpan.len - 1))), Side.right);
   }
-  var i_t40 := leftmostSpanDescendant(spans, index, rights[0]);
-  var rightOriginSpan := i_t40;
+  var i_t43 := leftmostSpanDescendant(spans, index, rights[0]);
+  var rightOriginSpan := i_t43;
   FindSpanContainingChar(spans, spans[rightOriginSpan].id, 0);
   assert idInSpanNode(spans[rightOriginSpan], spans[rightOriginSpan].id);
   PlanInsertSpanEndHasRightRefines(spans, visSpans, visIdx, leftSpanIdx, rightOriginSpan);
@@ -1833,8 +2066,8 @@ method createSpanAnchor(spans: seq<SpanNode>, visSpans: seq<int>, visIdx: int, b
   ValidSpanTreeExpandsValid(spans);
   ExpandSpanOrderLen(spans, visSpans);
   ExpandSpanOrderAllVisible(spans, visSpans);
-  var i_t41 := spanVisibleCount(spans, visSpans);
-  var totalVis := i_t41;
+  var i_t44 := spanVisibleCount(spans, visSpans);
+  var totalVis := i_t44;
   var clamped := (if (visIdx < 0) then 0 else (if (visIdx > totalVis) then totalVis else visIdx));
   if (totalVis == 0) {
     FindSpanContainingChar(spans, FugueId(0, 0), 0);
@@ -1847,12 +2080,12 @@ method createSpanAnchor(spans: seq<SpanNode>, visSpans: seq<int>, visIdx: int, b
       assert idInSpanNode(spans[0], FugueId(0, 0));
       return CursorAnchor(FugueId(0, 0), AnchorBias.right);
     }
-    var i_t42 := idAtVisibleSpanPos(spans, visSpans, (clamped - 1));
-    return CursorAnchor(i_t42, AnchorBias.right);
+    var i_t45 := idAtVisibleSpanPos(spans, visSpans, (clamped - 1));
+    return CursorAnchor(i_t45, AnchorBias.right);
   }
   if (clamped < totalVis) {
-    var i_t43 := idAtVisibleSpanPos(spans, visSpans, clamped);
-    return CursorAnchor(i_t43, AnchorBias.left);
+    var i_t46 := idAtVisibleSpanPos(spans, visSpans, clamped);
+    return CursorAnchor(i_t46, AnchorBias.left);
   }
   assert |visSpans| > 0;
   var lastSpan := spans[visSpans[(|visSpans| - 1)]];
@@ -1893,8 +2126,8 @@ method resolveSpanAnchor(spans: seq<SpanNode>, spanOrder: seq<int>, anchorId: Fu
     ExpandSpanOrderInBounds(spans, spanOrder[i + 1..]);
     var rest := ExpandSpanOrder(spans, spanOrder[i + 1..]);
     assert ExpandSpanOrder(spans, spanOrder[i..]) == ExpandSpanIndices(SpanPrefixLen(spans, sIdx), s.len) + rest;
-    var i_t44 := idInSpanNode(s, anchorId);
-    if i_t44 {
+    var i_t47 := idInSpanNode(s, anchorId);
+    if i_t47 {
       RefCountVisibleBeforeHitSpan(spans, nodes, sIdx, rest, anchorId, bias);
       if s.deleted {
         return count;

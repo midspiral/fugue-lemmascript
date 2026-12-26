@@ -433,12 +433,95 @@ export function checkAllSpansReachRoot(spans: SpanNode[]): boolean {
 }
 
 /** Iterative, stack-safe validator proved equal to `isSpanTreeValidSpec(spans)`. */
-export function isSpanTreeValid(spans: SpanNode[]): boolean {
+export function isSpanTreeValidVerified(spans: SpanNode[]): boolean {
   //@ verify
   //@ ensures \result === isSpanTreeValidSpec(spans)
   if (!checkSpanShapeAndOrder(spans)) return false
   if (!checkCanonicalAttachments(spans)) return false
   return checkAllSpansReachRoot(spans)
+}
+
+function isStrictRleId(id: unknown): id is FugueId {
+  if (typeof id !== "object" || id === null) return false
+  const f = id as { replica?: unknown; counter?: unknown }
+  return (
+    typeof f.replica === "number" &&
+    Number.isSafeInteger(f.replica) &&
+    typeof f.counter === "number" &&
+    Number.isSafeInteger(f.counter)
+  )
+}
+
+function isStrictSpanNode(s: unknown): s is SpanNode {
+  if (typeof s !== "object" || s === null) return false
+  const n = s as {
+    id?: unknown
+    len?: unknown
+    parent?: unknown
+    side?: unknown
+    values?: unknown
+    deleted?: unknown
+  }
+  if (
+    !isStrictRleId(n.id) ||
+    !isStrictRleId(n.parent) ||
+    typeof n.len !== "number" ||
+    !Number.isSafeInteger(n.len) ||
+    (n.side !== "left" && n.side !== "right") ||
+    typeof n.deleted !== "boolean" ||
+    !Array.isArray(n.values) ||
+    n.values.length !== n.len
+  ) {
+    return false
+  }
+  for (let i = 0; i < n.values.length; i++) {
+    if (typeof n.values[i] !== "string") return false
+  }
+  return true
+}
+
+function isStrictRlePackedOp(op: unknown): op is PackedOp {
+  if (typeof op !== "object" || op === null) return false
+  const p = op as Record<string, unknown>
+  if (p.tag === "insertRun") {
+    if (
+      !isStrictRleId(p.id) ||
+      !isStrictRleId(p.parent) ||
+      (p.side !== "left" && p.side !== "right") ||
+      !Array.isArray(p.values) ||
+      p.values.length < 1
+    ) {
+      return false
+    }
+    for (let i = 0; i < p.values.length; i++) {
+      if (typeof p.values[i] !== "string") return false
+    }
+    return true
+  }
+  if (p.tag === "deleteRun") {
+    return (
+      typeof p.replica === "number" &&
+      Number.isSafeInteger(p.replica) &&
+      typeof p.start === "number" &&
+      Number.isSafeInteger(p.start) &&
+      typeof p.len === "number" &&
+      Number.isSafeInteger(p.len) &&
+      (p.step === 1 || p.step === -1)
+    )
+  }
+  return false
+}
+
+/**
+ * Runtime-hardened `isSpanTreeValid`: rejects fractional/non-integer JS coordinates and
+ * malformed objects before delegating to Dafny-verified `isSpanTreeValidVerified`.
+ */
+export function isSpanTreeValid(spans: SpanNode[]): boolean {
+  if (!Array.isArray(spans)) return false
+  for (let i = 0; i < spans.length; i++) {
+    if (!isStrictSpanNode(spans[i])) return false
+  }
+  return isSpanTreeValidVerified(spans)
 }
 
 /** Construct the canonical initial single-root span tree. */
@@ -547,9 +630,9 @@ export function splitSpanAt(spans: SpanNode[], idx: number, offset: number): Spa
   //@ ensures expandSpansFrom(\result, 0) === expandSpansFrom(spans, 0)
   const s = spans[idx]
   const left: SpanNode = {
-    id: s.id,
+    id: { replica: s.id.replica, counter: s.id.counter },
     len: offset,
-    parent: s.parent,
+    parent: { replica: s.parent.replica, counter: s.parent.counter },
     side: s.side,
     values: s.values.slice(0, offset),
     deleted: s.deleted,
@@ -694,7 +777,10 @@ export function coalesceSpanAt(
 }
 
 /**
- * Linear compaction pass merging adjacent eligible spans up to `maxCoalesceLen`.
+ * O(S log S + N) compaction pass merging adjacent eligible spans up to `maxCoalesceLen`:
+ *   1. Single O(S log S) attachment-degree prepass (`hasLeftChild`, `rightChildCount`).
+ *   2. Single linear left-to-right pass accumulating each maximal mergeable run and copying
+ *      each character value at most once (eliminating O(S^2) inner scans and array copies).
  * Preserves `isSpanTreeValidSpec` and literal `expandSpans` equality!
  */
 export function compactSpans(
@@ -708,20 +794,92 @@ export function compactSpans(
   if (maxCoalesceLen < 2 || spans.length <= 2) {
     return spans
   }
-  let cur = spans
-  let i = 1
-  while (i + 1 < cur.length) {
-    //@ invariant isSpanTreeValidSpec(cur)
-    //@ invariant expandSpansFrom(cur, 0) === expandSpansFrom(spans, 0)
-    //@ invariant 1 <= i && i <= cur.length
-    //@ decreases cur.length - i
-    if (canCoalesceSpanAt(cur, i, maxCoalesceLen)) {
-      cur = coalesceSpanAt(cur, i, maxCoalesceLen)
-    } else {
-      i = i + 1
-    }
+
+  // Pass 1: O(S log S) attachment degrees
+  const hasLeftChild: boolean[] = []
+  const rightChildCount: number[] = []
+  let z = 0
+  while (z < spans.length) {
+    //@ invariant 0 <= z && z <= spans.length
+    //@ invariant hasLeftChild.length === z && rightChildCount.length === z
+    //@ decreases spans.length - z
+    hasLeftChild.push(false)
+    rightChildCount.push(0)
+    z = z + 1
   }
-  return cur
+  let k = 1
+  while (k < spans.length) {
+    //@ invariant 1 <= k && k <= spans.length
+    //@ invariant hasLeftChild.length === spans.length && rightChildCount.length === spans.length
+    //@ decreases spans.length - k
+    const p = findSpanContaining(spans, spans[k].parent)
+    if (spans[k].side === "left") {
+      hasLeftChild[p] = true
+    } else {
+      rightChildCount[p] = rightChildCount[p] + 1
+    }
+    k = k + 1
+  }
+
+  // Pass 2: Single linear run-accumulation pass (O(S + N))
+  const out: SpanNode[] = [spans[0]]
+  let i = 1
+  while (i < spans.length) {
+    //@ invariant 1 <= i && i <= spans.length
+    //@ decreases spans.length - i
+    const first = spans[i]
+    let end = i
+    let runLen = first.len
+    while (
+      end + 1 < spans.length &&
+      spans[end + 1].id.replica === first.id.replica &&
+      spans[end + 1].deleted === first.deleted &&
+      runLen <= maxCoalesceLen - spans[end + 1].len &&
+      spans[end].id.counter <= RLE_MAX_SAFE_INT - spans[end].len &&
+      spans[end].id.counter + spans[end].len === spans[end + 1].id.counter &&
+      spans[end + 1].side === "right" &&
+      spans[end + 1].parent.replica === spans[end].id.replica &&
+      spans[end + 1].parent.counter === spans[end].id.counter + (spans[end].len - 1) &&
+      !hasLeftChild[end + 1] &&
+      rightChildCount[end] === 1
+    ) {
+      //@ invariant i <= end && end < spans.length
+      //@ invariant runLen >= 1
+      //@ decreases spans.length - 1 - end
+      end = end + 1
+      runLen = runLen + spans[end].len
+    }
+    if (end === i) {
+      out.push(first)
+    } else {
+      const vals: string[] = []
+      let u = i
+      while (u <= end) {
+        //@ invariant i <= u && u <= end + 1
+        //@ decreases end + 1 - u
+        const sv = spans[u].values
+        let v = 0
+        while (v < sv.length) {
+          //@ invariant 0 <= v && v <= sv.length
+          //@ decreases sv.length - v
+          vals.push(sv[v])
+          v = v + 1
+        }
+        u = u + 1
+      }
+      const merged: SpanNode = {
+        id: { replica: first.id.replica, counter: first.id.counter },
+        len: runLen,
+        parent: { replica: first.parent.replica, counter: first.parent.counter },
+        side: first.side,
+        values: vals,
+        deleted: first.deleted,
+      }
+      out.push(merged)
+    }
+    i = end + 1
+  }
+  return out
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -836,7 +994,7 @@ export function rleUnpackLogFrom(batch: PackedOp[], idx: number): FugueOp[] {
  *   - returns `p` (`0 <= p <= op.values.length`) if `[0 .. p)` already exist compatibly
  *     in `spans` and `[p .. op.values.length)` are completely absent from `spans`.
  */
-export function validateInsertRunPrefix(spans: SpanNode[], op: PackedOp): number {
+export function validateInsertRunPrefixVerified(spans: SpanNode[], op: PackedOp): number {
   //@ verify
   //@ requires isSpanTreeValidSpec(spans)
   if (op.tag !== "insertRun") return -1
@@ -951,11 +1109,11 @@ export function insertFreshSpanSuffix(
   }
 
   const newSpan: SpanNode = {
-    id: sufId,
+    id: { replica: sufId.replica, counter: sufId.counter },
     len: sufValues.length,
-    parent: sufParent,
+    parent: { replica: sufParent.replica, counter: sufParent.counter },
     side: sufSide,
-    values: sufValues,
+    values: sufValues.slice(0),
     deleted: false,
   }
   const insPos = findSpanInsertPos(work, sufId)
@@ -970,12 +1128,12 @@ export function insertFreshSpanSuffix(
 }
 
 /**
- * Validate-before-split atomic `insertRun` integration:
+ * Validate-before-split atomic `insertRun` integration (Dafny-verified kernel):
  *   - Invalid/missing-parent/conflicting: returns `{ ok: false, spans }` unchanged (0 splits)
  *   - Complete duplicate (`p === len`): returns `{ ok: true, spans }` literal no-op (0 splits)
  *   - Single missing suffix (`0 <= p < len`): splits parent at most once and splices 1 span.
  */
-export function applySpanInsertChecked(
+export function applySpanInsertCheckedVerified(
   spans: SpanNode[],
   op: PackedOp,
   maxCoalesceLen = DEFAULT_MAX_COALESCE_SPAN_LEN,
@@ -987,7 +1145,7 @@ export function applySpanInsertChecked(
   if (op.tag !== "insertRun") {
     return { ok: false, spans }
   }
-  const p = validateInsertRunPrefix(spans, op)
+  const p = validateInsertRunPrefixVerified(spans, op)
   if (p < 0) {
     return { ok: false, spans }
   }
@@ -996,9 +1154,11 @@ export function applySpanInsertChecked(
   }
   const sufId: FugueId = { replica: op.id.replica, counter: op.id.counter + p }
   const sufParent: FugueId =
-    p === 0 ? op.parent : { replica: op.id.replica, counter: op.id.counter + p - 1 }
+    p === 0
+      ? { replica: op.parent.replica, counter: op.parent.counter }
+      : { replica: op.id.replica, counter: op.id.counter + p - 1 }
   const sufSide: Side = p === 0 ? op.side : "right"
-  const sufValues = p === 0 ? op.values : op.values.slice(p)
+  const sufValues = op.values.slice(p)
   const next = insertFreshSpanSuffix(spans, sufId, sufParent, sufSide, sufValues, maxCoalesceLen)
   return { ok: true, spans: next }
 }
@@ -1082,12 +1242,12 @@ export function markSpanRangeDeleted(
 }
 
 /**
- * Validate-before-split atomic `deleteRun` integration (supports BOTH `step === 1` and `step === -1`):
+ * Validate-before-split atomic `deleteRun` integration (Dafny-verified kernel; supports BOTH `step === 1` and `step === -1`):
  *   - Missing target: returns `{ ok: false, spans }` unchanged (0 splits)
  *   - Already deleted: returns `{ ok: true, spans }` literal no-op (0 splits)
  *   - Otherwise splits at most 2 endpoint spans and marks covered spans `deleted = true`.
  */
-export function applySpanDeleteChecked(
+export function applySpanDeleteCheckedVerified(
   spans: SpanNode[],
   op: PackedOp,
 ): SpanBatchApplyResult {
@@ -1122,8 +1282,8 @@ export function applySpanDeleteChecked(
   return { ok: true, spans: next }
 }
 
-/** Atomically validate and apply one `PackedOp` (`insertRun` or `deleteRun`) to `SpanNode[]`. */
-export function applySpanOpChecked(
+/** Atomically validate and apply one `PackedOp` (`insertRun` or `deleteRun`) to `SpanNode[]` (verified kernel). */
+export function applySpanOpCheckedVerified(
   spans: SpanNode[],
   op: PackedOp,
   maxCoalesceLen = DEFAULT_MAX_COALESCE_SPAN_LEN,
@@ -1133,17 +1293,17 @@ export function applySpanOpChecked(
   //@ ensures isSpanTreeValidSpec(\result.spans)
   //@ ensures !\result.ok ==> \result.spans === spans
   if (op.tag === "insertRun") {
-    return applySpanInsertChecked(spans, op, maxCoalesceLen)
+    return applySpanInsertCheckedVerified(spans, op, maxCoalesceLen)
   }
-  return applySpanDeleteChecked(spans, op)
+  return applySpanDeleteCheckedVerified(spans, op)
 }
 
 /**
- * Atomically validate and apply a causal `PackedOp[]` batch to `SpanNode[]`:
+ * Atomically validate and apply a causal `PackedOp[]` batch to `SpanNode[]` (verified kernel):
  * either every op in `batch` applies cleanly (`ok: true`), or `spans` is returned
  * completely unchanged (`ok: false`).
  */
-export function applySpanBatchChecked(
+export function applySpanBatchCheckedVerified(
   spans: SpanNode[],
   batch: PackedOp[],
   maxCoalesceLen = DEFAULT_MAX_COALESCE_SPAN_LEN,
@@ -1158,7 +1318,7 @@ export function applySpanBatchChecked(
     //@ invariant 0 <= i && i <= batch.length
     //@ invariant isSpanTreeValidSpec(cur)
     //@ decreases batch.length - i
-    const step = applySpanOpChecked(cur, batch[i], maxCoalesceLen)
+    const step = applySpanOpCheckedVerified(cur, batch[i], maxCoalesceLen)
     if (!step.ok) {
       return { ok: false, spans }
     }
@@ -1166,6 +1326,64 @@ export function applySpanBatchChecked(
     i = i + 1
   }
   return { ok: true, spans: cur }
+}
+
+/** Runtime-hardened `validateInsertRunPrefix` rejecting non-integer JS coordinates. */
+export function validateInsertRunPrefix(spans: SpanNode[], op: PackedOp): number {
+  if (!isStrictRlePackedOp(op) || op.tag !== "insertRun") return -1
+  return validateInsertRunPrefixVerified(spans, op)
+}
+
+/** Runtime-hardened `applySpanInsertChecked` rejecting fractional JS coordinates and isolating caller inputs. */
+export function applySpanInsertChecked(
+  spans: SpanNode[],
+  op: PackedOp,
+  maxCoalesceLen = DEFAULT_MAX_COALESCE_SPAN_LEN,
+): SpanBatchApplyResult {
+  if (!isStrictRlePackedOp(op) || op.tag !== "insertRun") {
+    return { ok: false, spans }
+  }
+  return applySpanInsertCheckedVerified(spans, op, maxCoalesceLen)
+}
+
+/** Runtime-hardened `applySpanDeleteChecked` rejecting fractional JS coordinates. */
+export function applySpanDeleteChecked(
+  spans: SpanNode[],
+  op: PackedOp,
+): SpanBatchApplyResult {
+  if (!isStrictRlePackedOp(op) || op.tag !== "deleteRun") {
+    return { ok: false, spans }
+  }
+  return applySpanDeleteCheckedVerified(spans, op)
+}
+
+/** Runtime-hardened `applySpanOpChecked` rejecting fractional JS coordinates and isolating caller inputs. */
+export function applySpanOpChecked(
+  spans: SpanNode[],
+  op: PackedOp,
+  maxCoalesceLen = DEFAULT_MAX_COALESCE_SPAN_LEN,
+): SpanBatchApplyResult {
+  if (!isStrictRlePackedOp(op)) {
+    return { ok: false, spans }
+  }
+  return applySpanOpCheckedVerified(spans, op, maxCoalesceLen)
+}
+
+/** Runtime-hardened `applySpanBatchChecked` rejecting fractional JS coordinates and isolating caller inputs. */
+export function applySpanBatchChecked(
+  spans: SpanNode[],
+  batch: PackedOp[],
+  maxCoalesceLen = DEFAULT_MAX_COALESCE_SPAN_LEN,
+): SpanBatchApplyResult {
+  if (!Array.isArray(batch)) {
+    return { ok: false, spans }
+  }
+  for (let i = 0; i < batch.length; i++) {
+    if (!isStrictRlePackedOp(batch[i])) {
+      return { ok: false, spans }
+    }
+  }
+  return applySpanBatchCheckedVerified(spans, batch, maxCoalesceLen)
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1225,8 +1443,116 @@ export function collectSpanSideChildren(
 }
 
 /**
+ * Computes the parent span index of every non-root span in a single O(S log S) pass.
+ */
+export function computeSpanParents(spans: SpanNode[]): number[] {
+  //@ verify
+  //@ requires isSpanTreeValidSpec(spans)
+  //@ ensures \result.length === spans.length
+  //@ ensures \result[0] === 0
+  //@ ensures forall(i: number, 1 <= i && i < spans.length ==> 0 <= \result[i] && \result[i] < spans.length && \result[i] === findSpanContainingSpec(spans, spans[i].parent, 0))
+  const parentOf: number[] = [0]
+  let i = 1
+  while (i < spans.length) {
+    //@ invariant 1 <= i && i <= spans.length
+    //@ invariant parentOf.length === i
+    //@ invariant parentOf[0] === 0
+    //@ invariant forall(k: number, 1 <= k && k < i ==> 0 <= parentOf[k] && parentOf[k] < spans.length && parentOf[k] === findSpanContainingSpec(spans, spans[k].parent, 0))
+    //@ decreases spans.length - i
+    parentOf.push(findSpanContaining(spans, spans[i].parent))
+    i = i + 1
+  }
+  return parentOf
+}
+
+/**
+ * Groups all `side`-children of every span in true O(S) worst-case time via
+ * two-pass CSR counting & slicing (eliminating O(d^2) array spread copies on wide sibling lists).
+ */
+export function buildSpanSideBuckets(
+  spans: SpanNode[],
+  parentOf: number[],
+  side: Side,
+): number[][] {
+  //@ verify
+  //@ requires isSpanTreeValidSpec(spans)
+  //@ requires parentOf.length === spans.length
+  //@ requires forall(i: number, 1 <= i && i < spans.length ==> 0 <= parentOf[i] && parentOf[i] < spans.length && parentOf[i] === findSpanContainingSpec(spans, spans[i].parent, 0))
+  //@ ensures \result.length === spans.length
+  //@ ensures forall(p: number, 0 <= p && p < spans.length ==> \result[p] === collectSpanSideChildren(spans, p, side))
+  const n = spans.length
+  const counts: number[] = []
+  let z = 0
+  while (z < n) {
+    //@ invariant 0 <= z && z <= n
+    //@ invariant counts.length === z
+    //@ invariant forall(p: number, 0 <= p && p < z ==> counts[p] === 0)
+    //@ decreases n - z
+    counts.push(0)
+    z = z + 1
+  }
+  let i = 1
+  while (i < n) {
+    //@ invariant 1 <= i && i <= n
+    //@ invariant counts.length === n
+    //@ decreases n - i
+    if (spans[i].side === side) {
+      const p = parentOf[i]
+      counts[p] = counts[p] + 1
+    }
+    i = i + 1
+  }
+  const starts: number[] = [0]
+  const cursor: number[] = []
+  let total = 0
+  let p = 0
+  while (p < n) {
+    //@ invariant 0 <= p && p <= n
+    //@ invariant starts.length === p + 1 && cursor.length === p
+    //@ invariant total >= 0 && starts[p] === total
+    //@ decreases n - p
+    cursor.push(total)
+    total = total + counts[p]
+    starts.push(total)
+    p = p + 1
+  }
+  const flat: number[] = []
+  let f = 0
+  while (f < total) {
+    //@ invariant 0 <= f && f <= total
+    //@ invariant flat.length === f
+    //@ decreases total - f
+    flat.push(0)
+    f = f + 1
+  }
+  let j = 1
+  while (j < n) {
+    //@ invariant 1 <= j && j <= n
+    //@ invariant flat.length === total && cursor.length === n && starts.length === n + 1
+    //@ decreases n - j
+    if (spans[j].side === side) {
+      const par = parentOf[j]
+      const pos = cursor[par]
+      flat[pos] = j
+      cursor[par] = pos + 1
+    }
+    j = j + 1
+  }
+  const buckets: number[][] = []
+  let q = 0
+  while (q < n) {
+    //@ invariant 0 <= q && q <= n
+    //@ invariant buckets.length === q
+    //@ decreases n - q
+    buckets.push(flat.slice(starts[q], starts[q + 1]))
+    q = q + 1
+  }
+  return buckets
+}
+
+/**
  * Builds the exact ID-sorted left & right span child adjacency arrays for all spans
- * in a single O(S log S) pass with O(1) JS call stack.
+ * in true worst-case O(S log S) time with O(1) JS call stack (even on wide sibling lists).
  */
 export function buildSpanChildIndex(spans: SpanNode[]): SpanChildIndex {
   //@ verify
@@ -1235,31 +1561,9 @@ export function buildSpanChildIndex(spans: SpanNode[]): SpanChildIndex {
   //@ ensures \result.rights.length === spans.length
   //@ ensures forall(p: number, 0 <= p && p < spans.length ==> \result.lefts[p] === collectSpanSideChildren(spans, p, "left"))
   //@ ensures forall(p: number, 0 <= p && p < spans.length ==> \result.rights[p] === collectSpanSideChildren(spans, p, "right"))
-  const lefts: number[][] = []
-  const rights: number[][] = []
-  let z = 0
-  while (z < spans.length) {
-    //@ invariant 0 <= z && z <= spans.length
-    //@ invariant lefts.length === z && rights.length === z
-    //@ invariant forall(p: number, 0 <= p && p < z ==> lefts[p].length === 0 && rights[p].length === 0)
-    //@ decreases spans.length - z
-    lefts.push([])
-    rights.push([])
-    z = z + 1
-  }
-  let i = 1
-  while (i < spans.length) {
-    //@ invariant 1 <= i && i <= spans.length
-    //@ invariant lefts.length === spans.length && rights.length === spans.length
-    //@ decreases spans.length - i
-    const p = findSpanContaining(spans, spans[i].parent)
-    if (spans[i].side === "left") {
-      lefts[p] = [...lefts[p], i]
-    } else {
-      rights[p] = [...rights[p], i]
-    }
-    i = i + 1
-  }
+  const parentOf = computeSpanParents(spans)
+  const lefts = buildSpanSideBuckets(spans, parentOf, "left")
+  const rights = buildSpanSideBuckets(spans, parentOf, "right")
   return { lefts, rights }
 }
 

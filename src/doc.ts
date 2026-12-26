@@ -91,6 +91,40 @@ function opKey(op: FugueOp): string {
     : `D:${op.target.replica}:${op.target.counter}`
 }
 
+function cloneFugueOp(op: FugueOp): FugueOp {
+  if (op.tag === "insert") {
+    return {
+      tag: "insert",
+      id: { replica: op.id.replica, counter: op.id.counter },
+      parent: { replica: op.parent.replica, counter: op.parent.counter },
+      side: op.side,
+      value: op.value,
+    }
+  }
+  return {
+    tag: "delete",
+    target: { replica: op.target.replica, counter: op.target.counter },
+  }
+}
+
+function cloneFugueOpList(ops: readonly FugueOp[]): FugueOp[] {
+  const out: FugueOp[] = new Array(ops.length)
+  for (let i = 0; i < ops.length; i++) {
+    out[i] = cloneFugueOp(ops[i])
+  }
+  return out
+}
+
+function cloneFugueNode(n: FugueNode): FugueNode {
+  return {
+    id: { replica: n.id.replica, counter: n.id.counter },
+    parent: { replica: n.parent.replica, counter: n.parent.counter },
+    side: n.side,
+    value: n.value,
+    deleted: n.deleted,
+  }
+}
+
 function clonePackedOp(op: PackedOp): PackedOp {
   if (op.tag === "insertRun") {
     return {
@@ -462,20 +496,24 @@ export class FugueDoc {
     return doc
   }
 
-  /** Returns a shallow copy of the canonical ID-sorted Fugue tree. */
+  /** Returns a defensive copy of the canonical ID-sorted Fugue tree. */
   getTree(): FugueNode[] {
-    return this.nodes.slice()
+    const out: FugueNode[] = new Array(this.nodes.length)
+    for (let i = 0; i < this.nodes.length; i++) {
+      out[i] = cloneFugueNode(this.nodes[i])
+    }
+    return out
   }
 
-  /** Returns all visible (non-deleted) Fugue nodes in canonical document order. */
+  /** Returns defensive copies of all visible (non-deleted) Fugue nodes in canonical document order. */
   getVisibleNodes(): FugueNode[] {
     const layout = this.ensureLayout()
-    return layout.vis.map((i) => this.nodes[i])
+    return layout.vis.map((i) => cloneFugueNode(this.nodes[i]))
   }
 
-  /** Returns the full operation log in causal application order (for sync/inspection). */
+  /** Returns a defensive copy of the full operation log in causal application order (for sync/inspection). */
   getOpLog(): FugueOp[] {
-    return this.opHistory.slice()
+    return cloneFugueOpList(this.opHistory)
   }
 
   /** Returns the current length of the applied operation log in O(1). */
@@ -483,9 +521,15 @@ export class FugueDoc {
     return this.opHistory.length
   }
 
-  /** Returns applied operations from `start` onward in exact causal application order. */
+  /** Returns defensive copies of applied operations from `start` onward in exact causal application order. */
   getOpLogSlice(start: number): FugueOp[] {
-    return start >= this.opHistory.length ? [] : this.opHistory.slice(Math.max(0, start))
+    if (start >= this.opHistory.length) return []
+    const begin = Math.max(0, start)
+    const out: FugueOp[] = new Array(this.opHistory.length - begin)
+    for (let i = begin; i < this.opHistory.length; i++) {
+      out[i - begin] = cloneFugueOp(this.opHistory[i])
+    }
+    return out
   }
 
   /**
@@ -1013,15 +1057,15 @@ export class FugueDoc {
   }
 
   /**
-   * Return a fresh copy of the document's causal op log compressed via Dafny-verified `packLog`
-   * (backed by an internal cache at default `maxRunLen`; mutating the returned array or runs
+   * Return a fresh deep copy of the document's causal op log compressed via Dafny-verified `packLog`
+   * (backed by an internal cache at default `maxRunLen`; mutating the returned array, runs, or IDs
    * cannot corrupt internal document state).
    */
   getPackedOpLog(maxRunLen = DEFAULT_MAX_RUN_LEN): PackedOp[] {
     if (maxRunLen === DEFAULT_MAX_RUN_LEN) {
       return clonePackedLog(this.getCachedPackedOpLog())
     }
-    return packLog(this.opHistory, maxRunLen)
+    return clonePackedLog(packLog(this.opHistory, maxRunLen))
   }
 
   /** Dafny-verified character-level DVV reference oracle (`computeVerifiedSyncState`, Theorem 15a). */
@@ -1044,33 +1088,34 @@ export class FugueDoc {
    * using Dafny-verified `exportDeltaVerified` (Theorem 15b reference oracle).
    */
   exportDeltaVerified(remoteState: VerifiedSyncState): FugueOp[] {
-    return coreExportDeltaVerified(this.opHistory, remoteState)
+    return cloneFugueOpList(coreExportDeltaVerified(this.opHistory, remoteState))
   }
 
   /**
    * Export only the operations missing from `remoteState` as a fresh compressed `PackedOp[]`
    * in exact causal order, backed directly by Dafny-verified `exportSpanDelta` (Theorem R2.3).
-   * Returns defensive copies so caller mutations cannot corrupt internal caches.
+   * Always returns defensive copies so caller mutations cannot corrupt internal caches or history.
    */
   exportPackedDelta(remoteState: SyncState, maxRunLen = DEFAULT_MAX_RUN_LEN): PackedOp[] {
     const source =
       maxRunLen === DEFAULT_MAX_RUN_LEN
         ? (this.getCachedPackedOpLog() as PackedOp[])
         : packLog(this.opHistory, maxRunLen)
-    const raw = exportSpanDelta(source, fromWireSpanSyncState(remoteState), maxRunLen)
-    return maxRunLen === DEFAULT_MAX_RUN_LEN ? clonePackedLog(raw) : raw
+    return clonePackedLog(exportSpanDelta(source, fromWireSpanSyncState(remoteState), maxRunLen))
   }
 
   /**
    * Export only the operations missing from `remoteState` in causal order!
-   * Backed by Dafny-verified `exportSpanDelta` + `unpackLog`.
+   * Backed by Dafny-verified `exportSpanDelta` + `unpackLog`, returning defensive copies.
    */
   exportDelta(remoteState: SyncState): FugueOp[] {
-    return unpackLog(
-      exportSpanDelta(
-        this.getCachedPackedOpLog() as PackedOp[],
-        fromWireSpanSyncState(remoteState),
-        DEFAULT_MAX_RUN_LEN,
+    return cloneFugueOpList(
+      unpackLog(
+        exportSpanDelta(
+          this.getCachedPackedOpLog() as PackedOp[],
+          fromWireSpanSyncState(remoteState),
+          DEFAULT_MAX_RUN_LEN,
+        ),
       ),
     )
   }

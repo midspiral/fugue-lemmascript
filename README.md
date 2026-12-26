@@ -232,7 +232,10 @@ proofs/fugue_laws.dfy SEC, Complete Strong List Spec, Non-Interleaving, Anchors,
 src/fugue_log.ts      LemmaScript-verified R1/R2 operation-log compression, interval DVV & compressed causal delta export
 src/fugue_log.dfy     Generated Dafny + additions-only R1/R2 refinement proofs
 proofs/fugue_log_laws.dfy Exact R1/R2 round-trip, interval-DVV membership & causal delta proofs (149 total VCs, 0 axioms)
-src/doc.ts            Ergonomic `FugueDoc` (interval-DVV delta sync, O((N+M) log(N+M)) batch fast paths, causal buffer, cursor anchors, single-press local undo/redo, subscribe, applyTextDiff, JSON persistence)
+src/fugue_rle.ts      LemmaScript-verified R3 in-memory span-tree refinement (splitting, O(S log S) compaction & child index, prefix-overlap atomic apply, explicit-stack DFS, anchors)
+src/fugue_rle.dfy     Generated Dafny + additions-only R3 span-tree proofs
+proofs/fugue_rle_laws.dfy Exact R3 span-tree validity, split/coalesce, prefix-overlap, traversal, placement & anchor refinement proofs (872 total VCs, 0 axioms)
+src/doc.ts            Ergonomic span-backed `FugueDoc` (incremental `SpanLayout`, compressed `PackedOp[]` log & undo entries, interval-DVV delta sync, causal buffer, cursor anchors, single-press local undo/redo, subscribe, applyTextDiff, JSON persistence)
 src/validate.ts       Strict untrusted JSON validators (`parseFugueOp`, `parseSpanSyncState`, `parsePackedLog`, `isSingleCodePoint`) and `chunkOps`
 src/sync.ts           Minimal DVV-delegating `SyncClient` & `SyncRoom` (immutable 52-bit CSPRNG replica IDs, `v3` compressed wire protocol, required `roomId`, `roomEpoch` + `resetForRoom`, connected-guarded `onRemoteOps`, document-order visible recovery text persisted across `save`/`load`, post-rejection resync, RBAC `canWrite` + `getOwnerId`, transactional `handleOpsAsync`)
 src/index.ts          Public core entrypoint (zero runtime dependencies)
@@ -241,12 +244,15 @@ specs/sync_protocol.qnt Exhaustive TLC protocol spec for `SyncClient` <-> `SyncR
 scripts/mutate-protocol.mjs Individual per-invariant mutation suite proving TLC catches 12/12 real protocol bugs across 10/10 invariants
 scripts/bench-r1.ts   Reproducible R1 snapshot compression benchmark (`npm run bench:r1`)
 scripts/bench-r2.ts   Reproducible R2 wire payload benchmark (`npm run bench:r2`)
+scripts/bench-r4.ts   Reproducible R4 span-backed runtime, 250k sync & `editing-traces` benchmark (`npm run bench:r4`)
 test/mbt.mjs          `quint-connect` MBT replaying 60 traces (1,740 steps) against real `FugueDoc`s
 test/sync_mbt.mjs     Intent-level `quint-connect` MBT replaying 400 traces (10,000 steps) against real `v3` `SyncClient` + `SyncRoom`
 test/fugue.test.ts    Non-interleaving, 3-replica chaos fuzzer, anchors, undo/redo (600-run fuzz), DVV, batch fast-path differential check, validators
+test/fugue_rle.test.ts R3/R4 span-tree, `IdSpan` algebra, `FugueDoc` vs. `src/fugue.ts` differential fuzzers, 10k-backspace & 250k paste/undo/redo tests
 test/sync.test.ts     `SyncClient` / `SyncRoom` scenarios + 200-run (8,000-step) adversarial stateful fuzzer (pre-welcome, reload with half-open socket, live cloned tab, silent drop, sync `handleHello` during `persistBatch`, room restart, required `roomId`, `roomEpoch` + `resetForRoom`, multi-chunk rejection recovery, post-rejection resync, unknown-session close, save failure, RBAC + `getOwnerId`, chunked paste, 400-run reconnect undo fuzz)
 examples/editor/      Standalone React + Vite example app consuming `"fugue-lemmascript": "file:../.."` (Offline/Partition Studio + Multi-Tab `BroadcastChannel` editor)
 examples/node-sync.ts Minimal Node.js offline sync, undo, and persistence example
+DESIGN_RLE.md         Phase 2 (`v0.3`) verified RLE compression & span refinement design and baseline vs. measured R4 benchmarks
 FUGUE.md              Provenance, arXiv citation, and exact fidelity comparison against the Fugue paper & FugueMax
 TUTORIAL.md           Zero-background hands-on walkthrough of Fugue + LemmaScript/Quint
 RETROSPECTIVE.md      Honest verification scorecard, Dafny proof friction, and the DVV gap bug catch
@@ -260,15 +266,16 @@ npm run build:lib      # Emit dist/index.js + dist/index.d.ts for plain Node ESM
 npm run example:node   # Run minimal Node.js sync example (examples/node-sync.ts)
 npm --prefix examples/editor install && npm run dev   # Run standalone React/Vite demo
 npm run build:example  # Typecheck + single-file build of examples/editor
-npm run verify:core    # Regenerate .dfy.gen & verify all Dafny VCs (src/fugue.ts 15,292 + src/fugue_log.ts 149; CI pins Z3 4.16.0)
+npm run verify:core    # Regenerate .dfy.gen & verify all Dafny VCs (src/fugue.ts 15,292 + src/fugue_log.ts 149 + src/fugue_rle.ts 872; CI pins Z3 4.16.0)
 npm run quint:check    # Quint typecheck + 5 scenarios + 1,000-trace sync simulation
 npm run quint:verify   # Exhaustive TLC model checking of specs/sync_protocol.qnt (9,977,254 states)
 npm run test:mutate    # Individual per-invariant mutation suite proving TLC catches 12/12 bugs across 10/10 invariants
-npm test               # Core CRDT + fugue_log + SyncClient/SyncRoom unit, differential, chaos, undo & stateful fuzz suites
+npm test               # Core CRDT + fugue_log + fugue_rle + SyncClient/SyncRoom unit, differential, chaos, undo & stateful fuzz suites
 npm run test:mbt       # Replay 60 Quint traces (1,740 steps) against 2 real FugueDocs
 npm run test:sync-mbt  # Intent-level 400-trace (10,000-step) v3 wire MBT driving real SyncClient <-> SyncRoom
 npm run bench:r1       # Run reproducible R1 snapshot compression benchmarks
 npm run bench:r2       # Run reproducible R2 wire payload benchmarks
+npm run bench:r4       # Run reproducible R4 span-backed runtime, 250k sync & optional --traces-dir benchmarks
 npm run verify:all     # Everything end-to-end (build, Dafny, Quint, TLC, mutation, tests, MBT, examples)
 ```
 

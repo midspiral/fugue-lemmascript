@@ -40,6 +40,35 @@ Three concrete findings from this baseline directly shape R1–R4:
 2. **R3 achieves 11.7×–41.8× span reduction on real human editing** (e.g., 522,531 nodes → 12,505 spans on `rustcode`; 182,315 nodes → 12,387 spans on `automerge-paper`), while adversarial `B1.2` random inserts and `B1.3` prepends stay at 1.0× as expected.
 3. **Why `v0.2` local replay is slow while batch apply is fast (239 ms for all 260k `automerge-paper` ops vs. 0.49–7.79 ms/txn locally):** `FugueDoc` invalidates and rebuilds its entire `ChildIndex`, DFS order, and rendered string on every single keystroke. R3 reduces rebuild size by $N/S$ (12×–42×), and R4 should also avoid eager full-string rendering on every edit and maintain incremental visible-span layout caches so local keystrokes do not rebuild the full index per character.
 
+### Measured `v0.3` R4 results (`96da0ba`, `npm run bench:r4`)
+
+After completing R1–R4 (span-backed `FugueDoc` with incremental `SpanLayout`, compressed `PackedOp[]` log, and span-native `SyncClient`/`SyncRoom`), re-running [`scripts/bench-r4.ts`](scripts/bench-r4.ts) (`npm run bench:r4 -- --traces-dir <editing-traces>`, 16-digit 52-bit replica IDs, Node.js v26 on Apple Silicon) measures:
+
+| Workload | Ops | Nodes ($N$) | Spans ($S$) | Tree Comp. ($N/S$) | Packed Runs | Edit / Replay | Snapshot (`v6`) | Reload |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 40k ASCII paste | 40,000 | 40,001 | 2 | 20,001× | 4 | 2.5 ms | 39.4 KiB | 0.6 ms |
+| 40k paste + full delete | 80,000 | 40,001 | 2 | 20,001× | 8 | 3.5 ms | 39.5 KiB | 0.3 ms |
+| 250k paste + del + undo + redo | 1,000,000 | 500,001 | 27 | 18,519× | 100 | 55.0 ms | 493.1 KiB | 4.1 ms |
+| 10,000 individual backspaces | 20,000 | 10,001 | 42 | 238× | 2 | 7.5 ms | 9.9 KiB | 0.2 ms |
+| 10,000 forward deletes | 20,000 | 10,001 | 1,586 | 6.3× | 2 | 22.2 ms | 9.9 KiB | 0.1 ms |
+| `B1.1` (6k seq append) | 6,000 | 6,001 | 2 | 3,001× | 1 | 3.2 ms | 6.0 KiB | 0.1 ms |
+| `B1.2` (6k seq prepend) | 6,000 | 6,001 | 6,001 | 1.0× | 6,000 | 4.0 ms | 337.8 KiB | 6.0 ms |
+| `B1.3` (6k rand 1-char) | 6,000 | 6,001 | 5,999 | 1.0× | 5,988 | 8.9 ms | 336.2 KiB | 6.1 ms |
+| `B1.4` (300×20 rand paste) | 6,000 | 6,001 | 561 | 10.7× | 300 | 0.9 ms | 22.4 KiB | 0.3 ms |
+| 40k/20k alternating deletes | 60,000 | 40,001 | 40,001 | 1.0× | 20,004 | 40.7 ms | 678.5 KiB | 18.9 ms |
+| Adversarial $S = N$ (20k 2-rep) | 20,000 | 20,001 | 20,001 | 1.0× | 20,000 | 20.3 ms | 1.10 MiB | 23.4 ms |
+| `sveltecomponent` (18k txns) | 169,517 | 93,985 | 6,452 | 14.6× | 10,152 | **19.2 ms** | **522.2 KiB** | 16.6 ms |
+| `rustcode` (37k txns) | 979,844 | 522,532 | 12,599 | 41.5× | 19,855 | **63.6 ms** | **1.35 MiB** | 53.7 ms |
+| `seph-blog1` (137k txns) | 368,209 | 212,490 | 18,744 | 11.3× | 25,222 | **74.5 ms** | **1.28 MiB** | 51.2 ms |
+| `automerge-paper` (260k txns) | 259,778 | 182,316 | 13,154 | 13.9× | 13,584 | **93.9 ms** | **793.2 KiB** | 18.4 ms |
+
+*(Node counts include the root sentinel; `B1.1`–`B1.4` labels above follow [`scripts/bench-r4.ts`](scripts/bench-r4.ts).)*
+
+Additional end-to-end R4 measurements:
+- **250k `SyncClient` ↔ `SyncRoom` full cycle** (paste + persist + ack + delete + persist + ack + fresh client `welcome`): **29.2 ms** (`room spans = 26`, `runs = 50`).
+- **Real Chromium `localStorage` (`cocount-lemmascript` Browser Test 17):** 200,000-character paste + delete persists in `cocount:v3:room:*` at **196.5 KiB** with zero `QuotaExceededError` and reloads cleanly (compared to `QuotaExceededError` at 40k chars in `v0.2`).
+- **Real Chromium `sessionStorage` (`chorus-lemmascript` Browser Test 13):** 10,000-character note persists in `chorus_sync_v6_*` at **9.9 KiB** and reloads cleanly.
+
 ### Clean-break `v0.3` policy
 Because we control both downstream applications (`cocount-lemmascript` and `chorus-lemmascript`) and will upgrade them together, **`v0.3` makes a clean break with zero backward-compatibility machinery**:
 

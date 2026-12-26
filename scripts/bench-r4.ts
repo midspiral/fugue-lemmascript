@@ -286,7 +286,7 @@ for (const variant of ["B1.1", "B1.2", "B1.3", "B1.4"] as const) {
   assert.equal(FugueDoc.treesEqual(c2.getDoc(), room.getDoc()), true)
   console.log("")
   console.log(
-    `250k SyncClient<->SyncRoom full cycle (paste+persist+ack+delete+persist+ack+fresh welcome): ${fmtMs(totalMs)} (room spans=${room.getDoc().spanCount}, runs=${room.getDoc().getPackedOpLogLength()})`,
+    `250k SyncClient<->SyncRoom in-memory sync cycle (paste+ack+delete+ack+fresh welcome, no-op persist): ${fmtMs(totalMs)} (room spans=${room.getDoc().spanCount}, runs=${room.getDoc().getPackedOpLogLength()})`,
   )
 }
 

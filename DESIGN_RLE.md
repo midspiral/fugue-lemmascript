@@ -65,7 +65,7 @@ After completing R1–R4 (span-backed `FugueDoc` with incremental `SpanLayout`, 
 *(Node counts include the root sentinel; `B1.1`–`B1.4` labels above follow [`scripts/bench-r4.ts`](scripts/bench-r4.ts).)*
 
 Additional end-to-end R4 measurements:
-- **250k `SyncClient` ↔ `SyncRoom` full cycle** (paste + persist + ack + delete + persist + ack + fresh client `welcome`): **29.2 ms** (`room spans = 26`, `runs = 50`).
+- **250k `SyncClient` ↔ `SyncRoom` in-memory sync cycle** (paste + ack + delete + ack + fresh client `welcome`, no-op persistence callbacks): **29.2 ms** (`room spans = 26`, `runs = 50`).
 - **Real Chromium `localStorage` (`cocount-lemmascript` Browser Test 17):** 200,000-character paste + delete persists in `cocount:v3:room:*` at **196.5 KiB** with zero `QuotaExceededError` and reloads cleanly (compared to `QuotaExceededError` at 40k chars in `v0.2`).
 - **Real Chromium `sessionStorage` (`chorus-lemmascript` Browser Test 13):** 10,000-character note persists in `chorus_sync_v6_*` at **9.9 KiB** and reloads cleanly.
 

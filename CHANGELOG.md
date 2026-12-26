@@ -2,6 +2,47 @@
 
 All notable changes to `fugue-lemmascript` are documented in this file.
 
+## [0.3.0] — 2026-12-26
+
+Phase 2 clean-break release adding Dafny-verified RLE operation-log compression, interval DVV wire sync, and an in-memory span-tree refinement backing `FugueDoc`, `SyncClient`, and `SyncRoom` (see [DESIGN_RLE.md](DESIGN_RLE.md)). The character-level reference core (`src/fugue.ts`, `src/fugue.dfy`, `proofs/fugue_laws.dfy`) remains completely untouched.
+
+### Breaking Changes
+
+- **Compressed `v3` wire protocol (`src/validate.ts`, `src/sync.ts`):** No backward compatibility, protocol negotiation, or `v2` fallback.
+  - `hello` / `welcome` / `rejected` exchange interval DVV `WireSpanSyncState` (`{ vv, dots: [replica, start, len][], deleted: [replica, start, len][] }`) instead of per-ID dot/delete strings.
+  - `welcome`, `ops`, and `rejected` carry compact `WirePackedOp` tuples (`["i", replica, counter, parentReplica, parentCounter, "l" | "r", text]` and `["d", replica, start, len, 1 | -1]`) instead of per-character `FugueOp` objects.
+  - `ack` carries compressed ID spans (`{ type: "ack", inserts: WireIdSpan[], deletes: WireIdSpan[] }`) instead of per-op `"I:r:c"` / `"D:r:c"` string key lists. `SyncClient.onAck` now takes a `SyncAckPayload` (`{ inserts, deletes }`) rather than `string[]`.
+- **Snapshot & server persistence format (`version: 6`):**
+  - `SyncClient.save()` / `SyncClient.load()` now serialize a single compressed `causalLog: WirePackedOp[]`, `unacked: { i, d }`, explicit `atomicGroups` (preserving replacement atomicity across reconnect and persistence), and separate `pendingPeerBatches: WirePackedOp[][]`. Pre-`v6` snapshots are rejected.
+  - Server rehydration uses `SyncRoom.fromPackedBatches(batches, options)` over compressed `PackedOp[]` batches (strictly validating causal ordering, safe integers, capacity bounds, and Unicode scalars). Downstream apps (`cocount-lemmascript`, `chorus-lemmascript`) switch to fresh storage tables/namespaces (`fugue_packed_batches_v3`, `cocount:v3:room:*`, `chorus_sync_v6_*`).
+- **Strict Unicode scalar values everywhere:** Live inserts, replacements, wire parsing, snapshots, and `SyncRoom.fromPackedBatches` reject lone UTF-16 surrogates (no `allowLegacySurrogate` migration flag in `v3` wire/snapshot paths).
+- **Integer local edit coordinates:** `FugueDoc.insert`, `delete`, and `replace` now throw `RangeError` on non-integer indices or counts before mutating state.
+- **Opaque transactional staging handle:** `FugueDoc.stagePackedBatchChecked` returns a single-use handle (no exposed `baseSpans`/`nextSpans`; each read of `appliedPacked` returns a fresh defensive clone), and `commitStagedPackedBatch` rejects stale, reused, or foreign handles.
+
+### Added
+
+- **R1/R2 Verified Operation-Log Compression & Interval DVV (`src/fugue_log.ts`, `src/fugue_log.dfy`, `proofs/fugue_log_laws.dfy` — 149 VCs, 0 errors, 0 axioms):**
+  - Verified bidirectional `PackedOp` runs (`insertRun` and ascending/descending `deleteRun`), overflow-safe interval checks, iterative stack-safe validators, `UnpackPackRoundTrip`, `AppendPackedOpRefinesConcat`, `CompactPackedLogPreservesUnpack`, `PackedLogLogicalLenExact`, `SpanDvvExactTreeMembership`, `CompressSyncStateMembershipEquiv`, and `ExportSpanDeltaExact`.
+- **R3 Verified In-Memory Span-Tree Refinement (`src/fugue_rle.ts`, `src/fugue_rle.dfy`, `proofs/fugue_rle_laws.dfy` — 872 VCs, 0 errors, 0 axioms):**
+  - Verified `SpanNode[]` representation (`isSpanTreeValid`, `expandSpans`), splitting, bounded coalescing, $O(S \log S)$ `compactSpans` and `buildSpanChildIndex`, `CompatibleRightChainOverlapIsPrefix`, validate-before-split `applySpanOpChecked` (literal no-op on full duplicates), explicit-stack DFS traversal, rendering, $O(1)$ interior `planInsertSpan`, and span anchor resolution.
+  - Total verified Dafny VCs across `src/fugue.ts` (15,292), `src/fugue_log.ts` (149), and `src/fugue_rle.ts` (872): **16,313 VCs, 0 errors, 0 axioms**.
+- **Expanded Protocol & Differential Verification:**
+  - Exhaustive TLC checks **10** individually non-vacuous invariants (adding `LogicalCapacityInv` for multi-char runs) across **9,977,254 distinct reachable states**; `scripts/mutate-protocol.mjs` verifies **12/12** mutants against their individual target invariants.
+  - **71** unit, differential, chaos, undo, and stateful fuzz tests (`test/fugue_log.test.ts`, `test/fugue_rle.test.ts`, `test/sync.test.ts`), including 500-seed differential fuzzing against untouched `src/fugue.ts`.
+  - Reproducible benchmark harnesses: `npm run bench:r1`, `npm run bench:r2`, and `npm run bench:r4` (supporting `--traces-dir` for `josephg/editing-traces`).
+- **Hardening since `0.2.1` (Waves 1–3 & Batch A/B):** Selection-aware `planTextEdit` / `applyTextEdit` (preserving Fugue non-interleaving in real editors), causal `applyLocalPeerOps` deferral, single-message replacement atomicity + `atomicGroups`, collaborative redo preserving peer deletions, `coalesceNextWireBatch`, `peekUndoInsertCount` / `peekRedoInsertCount`, and post-rejection `SyncRoom` session fencing.
+
+### Changed & Performance
+
+- **Span-backed `FugueDoc`, `SyncClient`, and `SyncRoom` (`src/doc.ts`, `src/sync.ts`):**
+  - `FugueDoc` now executes directly over `SpanNode[]`, an incremental $O(\log S)$ `SpanLayout` cache (eliminating per-keystroke full index rebuilds and eager full-string rendering), a compressed `PackedOp[]` causal log, and `OrderedIdRun[]`-compressed undo/redo stacks with linear $O(S + D)$ fragmented bulk deletes.
+  - `SyncClient` and `SyncRoom` operate span-natively on `IdSpanPair` and `PackedOp[]` with zero `getTree()` expansion on hot paths (`onAck`, `save()`, `load()`, `handleHello`, `handleOps`, `handleOpsAsync`, and indexed atomic-group reconnect chunking).
+  - Measured improvements (`v0.2` → `v0.3`, see [DESIGN_RLE.md](DESIGN_RLE.md)):
+    - `B1.1`–`B1.4`: `1,720–5,558 ms` → **`0.9–8.9 ms`**.
+    - Real-world `editing-traces` (`sveltecomponent`, `rustcode`, `seph-blog1`, `automerge-paper`): `>5 s` local replay and `18.35–105.85 MiB` logs → **`19.2–93.9 ms`** live replay and **`522 KiB–1.35 MiB`** snapshots (11.3×–41.5× span compaction).
+    - 250k paste + delete + undo + redo (1M ops): **`55.0 ms`** edit, **`4.1 ms`** load, **`493.1 KiB`** snapshot (27 spans); 250k `SyncClient` ↔ `SyncRoom` in-memory sync cycle (no-op persist): **`29.2 ms`**.
+    - Chromium `localStorage` persistence in `cocount-lemmascript`: 200k paste + delete persists at **196.5 KiB** with zero `QuotaExceededError` (previously failed at 40k chars).
+
 ## [0.2.1] — 2026-12-24
 
 ### Fixed

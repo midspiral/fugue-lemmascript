@@ -1,4 +1,4 @@
-# `fugue-lemmascript` — Formally Verified Local-First Fugue Text CRDT in TypeScript
+# `fugue-lemmascript` — Local-First Fugue Text CRDT in LemmaScript
 
 [![Verify](https://github.com/midspiral/fugue-lemmascript/actions/workflows/verify.yml/badge.svg)](https://github.com/midspiral/fugue-lemmascript/actions/workflows/verify.yml)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-2563eb)](https://midspiral.github.io/fugue-lemmascript/)

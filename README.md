@@ -7,6 +7,10 @@ A local-first collaborative text CRDT in TypeScript with no runtime dependencies
 
 **[Try the live demo](https://midspiral.github.io/fugue-lemmascript/)** · [Tutorial](TUTORIAL.md) · [What is proved?](VERIFICATION.md) · [Retrospective](RETROSPECTIVE.md) · [Lessons](LESSONS.md)
 
+Apps made with fugue-lemmascript:
+- [cocount](https://github.com/midspiral/cocount-lemmascript): a collaborative word counter app
+- [chorus](https://github.com/midspiral/chorus-lemmascript): local-first, real-time collaborative notes
+
 ## What is proved?
 
 If two replicas start from the same valid tree and apply the same compatible operations in causal order, they converge to the same tree and text. For compatible causal histories from that base, the delta theorem shows how each replica can send the operations the other lacks.
